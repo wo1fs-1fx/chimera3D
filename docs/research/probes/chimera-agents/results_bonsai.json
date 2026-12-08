@@ -1,0 +1,278 @@
+[
+ {
+  "secs": 15.09,
+  "content": "",
+  "calls": [
+   [
+    "resize",
+    {
+     "meters": 4
+    }
+   ],
+   [
+    "color",
+    {
+     "color": "red"
+    }
+   ],
+   [
+    "decimate",
+    {
+     "triangles": 5000
+    }
+   ]
+  ],
+  "eval_count": 81,
+  "prompt_eval_count": 871,
+  "model": "frob/ternary-bonsai-2.5:latest",
+  "fmt": "A",
+  "prompt": "p1",
+  "hit": 3,
+  "of": 4,
+  "extra": 0
+ },
+ {
+  "secs": 9.84,
+  "content": "",
+  "calls": [
+   [
+    "rotate",
+    {
+     "axis": "z",
+     "degrees": 90
+    }
+   ],
+   [
+    "scale",
+    {
+     "factor": 0.5
+    }
+   ]
+  ],
+  "eval_count": 67,
+  "prompt_eval_count": 856,
+  "model": "frob/ternary-bonsai-2.5:latest",
+  "fmt": "A",
+  "prompt": "p2",
+  "hit": 2,
+  "of": 2,
+  "extra": 0
+ },
+ {
+  "secs": 10.75,
+  "content": "",
+  "calls": [
+   [
+    "add_text",
+    {
+     "text": "DROP",
+     "color": "gold",
+     "place": "above"
+    }
+   ],
+   [
+    "camera",
+    {
+     "preset": "orbit_slow",
+     "seconds": 8
+    }
+   ]
+  ],
+  "eval_count": 87,
+  "prompt_eval_count": 858,
+  "model": "frob/ternary-bonsai-2.5:latest",
+  "fmt": "A",
+  "prompt": "p3",
+  "hit": 2,
+  "of": 2,
+  "extra": 0
+ },
+ {
+  "secs": 8.46,
+  "content": "{\n  \"commands\": [\n    {\n      \"command\": \"resize\",\n      \"args\": {\n        \"meters\": 4\n      }\n    },\n    {\n      \"command\": \"color\",\n      \"args\": {\n        \"color\": \"red\"\n      }\n    },\n    {\n      \"command\": \"decimate\",\n      \"args\": {\n        \"triangles\": 5000\n      }\n    },\n    {\n      \"command\": \"export\",\n      \"args\": {\n        \"format\": \"glb\"\n      }\n    }\n  ]\n}",
+  "calls": [
+   [
+    "resize",
+    {
+     "meters": 4
+    }
+   ],
+   [
+    "color",
+    {
+     "color": "red"
+    }
+   ],
+   [
+    "decimate",
+    {
+     "triangles": 5000
+    }
+   ],
+   [
+    "export",
+    {
+     "format": "glb"
+    }
+   ]
+  ],
+  "eval_count": 142,
+  "prompt_eval_count": 231,
+  "model": "frob/ternary-bonsai-2.5:latest",
+  "fmt": "B",
+  "prompt": "p1",
+  "hit": 4,
+  "of": 4,
+  "extra": 0
+ },
+ {
+  "secs": 5.58,
+  "content": "{\n  \"commands\": [\n    {\n      \"command\": \"rotate\",\n      \"args\": {\n        \"axis\": \"z\",\n        \"degrees\": 90\n      }\n    },\n    {\n      \"command\": \"scale\",\n      \"args\": {\n        \"factor\": 0.5\n      }\n    }\n  ]\n}",
+  "calls": [
+   [
+    "rotate",
+    {
+     "axis": "z",
+     "degrees": 90
+    }
+   ],
+   [
+    "scale",
+    {
+     "factor": 0.5
+    }
+   ]
+  ],
+  "eval_count": 84,
+  "prompt_eval_count": 216,
+  "model": "frob/ternary-bonsai-2.5:latest",
+  "fmt": "B",
+  "prompt": "p2",
+  "hit": 2,
+  "of": 2,
+  "extra": 0
+ },
+ {
+  "secs": 6.3,
+  "content": "{\n  \"commands\": [\n    {\n      \"command\": \"add_text\",\n      \"args\": {\n        \"text\": \"DROP\",\n        \"color\": \"gold\",\n        \"place\": \"above\"\n      }\n    },\n    {\n      \"command\": \"camera\",\n      \"args\": {\n        \"preset\": \"orbit_slow\",\n        \"seconds\": 8\n      }\n    }\n  ]\n}",
+  "calls": [
+   [
+    "add_text",
+    {
+     "text": "DROP",
+     "color": "gold",
+     "place": "above"
+    }
+   ],
+   [
+    "camera",
+    {
+     "preset": "orbit_slow",
+     "seconds": 8
+    }
+   ]
+  ],
+  "eval_count": 100,
+  "prompt_eval_count": 218,
+  "model": "frob/ternary-bonsai-2.5:latest",
+  "fmt": "B",
+  "prompt": "p3",
+  "hit": 2,
+  "of": 2,
+  "extra": 0
+ },
+ {
+  "secs": 2.66,
+  "content": "resize 4\ncolor red\ndecimate 5000\nexport glb",
+  "calls": [
+   [
+    "resize",
+    {
+     "meters": "4"
+    }
+   ],
+   [
+    "color",
+    {
+     "color": "red"
+    }
+   ],
+   [
+    "decimate",
+    {
+     "triangles": "5000"
+    }
+   ],
+   [
+    "export",
+    {
+     "format": "glb"
+    }
+   ]
+  ],
+  "eval_count": 19,
+  "prompt_eval_count": 199,
+  "model": "frob/ternary-bonsai-2.5:latest",
+  "fmt": "C",
+  "prompt": "p1",
+  "hit": 4,
+  "of": 4,
+  "extra": 0
+ },
+ {
+  "secs": 2.12,
+  "content": "rotate z 90\nscale 0.5",
+  "calls": [
+   [
+    "rotate",
+    {
+     "axis": "z",
+     "degrees": "90"
+    }
+   ],
+   [
+    "scale",
+    {
+     "factor": "0.5"
+    }
+   ]
+  ],
+  "eval_count": 12,
+  "prompt_eval_count": 184,
+  "model": "frob/ternary-bonsai-2.5:latest",
+  "fmt": "C",
+  "prompt": "p2",
+  "hit": 2,
+  "of": 2,
+  "extra": 0
+ },
+ {
+  "secs": 2.21,
+  "content": "add_text \"DROP\" gold above\ncamera orbit_slow 8",
+  "calls": [
+   [
+    "add_text",
+    {
+     "text": "DROP",
+     "color": "gold",
+     "place": "above"
+    }
+   ],
+   [
+    "camera",
+    {
+     "preset": "orbit_slow",
+     "seconds": "8"
+    }
+   ]
+  ],
+  "eval_count": 14,
+  "prompt_eval_count": 186,
+  "model": "frob/ternary-bonsai-2.5:latest",
+  "fmt": "C",
+  "prompt": "p3",
+  "hit": 2,
+  "of": 2,
+  "extra": 0
+ }
+]

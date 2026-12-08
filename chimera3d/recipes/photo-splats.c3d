@@ -1,0 +1,12 @@
+# photo-splats: photo -> Gaussian splats for Blender and splat viewers, a preview
+# param: image  photo file: .jpg .png .webp
+# param: splats=auto  how many splats, like 200000 (auto = by detail)
+# param: detail=normal|draft|high  draft is fast, high is dense
+# param: format=spz|ply  spz = small (about 8x), ply = the standard 3DGS file
+# param: name=auto  object name (auto = the photo's file name)
+# param: out=auto  folder for the files (auto = the out folder)
+# example: recipe photo-splats cat.jpg detail=high
+photo {image} splats --points {splats} --detail {detail} --name {name}
+denoise {name}
+export {out}/{slug}__splat.{format} --obj {name}
+views {name}

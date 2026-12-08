@@ -1,0 +1,9 @@
+# Chimera3D: Python 3.11-3.13. Install with ./install.sh (macOS, Linux) or install.ps1 (Windows),
+# or by hand: python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
+numpy>=1.26,<3          # everything
+Pillow>=10              # pictures: renders, photos, textures
+onnxruntime>=1.17       # depth models (photo -> 3D); the rest works without it
+fontTools>=4.40         # 3D text from fonts
+brotli>=1.0             # WOFF2 fonts
+# tests (optional): install.sh --tests adds it
+# pytest>=8

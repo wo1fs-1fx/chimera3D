@@ -1,0 +1,38 @@
+{
+  "chimera_plugin": 1,
+  "id": "mesh-tweaks",
+  "name": "Mesh tweaks: decimate, resize, recolour",
+  "version": "0.1.2",
+  "summary": "Exact edits to a GLB, OBJ, PLY or STL file on this computer: fewer triangles, a new size, a turn, a colour, centred on the floor, or another file type; also extruded lettering and simple shapes from words. Gives back a plain GLB unless another type is asked for.",
+  "when_to_use": "Someone gives a GLB, OBJ, PLY or STL file and asks to decimate it or make it low poly, cut its triangles or polygons, resize or scale it (2 metres or meters tall, half the size), rotate it, recolour it, centre it or stand it on the floor, convert it, or export it for Mixxer or Blender; or asks for 3D text that says a word or a name, or a simple shape like a cube, sphere or torus 1 metre wide. A new low poly thing described in words (\"a low poly tree\", \"a low poly car for my game\") is for a Head that makes 3D things, not this tool.",
+  "when_not_to_use": "Songs, music videos, visualizers or visuals for a song (the Mixxer Head makes those); pictures, photos, album covers, posters, banners or flyers, or anything to draw (a picture Head or splat-gen takes those); models made up from a description or a picture (a 3D model Head makes those); questions, or anything that wants an answer in sentences.",
+  "tags": ["decimate", "triangles", "polygons", "polycount", "low poly", "resize", "rotate", "recolour", "recolor", "lettering", "letters", "text", "glb", "obj", "ply", "stl"],
+  "task_kinds": ["mesh-editing"],
+
+  "accepts": ["model/gltf-binary", "model/gltf+json", "model/obj", "model/ply", "model/stl"],
+  "optional_input": true,
+  "produces": ["model/gltf-binary", "model/gltf+json", "model/obj", "model/ply", "model/stl", "text/plain", "image/png", "image/jpeg", "image/webp", "image/gif", "application/json", "application/x-gzip", "application/octet-stream"],
+
+  "entry": "run.py",
+  "interpreter": "python3",
+  "gpu": false,
+  "lend": false,
+  "env": ["CHIMERA3D_HOME", "CHIMERA3D_PYTHON", "CHIMERA3D_MODELS"],
+  "timeout_s": 900,
+
+  "options": {
+    "type": "object",
+    "properties": {
+      "op": {"type": "string", "enum": ["decimate", "resize", "rotate", "recolor", "center", "text", "shape", "convert"], "description": "the one edit asked for"},
+      "triangles": {"type": "integer", "minimum": 100, "maximum": 5000000, "description": "decimate: how many triangles to keep, only when a number is given"},
+      "percent": {"type": "number", "minimum": 1, "maximum": 100, "description": "decimate: percent of the triangles to keep (50 for half)"},
+      "size_m": {"type": "number", "minimum": 0.001, "maximum": 10000, "description": "resize: the longest side in metres"},
+      "degrees": {"type": "number", "minimum": -360, "maximum": 360, "description": "rotate: how far, in degrees"},
+      "axis": {"type": "string", "enum": ["x", "y", "z"], "description": "rotate: around which axis (z is up)"},
+      "color": {"type": "string", "description": "recolor: a colour name or #rrggbb"},
+      "text": {"type": "string", "description": "text: the words to make in 3D, exactly as written"},
+      "shape": {"type": "string", "enum": ["cube", "sphere", "cylinder", "cone", "torus", "plane"], "description": "shape: which one"},
+      "format": {"type": "string", "enum": ["glb", "obj", "ply", "stl", "smallest", "mixxer"], "description": "file to give back: glb (default), obj, ply, stl, smallest, or mixxer (a GLB ready for Mixxer)"}
+    }
+  }
+}

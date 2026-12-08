@@ -1,0 +1,5 @@
+# preview: picture sheet (front, right, top, 3/4) and a turntable GIF
+# param: file=all  model file, an object, or all (the whole scene)
+# example: recipe preview rock
+views {obj}
+turntable {obj}

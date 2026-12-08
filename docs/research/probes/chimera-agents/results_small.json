@@ -1,0 +1,579 @@
+[
+ {
+  "secs": 2.75,
+  "content": "",
+  "calls": [
+   [
+    "resize",
+    {
+     "meters": 4
+    }
+   ],
+   [
+    "color",
+    {
+     "color": "red"
+    }
+   ],
+   [
+    "decimate",
+    {
+     "triangles": 5000
+    }
+   ],
+   [
+    "export",
+    {
+     "format": "glb"
+    }
+   ]
+  ],
+  "eval_count": 106,
+  "prompt_eval_count": 871,
+  "model": "qwen3.5:2b",
+  "fmt": "A",
+  "prompt": "p1",
+  "hit": 4,
+  "of": 4,
+  "extra": 0
+ },
+ {
+  "secs": 1.18,
+  "content": "",
+  "calls": [
+   [
+    "rotate",
+    {
+     "axis": "z",
+     "degrees": 90
+    }
+   ],
+   [
+    "scale",
+    {
+     "factor": 0.5
+    }
+   ]
+  ],
+  "eval_count": 66,
+  "prompt_eval_count": 856,
+  "model": "qwen3.5:2b",
+  "fmt": "A",
+  "prompt": "p2",
+  "hit": 2,
+  "of": 2,
+  "extra": 0
+ },
+ {
+  "secs": 1.0,
+  "content": "",
+  "calls": [
+   [
+    "add_text",
+    {
+     "text": "DROP",
+     "color": "gold",
+     "place": "above"
+    }
+   ],
+   [
+    "camera",
+    {
+     "preset": "orbit_slow",
+     "seconds": 8
+    }
+   ]
+  ],
+  "eval_count": 86,
+  "prompt_eval_count": 858,
+  "model": "qwen3.5:2b",
+  "fmt": "A",
+  "prompt": "p3",
+  "hit": 2,
+  "of": 2,
+  "extra": 0
+ },
+ {
+  "secs": 0.99,
+  "content": "{\"commands\": [{\"command\": \"resize\", \"args\": {\"meters\": 4}}, {\"command\": \"color\", \"args\": {\"color\": \"#FF0000\"}}, {\"command\": \"decimate\", \"args\": {\"triangles\": 5000}}, {\"command\": \"export\", \"args\": {\"format\": \"glb\"}}]}",
+  "calls": [
+   [
+    "resize",
+    {
+     "meters": 4
+    }
+   ],
+   [
+    "color",
+    {
+     "color": "#FF0000"
+    }
+   ],
+   [
+    "decimate",
+    {
+     "triangles": 5000
+    }
+   ],
+   [
+    "export",
+    {
+     "format": "glb"
+    }
+   ]
+  ],
+  "eval_count": 76,
+  "prompt_eval_count": 231,
+  "model": "qwen3.5:2b",
+  "fmt": "B",
+  "prompt": "p1",
+  "hit": 3,
+  "of": 4,
+  "extra": 1
+ },
+ {
+  "secs": 0.52,
+  "content": "{\"commands\": [{\"command\": \"rotate\", \"args\": {\"axis\": \"z\", \"degrees\": 90, \"factor\": 0.5}}]}",
+  "calls": [
+   [
+    "rotate",
+    {
+     "axis": "z",
+     "degrees": 90,
+     "factor": 0.5
+    }
+   ]
+  ],
+  "eval_count": 34,
+  "prompt_eval_count": 216,
+  "model": "qwen3.5:2b",
+  "fmt": "B",
+  "prompt": "p2",
+  "hit": 1,
+  "of": 2,
+  "extra": 0
+ },
+ {
+  "secs": 0.7,
+  "content": "{\"commands\": [{\"command\": \"add_text\", \"args\": {\"text\": \"DROP\", \"color\": \"#FFD700\", \"place\": \"above\"}}, {\"command\": \"camera\", \"args\": {\"preset\": \"orbit_slow\", \"seconds\": 8}}]}",
+  "calls": [
+   [
+    "add_text",
+    {
+     "text": "DROP",
+     "color": "#FFD700",
+     "place": "above"
+    }
+   ],
+   [
+    "camera",
+    {
+     "preset": "orbit_slow",
+     "seconds": 8
+    }
+   ]
+  ],
+  "eval_count": 59,
+  "prompt_eval_count": 218,
+  "model": "qwen3.5:2b",
+  "fmt": "B",
+  "prompt": "p3",
+  "hit": 1,
+  "of": 2,
+  "extra": 1
+ },
+ {
+  "secs": 0.4,
+  "content": "resize 4\ncolor #ff0000\ndecimate 5000\nexport glb",
+  "calls": [
+   [
+    "resize",
+    {
+     "meters": "4"
+    }
+   ],
+   [
+    "color",
+    {
+     "color": "#ff0000"
+    }
+   ],
+   [
+    "decimate",
+    {
+     "triangles": "5000"
+    }
+   ],
+   [
+    "export",
+    {
+     "format": "glb"
+    }
+   ]
+  ],
+  "eval_count": 23,
+  "prompt_eval_count": 199,
+  "model": "qwen3.5:2b",
+  "fmt": "C",
+  "prompt": "p1",
+  "hit": 3,
+  "of": 4,
+  "extra": 1
+ },
+ {
+  "secs": 0.26,
+  "content": "rotate z 90\nscale 0.5",
+  "calls": [
+   [
+    "rotate",
+    {
+     "axis": "z",
+     "degrees": "90"
+    }
+   ],
+   [
+    "scale",
+    {
+     "factor": "0.5"
+    }
+   ]
+  ],
+  "eval_count": 11,
+  "prompt_eval_count": 184,
+  "model": "qwen3.5:2b",
+  "fmt": "C",
+  "prompt": "p2",
+  "hit": 2,
+  "of": 2,
+  "extra": 0
+ },
+ {
+  "secs": 0.35,
+  "content": "color DROP #FFD700\nadd_text \"DROP\" #FFD700 above\ncamera orbit_slow 8",
+  "calls": [
+   [
+    "color",
+    {
+     "color": "DROP"
+    }
+   ],
+   [
+    "add_text",
+    {
+     "text": "DROP",
+     "color": "#FFD700",
+     "place": "above"
+    }
+   ],
+   [
+    "camera",
+    {
+     "preset": "orbit_slow",
+     "seconds": "8"
+    }
+   ]
+  ],
+  "eval_count": 27,
+  "prompt_eval_count": 186,
+  "model": "qwen3.5:2b",
+  "fmt": "C",
+  "prompt": "p3",
+  "hit": 1,
+  "of": 2,
+  "extra": 2
+ },
+ {
+  "secs": 3.69,
+  "content": "",
+  "calls": [
+   [
+    "resize",
+    {
+     "meters": 4
+    }
+   ],
+   [
+    "color",
+    {
+     "color": "red"
+    }
+   ],
+   [
+    "decimate",
+    {
+     "triangles": 5000
+    }
+   ],
+   [
+    "export",
+    {
+     "format": "glb"
+    }
+   ]
+  ],
+  "eval_count": 83,
+  "prompt_eval_count": 571,
+  "model": "hydra:1.0",
+  "fmt": "A",
+  "prompt": "p1",
+  "hit": 4,
+  "of": 4,
+  "extra": 0
+ },
+ {
+  "secs": 0.84,
+  "content": "",
+  "calls": [
+   [
+    "rotate",
+    {
+     "axis": "z",
+     "degrees": 90
+    }
+   ],
+   [
+    "scale",
+    {
+     "factor": 0.5
+    }
+   ]
+  ],
+  "eval_count": 47,
+  "prompt_eval_count": 556,
+  "model": "hydra:1.0",
+  "fmt": "A",
+  "prompt": "p2",
+  "hit": 2,
+  "of": 2,
+  "extra": 0
+ },
+ {
+  "secs": 1.34,
+  "content": "",
+  "calls": [
+   [
+    "color",
+    {
+     "color": "gold"
+    }
+   ],
+   [
+    "add_text",
+    {
+     "color": "gold",
+     "place": "above",
+     "text": "DROP"
+    }
+   ],
+   [
+    "camera",
+    {
+     "preset": "orbit_slow",
+     "seconds": 8
+    }
+   ]
+  ],
+  "eval_count": 77,
+  "prompt_eval_count": 558,
+  "model": "hydra:1.0",
+  "fmt": "A",
+  "prompt": "p3",
+  "hit": 2,
+  "of": 2,
+  "extra": 1
+ },
+ {
+  "secs": 1.51,
+  "content": "{\"commands\": [{\"command\": \"resize\", \"args\": {\"meters\": 4}}, {\"command\": \"color\", \"args\": {\"color\": \"red\"}}, {\"command\": \"decimate\", \"args\": {\"triangles\": 5000}}, {\"command\": \"export\", \"args\": {\"format\": \"glb\"}}]}",
+  "calls": [
+   [
+    "resize",
+    {
+     "meters": 4
+    }
+   ],
+   [
+    "color",
+    {
+     "color": "red"
+    }
+   ],
+   [
+    "decimate",
+    {
+     "triangles": 5000
+    }
+   ],
+   [
+    "export",
+    {
+     "format": "glb"
+    }
+   ]
+  ],
+  "eval_count": 73,
+  "prompt_eval_count": 218,
+  "model": "hydra:1.0",
+  "fmt": "B",
+  "prompt": "p1",
+  "hit": 4,
+  "of": 4,
+  "extra": 0
+ },
+ {
+  "secs": 0.78,
+  "content": "{\"commands\": [{\"command\": \"rotate\", \"args\": {\"axis\": \"z\", \"degrees\": 90}}, {\"command\": \"scale\", \"args\": {\"factor\": 0.5}}]}",
+  "calls": [
+   [
+    "rotate",
+    {
+     "axis": "z",
+     "degrees": 90
+    }
+   ],
+   [
+    "scale",
+    {
+     "factor": 0.5
+    }
+   ]
+  ],
+  "eval_count": 44,
+  "prompt_eval_count": 203,
+  "model": "hydra:1.0",
+  "fmt": "B",
+  "prompt": "p2",
+  "hit": 2,
+  "of": 2,
+  "extra": 0
+ },
+ {
+  "secs": 0.98,
+  "content": "{\"commands\": [{\"command\": \"add_text\", \"args\": {\"text\": \"DROP\", \"color\": \"gold\", \"place\": \"above\"}}, {\"command\": \"camera\", \"args\": {\"preset\": \"orbit_slow\", \"seconds\": 8}}]}",
+  "calls": [
+   [
+    "add_text",
+    {
+     "text": "DROP",
+     "color": "gold",
+     "place": "above"
+    }
+   ],
+   [
+    "camera",
+    {
+     "preset": "orbit_slow",
+     "seconds": 8
+    }
+   ]
+  ],
+  "eval_count": 56,
+  "prompt_eval_count": 205,
+  "model": "hydra:1.0",
+  "fmt": "B",
+  "prompt": "p3",
+  "hit": 2,
+  "of": 2,
+  "extra": 0
+ },
+ {
+  "secs": 0.62,
+  "content": "resize 4, the longest side\ncolor red\ndecimate 5000\nexport glb",
+  "calls": [
+   [
+    "resize",
+    {
+     "meters": "4,"
+    }
+   ],
+   [
+    "color",
+    {
+     "color": "red"
+    }
+   ],
+   [
+    "decimate",
+    {
+     "triangles": "5000"
+    }
+   ],
+   [
+    "export",
+    {
+     "format": "glb"
+    }
+   ]
+  ],
+  "eval_count": 23,
+  "prompt_eval_count": 186,
+  "model": "hydra:1.0",
+  "fmt": "C",
+  "prompt": "p1",
+  "hit": 3,
+  "of": 4,
+  "extra": 1
+ },
+ {
+  "secs": 0.25,
+  "content": "rotate z 90\nscale 0.5",
+  "calls": [
+   [
+    "rotate",
+    {
+     "axis": "z",
+     "degrees": "90"
+    }
+   ],
+   [
+    "scale",
+    {
+     "factor": "0.5"
+    }
+   ]
+  ],
+  "eval_count": 12,
+  "prompt_eval_count": 171,
+  "model": "hydra:1.0",
+  "fmt": "C",
+  "prompt": "p2",
+  "hit": 2,
+  "of": 2,
+  "extra": 0
+ },
+ {
+  "secs": 0.5,
+  "content": "color #FFD700\nadd_text \"DROP\" #FFD700 above\ncamera orbit_slow 8",
+  "calls": [
+   [
+    "color",
+    {
+     "color": "#FFD700"
+    }
+   ],
+   [
+    "add_text",
+    {
+     "text": "DROP",
+     "color": "#FFD700",
+     "place": "above"
+    }
+   ],
+   [
+    "camera",
+    {
+     "preset": "orbit_slow",
+     "seconds": "8"
+    }
+   ]
+  ],
+  "eval_count": 27,
+  "prompt_eval_count": 173,
+  "model": "hydra:1.0",
+  "fmt": "C",
+  "prompt": "p3",
+  "hit": 1,
+  "of": 2,
+  "extra": 2
+ }
+]

@@ -1,0 +1,136 @@
+[
+ {
+  "model": "qwen3.5:2b",
+  "prompt": "p1",
+  "hit": 4,
+  "of": 4,
+  "extra": 0,
+  "rounds": 5,
+  "secs": 4.74,
+  "calls": [
+   [
+    "resize",
+    {
+     "meters": 4
+    }
+   ],
+   [
+    "color",
+    {
+     "color": "red"
+    }
+   ],
+   [
+    "decimate",
+    {
+     "triangles": 5000
+    }
+   ],
+   [
+    "export",
+    {
+     "format": "glb"
+    }
+   ]
+  ]
+ },
+ {
+  "model": "qwen3.5:2b",
+  "prompt": "p2",
+  "hit": 2,
+  "of": 2,
+  "extra": 0,
+  "rounds": 3,
+  "secs": 2.51,
+  "calls": [
+   [
+    "rotate",
+    {
+     "axis": "z",
+     "degrees": 90
+    }
+   ],
+   [
+    "scale",
+    {
+     "factor": 0.5
+    }
+   ]
+  ]
+ },
+ {
+  "model": "qwen3.5:2b",
+  "prompt": "p3",
+  "hit": 2,
+  "of": 2,
+  "extra": 0,
+  "rounds": 3,
+  "secs": 2.27,
+  "calls": [
+   [
+    "add_text",
+    {
+     "text": "DROP",
+     "color": "gold",
+     "place": "above"
+    }
+   ],
+   [
+    "camera",
+    {
+     "preset": "orbit_slow",
+     "seconds": 8
+    }
+   ]
+  ]
+ },
+ {
+  "model": "qwen3.5:2b",
+  "prompt": "p4",
+  "hit": 3,
+  "of": 3,
+  "extra": 0,
+  "rounds": 4,
+  "secs": 1.86,
+  "calls": [
+   [
+    "smooth",
+    {
+     "strength": 10
+    }
+   ],
+   [
+    "fill_holes",
+    {}
+   ],
+   [
+    "set_origin",
+    {
+     "where": "bottom"
+    }
+   ]
+  ]
+ },
+ {
+  "model": "qwen3.5:2b",
+  "prompt": "p5",
+  "hit": 2,
+  "of": 2,
+  "extra": 0,
+  "rounds": 3,
+  "secs": 1.01,
+  "calls": [
+   [
+    "add_light",
+    {
+     "kind": "area",
+     "side": "left"
+    }
+   ],
+   [
+    "render_preview",
+    {}
+   ]
+  ]
+ }
+]

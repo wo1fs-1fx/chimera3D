@@ -1,0 +1,33 @@
+{
+  "chimera_plugin": 1,
+  "id": "splat-gen",
+  "name": "Point cloud and splats from a photo",
+  "version": "0.1.4",
+  "summary": "Turns one photo or picture into Gaussian splats, a coloured point cloud and a depth mesh (GLB, SPZ and PLY) by estimating its depth on this computer; the depth mesh and the cut-out photo are ready for Mixxer's Your Object and Your Picture.",
+  "when_to_use": "Someone attaches a photo, render or picture and wants a visual for a song or track made from it (a music visual or visualizer, whatever the picture shows: a creature, a figure, a place), or a 3D visual of it, or asks to turn it into a point cloud, points, dots, particles, Gaussian splats (3DGS), a splat, a depth map or a 2.5D depth mesh, or into 3D dots or a mesh for Mixxer, or to put it in Mixxer. Not to add particles onto the picture itself.",
+  "when_not_to_use": "Solid 3D models of one object or a character (a 3D model Head does those), new pictures or changes to a picture, rigging, anything without a picture, anything that wants words back.",
+  "tags": ["point cloud", "points", "dots", "particles", "splat", "splats", "gaussian splat", "gaussian splatting", "depth", "depth map", "depth mesh", "2.5d", "ply", "visualizer", "mixxer"],
+  "task_kinds": ["point-cloud", "gaussian-splat", "depth-estimation"],
+
+  "accepts": ["image/png", "image/jpeg", "image/webp"],
+  "optional_input": false,
+  "produces": ["model/gltf-binary", "model/ply", "image/png", "application/octet-stream", "application/x-gzip"],
+
+  "entry": "run.py",
+  "interpreter": "python3",
+  "gpu": false,
+  "env": ["CHIMERA3D_HOME", "CHIMERA3D_PYTHON", "CHIMERA3D_MODELS"],
+  "timeout_s": 1800,
+
+  "options": {
+    "type": "object",
+    "properties": {
+      "output": {"type": "string", "enum": ["all", "mesh", "points", "splats"], "description": "what to make: mesh = a depth mesh and photo for Mixxer; points; splats (Gaussian); all (default)"},
+      "points": {"type": "integer", "minimum": 10000, "maximum": 1000000, "description": "how many points or splats, only when a number is given"},
+      "depth": {"type": "number", "minimum": 0, "maximum": 5, "description": "relief: 1 automatic (default), 0.5 flatter, 2 deeper, only when asked"},
+      "size_m": {"type": "number", "minimum": 0.1, "maximum": 100, "description": "the longest side in metres (default 2), only when a size is given"},
+      "format": {"type": "string", "enum": ["glb", "ply", "smallest"], "description": "file type for the points (default glb) and the splats (default spz, ply when asked); the Mixxer mesh is GLB"},
+      "remove_background": {"type": "boolean", "description": "true keeps only the main subject (default); false keeps the whole picture with its background"}
+    }
+  }
+}

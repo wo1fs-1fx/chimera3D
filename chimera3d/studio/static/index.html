@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<title>Chimera3D Studio</title>
+<link rel="stylesheet" href="app.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<!-- Icons: 24x24 line drawings, drawn with the button's text colour (the <svg class="ic"> that uses them sets stroke). -->
+<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-logo" viewBox="0 0 24 24"><path d="M12 2.8 20 7.4v9.2L12 21.2 4 16.6V7.4z"/><path d="M12 12 20 7.4M12 12v9.2M12 12 4 7.4"/><path d="M8 9.7l4 2.3 4-2.3" opacity=".55"/></symbol>
+  <symbol id="i-open" viewBox="0 0 24 24"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z"/></symbol>
+  <symbol id="i-agents" viewBox="0 0 24 24"><rect x="5" y="8" width="14" height="11" rx="3"/><path d="M12 8V5.2"/><circle cx="12" cy="4.2" r="1"/><circle cx="9.5" cy="13" r="1.1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="13" r="1.1" fill="currentColor" stroke="none"/><path d="M10 16.2h4M3 12.5v2.5M21 12.5v2.5"/></symbol>
+  <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 4.5h11l3 3V19a.5.5 0 0 1-.5.5h-13A.5.5 0 0 1 5 19z"/><path d="M8.5 4.5v4.5h6V4.5"/><rect x="8" y="13" width="8" height="6.5" rx=".5"/></symbol>
+  <symbol id="i-saveas" viewBox="0 0 24 24"><path d="M13.5 3.5H7A1.5 1.5 0 0 0 5.5 5v14A1.5 1.5 0 0 0 7 20.5h10a1.5 1.5 0 0 0 1.5-1.5V8.5z"/><path d="M13.5 3.5v5h5"/><path d="M12 11.5v6M9.3 14.8 12 17.5l2.7-2.7"/></symbol>
+  <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 15V3.5M8 7.5l4-4 4 4"/><path d="M5 12v6.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V12"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></symbol>
+  <symbol id="i-render" viewBox="0 0 24 24"><rect x="3" y="6.5" width="18" height="13" rx="2"/><circle cx="12" cy="13" r="3.5"/><path d="M8.5 6.5 10 4h4l1.5 2.5"/></symbol>
+  <symbol id="i-view" viewBox="0 0 24 24"><path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M3.5 3.5l17 17"/><path d="M10.6 5.1A9.6 9.6 0 0 1 12 5c6 0 9.5 7 9.5 7a16 16 0 0 1-3 4"/><path d="M6.7 6.7C4 8.5 2.5 12 2.5 12S6 19 12 19a9 9 0 0 0 5.3-1.7"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.4 2.3c-.7.3-1 .8-1 1.6v.4"/><circle cx="12" cy="16.8" r=".9" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-chev-down" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+  <symbol id="i-chev-right" viewBox="0 0 24 24"><path d="m10 7 5 5-5 5"/></symbol>
+  <symbol id="i-mesh" viewBox="0 0 24 24"><path d="M12 3.2 19.6 7.6v8.8L12 20.8l-7.6-4.4V7.6z"/><path d="M12 12l7.6-4.4M12 12v8.8M12 12 4.4 7.6"/></symbol>
+  <symbol id="i-points" viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><circle cx="6" cy="7" r="1.5"/><circle cx="12.5" cy="5" r="1.5"/><circle cx="18" cy="8.5" r="1.5"/><circle cx="9" cy="12.5" r="1.5"/><circle cx="15.5" cy="13" r="1.5"/><circle cx="5.5" cy="18" r="1.5"/><circle cx="12" cy="18.5" r="1.5"/><circle cx="18.5" cy="17.5" r="1.5"/></g></symbol>
+  <symbol id="i-splats" viewBox="0 0 24 24"><ellipse cx="8.5" cy="8.5" rx="4.5" ry="2.6" transform="rotate(-30 8.5 8.5)"/><ellipse cx="15.5" cy="13" rx="5" ry="3" transform="rotate(20 15.5 13)"/><ellipse cx="8" cy="17" rx="3.2" ry="2" transform="rotate(-10 8 17)"/></symbol>
+  <symbol id="i-light" viewBox="0 0 24 24"><path d="M9 17.5h6M10 20.5h4"/><path d="M12 3.5a5.8 5.8 0 0 0-3.4 10.5c.6.5.9 1.1.9 1.9v.1h5v-.1c0-.8.3-1.4.9-1.9A5.8 5.8 0 0 0 12 3.5z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.8"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></symbol>
+  <symbol id="i-spot" viewBox="0 0 24 24"><path d="M9 3.5h6l-1 5h-4z"/><path d="M10 8.5 5 20.5h14l-5-12" stroke-dasharray="2 2.2"/></symbol>
+  <symbol id="i-area" viewBox="0 0 24 24"><rect x="5" y="4" width="14" height="6" rx="1"/><path d="M7 13.5l-1.5 6M12 13.5v6M17 13.5l1.5 6" stroke-dasharray="2 2"/></symbol>
+  <symbol id="i-camera" viewBox="0 0 24 24"><rect x="3" y="7" width="12" height="10" rx="2"/><path d="m15 10.5 6-3.5v10l-6-3.5"/></symbol>
+  <symbol id="i-empty" viewBox="0 0 24 24"><path d="M12 13V4.5M12 13l-7 4.5M12 13l7 4.5"/><circle cx="12" cy="13" r="1.3" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-text" viewBox="0 0 24 24"><path d="M5 7V4.5h14V7M12 4.5v15M9 19.5h6"/></symbol>
+  <symbol id="i-select" viewBox="0 0 24 24"><path d="M6 3.5 18.5 11l-5.6 1.6-2.4 5.6z"/><path d="m13 12.7 4.3 4.6"/></symbol>
+  <symbol id="i-move" viewBox="0 0 24 24"><path d="M12 3v18M3 12h18"/><path d="m9 6 3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/></symbol>
+  <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4v4.5H15"/></symbol>
+  <symbol id="i-scale" viewBox="0 0 24 24"><path d="M4 14.5V20h5.5M20 9.5V4h-5.5M4 20 20 4"/><rect x="4" y="4" width="7" height="7" rx="1" opacity=".55"/></symbol>
+  <symbol id="i-frame" viewBox="0 0 24 24"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/><circle cx="12" cy="12" r="2.6"/></symbol>
+  <symbol id="i-frame-all" viewBox="0 0 24 24"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/><rect x="8.5" y="8.5" width="7" height="7" rx="1"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="2"/><path d="M3.5 9.2h17M3.5 14.8h17M9.2 3.5v17M14.8 3.5v17"/></symbol>
+  <symbol id="i-axes" viewBox="0 0 24 24"><path d="M5 19V5M5 19h14M5 19l8-8"/><path d="m3 7 2-2 2 2M17 17l2 2-2 2"/></symbol>
+  <symbol id="i-wire" viewBox="0 0 24 24"><path d="M4 19 12 4.5 20 19z"/><path d="M8 11.8h8M12 19l-4-7.2M12 19l4-7.2"/></symbol>
+  <symbol id="i-xray" viewBox="0 0 24 24"><rect x="4" y="4" width="11" height="11" rx="1.5"/><rect x="9" y="9" width="11" height="11" rx="1.5" stroke-dasharray="2 2"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M10 11v6M14 11v6"/><path d="m6.5 7 .9 12.2a1 1 0 0 0 1 .8h7.2a1 1 0 0 0 1-.8L17.5 7"/><path d="M9.5 7V4.5h5V7"/></symbol>
+  <symbol id="i-duplicate" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2"/><path d="M15.5 8.5V6A1.5 1.5 0 0 0 14 4.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5"/></symbol>
+  <symbol id="i-ground" viewBox="0 0 24 24"><path d="M12 3.5v11M8 10.5l4 4 4-4M4 19.5h16"/></symbol>
+  <symbol id="i-center" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.5"/><path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4"/><circle cx="12" cy="12" r="1.3" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4"/><path d="m9 9 6 6M15 9.5V15H9.5"/></symbol>
+  <symbol id="i-cut" viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.6"/><circle cx="6" cy="17" r="2.6"/><path d="M8.3 8.3 20 17.5M8.3 15.7 20 6.5"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6.5 6.5 11 11M17.5 6.5l-11 11"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="m19.5 19.5-4.6-4.6"/></symbol>
+  <symbol id="i-reveal" viewBox="0 0 24 24"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2h8a1.5 1.5 0 0 1 1.5 1.5V11"/><path d="M3.5 7.5v10A1.5 1.5 0 0 0 5 19h6"/><circle cx="16" cy="16" r="3"/><path d="m18.2 18.2 2.3 2.3"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path d="M10.3 4.3a2 2 0 0 1 3.4 0l7.5 13a2 2 0 0 1-1.7 3H4.5a2 2 0 0 1-1.7-3z"/><path d="M12 9.5v4.5"/><circle cx="12" cy="17" r=".9" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><circle cx="12" cy="7.8" r=".9" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15H17"/></symbol>
+  <symbol id="i-world" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.6 3.6 5.4 3.6 8.5s-1.1 5.9-3.6 8.5c-2.5-2.6-3.6-5.4-3.6-8.5s1.1-5.9 3.6-8.5z"/></symbol>
+  <symbol id="i-material" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M7.8 10.2a4.4 4.4 0 0 1 4-4"/><path d="M3.8 13.5c2.6 1.6 5.4 2.3 8.2 2.3s5.6-.7 8.2-2.3" opacity=".55"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M13.5 3.5H7A1.5 1.5 0 0 0 5.5 5v14A1.5 1.5 0 0 0 7 20.5h10a1.5 1.5 0 0 0 1.5-1.5V8.5z"/><path d="M13.5 3.5v5h5"/></symbol>
+  <symbol id="i-scene" viewBox="0 0 24 24"><path d="M13.5 3.5H7A1.5 1.5 0 0 0 5.5 5v14A1.5 1.5 0 0 0 7 20.5h10a1.5 1.5 0 0 0 1.5-1.5V8.5z"/><path d="M13.5 3.5v5h5"/><path d="m12 11 3.2 1.8v3.7L12 18.3l-3.2-1.8v-3.7z"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="m4 11 8-7 8 7"/><path d="M6.5 9.2V20h11V9.2"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v10.5M8 10.5l4 4 4-4M5 19.5h14"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><circle cx="6" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18" cy="12" r="1.6"/></g></symbol>
+  <symbol id="i-panel-left" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M9.5 4.5v15"/></symbol>
+  <symbol id="i-panel-right" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M14.5 4.5v15"/></symbol>
+  <symbol id="i-panel-bottom" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 14.5h17"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2"/><path d="M15.5 8.5V6A1.5 1.5 0 0 0 14 4.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5"/></symbol>
+  <symbol id="i-tools" viewBox="0 0 24 24"><path d="M14.5 6.5a4 4 0 0 0 5 5L12 19a2.1 2.1 0 0 1-3-3z"/><path d="M14.5 6.5 17 4l3 3-2.5 2.5"/></symbol>
+  <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 3.5c.6 4.2 2.3 5.9 6.5 6.5-4.2.6-5.9 2.3-6.5 6.5-.6-4.2-2.3-5.9-6.5-6.5 4.2-.6 5.9-2.3 6.5-6.5z"/><path d="M18.5 15.5c.3 1.6.9 2.2 2.5 2.5-1.6.3-2.2.9-2.5 2.5-.3-1.6-.9-2.2-2.5-2.5 1.6-.3 2.2-.9 2.5-2.5z"/></symbol>
+</svg>
+
+<div class="app" id="app">
+  <!-- top bar: the document and the whole scene -->
+  <header class="topbar" id="topbar">
+    <div class="brand" aria-hidden="true"><svg class="ic logo"><use href="#i-logo"/></svg><span>Chimera3D Studio</span></div>
+    <div class="tb-group" role="toolbar" aria-label="File">
+      <button type="button" class="tb" id="b-open" data-key="mod+O"><svg class="ic"><use href="#i-open"/></svg><span>Open</span></button>
+      <button type="button" class="tb" id="b-agents" data-key="shift+mod+O"><svg class="ic"><use href="#i-agents"/></svg><span>Agents' scene</span></button>
+      <button type="button" class="tb" id="b-save" data-key="mod+S"><svg class="ic"><use href="#i-save"/></svg><span>Save</span></button>
+      <button type="button" class="tb" id="b-saveas" data-key="shift+mod+S"><svg class="ic"><use href="#i-saveas"/></svg><span>Save As</span></button>
+      <button type="button" class="tb" id="b-export" aria-haspopup="menu" aria-expanded="false"><svg class="ic"><use href="#i-export"/></svg><span>Export</span><svg class="ic chev"><use href="#i-chev-down"/></svg></button>
+    </div>
+    <div class="tb-group" role="toolbar" aria-label="Edit">
+      <button type="button" class="tb" id="b-undo" data-key="mod+Z" disabled><svg class="ic"><use href="#i-undo"/></svg><span>Undo</span></button>
+      <button type="button" class="tb" id="b-redo" data-key="shift+mod+Z" disabled><svg class="ic"><use href="#i-redo"/></svg><span>Redo</span></button>
+    </div>
+    <div class="tb-group" role="toolbar" aria-label="Show">
+      <button type="button" class="tb" id="b-render"><svg class="ic"><use href="#i-render"/></svg><span>Render</span></button>
+      <button type="button" class="tb" id="b-view" aria-haspopup="menu" aria-expanded="false"><svg class="ic"><use href="#i-view"/></svg><span>View</span><svg class="ic chev"><use href="#i-chev-down"/></svg></button>
+      <button type="button" class="tb" id="b-help" aria-haspopup="menu" aria-expanded="false"><svg class="ic"><use href="#i-help"/></svg><span>Help</span></button>
+    </div>
+    <div class="doc-title" id="doc-title" aria-live="polite">
+      <svg class="ic"><use href="#i-scene"/></svg><span class="dirty-dot" aria-hidden="true"></span><span class="name">Chimera3D Studio</span><span class="badge" hidden></span>
+    </div>
+  </header>
+
+  <!-- left: the objects -->
+  <aside class="outliner panel" id="outliner" aria-label="Scene objects">
+    <div class="panel-head">
+      <h2>Scene</h2>
+      <span class="count" id="obj-count"></span>
+      <button type="button" class="btn small accent" id="b-add" aria-haspopup="menu" aria-expanded="false"><svg class="ic"><use href="#i-plus"/></svg><span>Add</span><svg class="ic chev"><use href="#i-chev-down"/></svg></button>
+    </div>
+    <div class="filter">
+      <svg class="ic"><use href="#i-search"/></svg>
+      <input id="filter" type="search" placeholder="Filter objects" aria-label="Filter objects by name" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="tree" id="tree" role="listbox" aria-multiselectable="true" aria-label="Objects (click to select, Shift-click to add, double-click to rename)" tabindex="0"></div>
+  </aside>
+  <div class="splitter v" id="split-left" role="separator" aria-orientation="vertical" aria-label="Resize the objects panel" tabindex="-1"></div>
+
+  <!-- centre: the 3D view and the history -->
+  <main class="center" id="center">
+    <section class="viewport" id="viewport" aria-label="3D view">
+      <canvas id="view" tabindex="0" aria-label="3D view. Click to select, drag to orbit, right-drag to pan, scroll to zoom. F frames the selection."></canvas>
+      <div class="vbar" role="toolbar" aria-label="View tools">
+        <div class="seg" role="radiogroup" aria-label="Tool" id="tools">
+          <button type="button" role="radio" data-tool="select" aria-checked="true" aria-label="Select" title="Select: click objects"><svg class="ic"><use href="#i-select"/></svg></button>
+          <button type="button" role="radio" data-tool="move" aria-checked="false" aria-label="Move" title="Move: drag the arrows (G with the view focused)"><svg class="ic"><use href="#i-move"/></svg></button>
+          <button type="button" role="radio" data-tool="rotate" aria-checked="false" aria-label="Turn" title="Turn: drag the rings (R with the view focused)"><svg class="ic"><use href="#i-rotate"/></svg></button>
+          <button type="button" role="radio" data-tool="scale" aria-checked="false" aria-label="Resize" title="Resize: drag the handles (S with the view focused)"><svg class="ic"><use href="#i-scale"/></svg></button>
+        </div>
+        <span class="vsep"></span>
+        <button type="button" class="vb" id="v-frame-sel" aria-label="Frame the selection" title="Frame the selection (F)"><svg class="ic"><use href="#i-frame"/></svg></button>
+        <button type="button" class="vb" id="v-frame-all" aria-label="Frame everything" title="Frame everything (Home)"><svg class="ic"><use href="#i-frame-all"/></svg></button>
+        <button type="button" class="vb wide" id="v-views" aria-haspopup="menu" aria-expanded="false" title="Look from a side"><span id="v-views-label">View</span><svg class="ic chev"><use href="#i-chev-down"/></svg></button>
+        <button type="button" class="vb wide" id="v-ortho" aria-pressed="false" title="Perspective or orthographic (5)">Persp</button>
+        <span class="vsep"></span>
+        <button type="button" class="vb" id="v-lights" data-opt="sceneLights" aria-pressed="false" aria-label="Scene lights" title="Light the view with the scene's own lights"><svg class="ic"><use href="#i-sun"/></svg></button>
+        <button type="button" class="vb" id="v-grid" data-opt="grid" aria-pressed="true" aria-label="Grid" title="Floor grid"><svg class="ic"><use href="#i-grid"/></svg></button>
+      </div>
+      <div class="vprogress" id="vprogress" hidden><i></i></div>
+      <div class="vhud" id="hud" hidden></div>
+      <div class="vcenter" id="vempty" hidden>
+        <div class="card">
+          <svg class="ic big"><use href="#i-sparkle"/></svg>
+          <h3>Nothing in this scene yet</h3>
+          <p>Add a shape, open a model, or ask an agent to make something: what it makes shows up here as it happens.</p>
+          <div class="row">
+            <button type="button" class="btn accent" id="e-add" aria-haspopup="menu"><svg class="ic"><use href="#i-plus"/></svg><span>Add</span></button>
+            <button type="button" class="btn" id="e-open"><svg class="ic"><use href="#i-open"/></svg><span>Open…</span></button>
+          </div>
+        </div>
+      </div>
+      <div class="vcenter" id="vmsg" hidden><div class="card warn"><svg class="ic big"><use href="#i-warn"/></svg><h3 class="t"></h3><p class="d"></p></div></div>
+      <div class="vload" id="vload" hidden><span class="spinner"></span><span class="t"></span></div>
+    </section>
+    <div class="splitter h" id="split-bottom" role="separator" aria-orientation="horizontal" aria-label="Resize the history panel" tabindex="-1"></div>
+    <section class="console panel" id="console" aria-label="History and commands">
+      <div class="console-head">
+        <button type="button" class="console-toggle" id="console-toggle" aria-expanded="true" aria-controls="history"><svg class="ic chev"><use href="#i-chev-down"/></svg><span>History</span></button>
+        <span class="count" id="hist-count"></span>
+        <span class="hint">Every change is a Chimera3D command: click one to edit it below.</span>
+        <span class="spacer"></span>
+        <button type="button" class="icon-btn" id="hist-copy" aria-label="Copy all commands" title="Copy the commands of this session"><svg class="ic"><use href="#i-copy"/></svg></button>
+      </div>
+      <div class="history" id="history" role="log" aria-label="What changed" tabindex="0"></div>
+      <form class="cmdbox" id="cmdbox" autocomplete="off">
+        <label for="cmd" class="prompt"><svg class="ic"><use href="#i-terminal"/></svg>c3d</label>
+        <input id="cmd" type="text" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="Type a command, like: add sphere ball 0.5 --at 1,0,0  (↑ for earlier ones, Tab completes)" aria-label="Chimera3D command">
+        <button type="submit" class="btn small" id="cmd-run">Run</button>
+      </form>
+    </section>
+  </main>
+
+  <div class="splitter v" id="split-right" role="separator" aria-orientation="vertical" aria-label="Resize the properties panel" tabindex="-1"></div>
+  <!-- right: the selection's properties -->
+  <aside class="props panel" id="props" aria-label="Properties">
+    <div class="props-body" id="props-body"></div>
+  </aside>
+
+  <footer class="statusbar" id="statusbar">
+    <span class="st-doc" id="st-doc"></span>
+    <span class="st-saved" id="st-saved"></span>
+    <span class="st-live" id="st-live" title="Live: changes made by agents show up here at once"><i class="dot"></i><span class="t">Connecting…</span></span>
+    <span class="st-busy" id="st-busy" hidden><span class="spinner small"></span><span class="t">Working…</span></span>
+    <span class="st-load" id="st-load" hidden></span>
+    <span class="spacer"></span>
+    <button type="button" class="st-problem" id="st-problem" hidden><svg class="ic"><use href="#i-warn"/></svg><span class="t"></span></button>
+    <span class="st-sel" id="st-sel"></span>
+    <span class="st-counts" id="st-counts"></span>
+  </footer>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite" aria-relevant="additions"></div>
+<div class="menu-layer" id="menu-layer"></div>
+
+<!-- Open (also in the Mac app: recent files and Chimera's chats; "Choose a file…" opens the system's panel there)
+     and Save As in a browser (the Mac app saves with its own panel) -->
+<dialog class="dlg files" id="dlg-files" aria-labelledby="files-title">
+  <div class="dlg-head"><h2 id="files-title">Open</h2><button type="button" class="icon-btn" data-close aria-label="Close"><svg class="ic"><use href="#i-close"/></svg></button></div>
+  <div class="files-body">
+    <nav class="places" id="files-places" aria-label="Places"></nav>
+    <div class="files-main">
+      <div class="files-where" id="files-where"></div>
+      <div class="files-list" id="files-list" role="listbox" aria-label="Files" tabindex="0"></div>
+    </div>
+  </div>
+  <div class="files-foot">
+    <div class="fld-row save-only"><label for="files-name">Name</label><input id="files-name" type="text" spellcheck="false" autocomplete="off"><select id="files-format" aria-label="File type"></select></div>
+    <div class="fld-row"><label for="files-path" id="files-path-label">Path</label><input id="files-path" type="text" spellcheck="false" autocomplete="off" placeholder="/full/path/to/a/file.glb"></div>
+    <div class="files-note" id="files-note"></div>
+    <div class="dlg-buttons"><button type="button" class="btn files-native" id="files-native" hidden>Choose a file…</button><button type="button" class="btn" data-close>Cancel</button><button type="button" class="btn primary" id="files-ok">Open</button></div>
+  </div>
+</dialog>
+
+<!-- a render of the scene -->
+<dialog class="dlg render" id="dlg-render" aria-labelledby="render-title">
+  <div class="dlg-head">
+    <h2 id="render-title">Render a preview</h2>
+    <label class="inline">View <select id="render-view"></select></label>
+    <label class="inline">Size <select id="render-size"><option value="512">512 px</option><option value="1024" selected>1024 px</option><option value="2048">2048 px</option></select></label>
+    <button type="button" class="btn primary small" id="render-go"><svg class="ic"><use href="#i-render"/></svg><span>Render</span></button>
+    <span class="spacer"></span>
+    <button type="button" class="icon-btn" data-close aria-label="Close"><svg class="ic"><use href="#i-close"/></svg></button>
+  </div>
+  <div class="render-stage" id="render-stage"><div class="render-msg" id="render-msg"></div><img id="render-img" alt="" hidden></div>
+  <div class="render-notes" id="render-notes" role="status" hidden></div>
+  <div class="render-foot">
+    <span class="path" id="render-path"></span><span class="spacer"></span>
+    <button type="button" class="btn small" id="render-reveal" hidden><svg class="ic"><use href="#i-reveal"/></svg><span>Show in Finder</span></button>
+    <button type="button" class="btn small" id="render-open" hidden><svg class="ic"><use href="#i-open"/></svg><span>Open</span></button>
+    <a class="btn small" id="render-download" hidden download><svg class="ic"><use href="#i-download"/></svg><span>Download</span></a>
+  </div>
+</dialog>
+
+<!-- help: basics, shortcuts, about -->
+<dialog class="dlg help" id="dlg-help" aria-labelledby="help-title">
+  <div class="dlg-head">
+    <h2 id="help-title">Chimera3D Studio</h2>
+    <div class="tabs" role="tablist" aria-label="Help">
+      <button type="button" role="tab" id="tab-basics" aria-controls="help-basics" aria-selected="true">Basics</button>
+      <button type="button" role="tab" id="tab-keys" aria-controls="help-keys" aria-selected="false">Shortcuts</button>
+      <button type="button" role="tab" id="tab-about" aria-controls="help-about" aria-selected="false">About</button>
+    </div>
+    <span class="spacer"></span>
+    <button type="button" class="icon-btn" data-close aria-label="Close"><svg class="ic"><use href="#i-close"/></svg></button>
+  </div>
+  <div class="help-body">
+    <section id="help-basics" role="tabpanel" aria-labelledby="tab-basics">
+      <p class="lead">Agents build scenes with Chimera3D in the terminal. The Studio is where you look at what they made and fix the details by hand.</p>
+      <ul class="tips">
+        <li><b>Live.</b> The Studio watches the scene: what an agent changes shows up at once (the dot in the status bar is green). Each agent change is an undo step too.</li>
+        <li><b>Select</b> by clicking in the view or in the list on the left (Shift-click adds). The panel on the right edits the selection; with nothing selected it edits the world and the lights.</li>
+        <li><b>Move, turn, resize</b> with the tools above the view and their handles, or type exact numbers on the right (drag a field's X/Y/Z label to scrub). Snap with <kbd class="mod"></kbd> while dragging, fine-tune with <kbd>Shift</kbd>.</li>
+        <li><b>A stray floor?</b> Select the object, open <i>Cut</i> on the right, slide the plane just above the floor and press Cut. Or Delete a loose part after <i>Separate loose parts</i>.</li>
+        <li><b>Every change is a command</b>, the same ones agents use. They are listed under History; click one to put it in the command box and run it again, changed.</li>
+        <li><b>Saving.</b> A scene (.c3d) saves as you go. A model file (.glb, .obj, .ply …) is edited in a copy: Save writes your changes back to the file.</li>
+      </ul>
+    </section>
+    <section id="help-keys" role="tabpanel" aria-labelledby="tab-keys" hidden><div class="keys" id="keys-table"></div></section>
+    <section id="help-about" role="tabpanel" aria-labelledby="tab-about" hidden><dl class="about" id="about-list"></dl></section>
+  </div>
+</dialog>
+
+<!-- a question with up to three answers -->
+<dialog class="dlg confirm" id="dlg-confirm" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+  <div class="confirm-body"><svg class="ic big"><use href="#i-warn"/></svg><div><h2 id="confirm-title"></h2><p id="confirm-text"></p></div></div>
+  <div class="dlg-buttons" id="confirm-buttons"></div>
+</dialog>
+
+<!-- Add > Text -->
+<dialog class="dlg small-dlg" id="dlg-text" aria-labelledby="text-title">
+  <div class="dlg-head"><h2 id="text-title">Add 3D text</h2><button type="button" class="icon-btn" data-close aria-label="Close"><svg class="ic"><use href="#i-close"/></svg></button></div>
+  <div class="form">
+    <label class="stack" for="text-words">Words <span class="muted">(a new line starts a new line of letters)</span></label>
+    <textarea id="text-words" rows="2" spellcheck="false" placeholder="HELLO"></textarea>
+    <div class="grid2">
+      <label class="stack">Letter height (m)<input id="text-size" type="text" inputmode="decimal" value="0.5"></label>
+      <label class="stack">Depth (m)<input id="text-depth" type="text" inputmode="decimal" value="0.2"></label>
+    </div>
+  </div>
+  <div class="dlg-buttons"><button type="button" class="btn" data-close>Cancel</button><button type="button" class="btn primary" id="text-ok">Add text</button></div>
+</dialog>
+
+<!-- shown until the first scene arrives, and when the page cannot work -->
+<div class="boot" id="boot" role="status">
+  <div class="boot-card">
+    <svg class="ic logo big"><use href="#i-logo"/></svg>
+    <h1>Chimera3D Studio</h1>
+    <p class="t" id="boot-text">Connecting to the Studio…</p>
+    <p class="d" id="boot-detail"></p>
+    <div class="row" id="boot-actions" hidden><button type="button" class="btn" id="boot-retry">Try again</button></div>
+  </div>
+</div>
+</body>
+</html>

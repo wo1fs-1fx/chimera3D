@@ -1,0 +1,234 @@
+[
+ {
+  "model": "qwen3.5:2b",
+  "prompt": "p1",
+  "hit": 1,
+  "of": 4,
+  "extra": 0,
+  "secs": 3.02,
+  "prompt_tokens": 2227,
+  "calls": [
+   [
+    "resize",
+    {
+     "meters": 4
+    }
+   ]
+  ],
+  "content": "I'll help you create a car model with those specifications. Let me start by resizing the model to 4 meters, then make it metallic, reduce triangle count to 5000, and finally export as GLB."
+ },
+ {
+  "model": "qwen3.5:2b",
+  "prompt": "p2",
+  "hit": 1,
+  "of": 2,
+  "extra": 0,
+  "secs": 1.8,
+  "prompt_tokens": 2212,
+  "calls": [
+   [
+    "rotate",
+    {
+     "axis": "z",
+     "degrees": 90
+    }
+   ]
+  ],
+  "content": "I'll turn the statue 90 degrees around the vertical axis (z-axis) and scale it to half its size."
+ },
+ {
+  "model": "qwen3.5:2b",
+  "prompt": "p3",
+  "hit": 0,
+  "of": 2,
+  "extra": 1,
+  "secs": 0.73,
+  "prompt_tokens": 2214,
+  "calls": [
+   [
+    "select",
+    {
+     "name": "DROP"
+    }
+   ]
+  ],
+  "content": "I'll help you add text to your scene and set up the camera. Let me first check if there's an existing model or object named \"DROP\" that I can work with."
+ },
+ {
+  "model": "qwen3.5:2b",
+  "prompt": "p4",
+  "hit": 1,
+  "of": 3,
+  "extra": 0,
+  "secs": 0.69,
+  "prompt_tokens": 2211,
+  "calls": [
+   [
+    "smooth",
+    {
+     "strength": 0.5
+    }
+   ]
+  ],
+  "content": "I'll help you smooth the mesh, fill any holes, and set the origin to the bottom center. Let me execute these commands in sequence."
+ },
+ {
+  "model": "qwen3.5:2b",
+  "prompt": "p5",
+  "hit": 1,
+  "of": 2,
+  "extra": 0,
+  "secs": 0.59,
+  "prompt_tokens": 2208,
+  "calls": [
+   [
+    "add_light",
+    {
+     "kind": "area",
+     "color": "orange",
+     "side": "left"
+    }
+   ]
+  ],
+  "content": ""
+ },
+ {
+  "model": "hydra:1.0",
+  "prompt": "p1",
+  "hit": 4,
+  "of": 4,
+  "extra": 0,
+  "secs": 5.42,
+  "prompt_tokens": 1540,
+  "calls": [
+   [
+    "resize",
+    {
+     "meters": 4
+    }
+   ],
+   [
+    "color",
+    {
+     "color": "red"
+    }
+   ],
+   [
+    "decimate",
+    {
+     "triangles": 5000
+    }
+   ],
+   [
+    "export",
+    {
+     "format": "glb"
+    }
+   ]
+  ],
+  "content": ""
+ },
+ {
+  "model": "hydra:1.0",
+  "prompt": "p2",
+  "hit": 2,
+  "of": 2,
+  "extra": 0,
+  "secs": 0.88,
+  "prompt_tokens": 1525,
+  "calls": [
+   [
+    "rotate",
+    {
+     "axis": "z",
+     "degrees": 90
+    }
+   ],
+   [
+    "scale",
+    {
+     "factor": 0.5
+    }
+   ]
+  ],
+  "content": ""
+ },
+ {
+  "model": "hydra:1.0",
+  "prompt": "p3",
+  "hit": 2,
+  "of": 2,
+  "extra": 0,
+  "secs": 1.07,
+  "prompt_tokens": 1527,
+  "calls": [
+   [
+    "add_text",
+    {
+     "text": "DROP",
+     "color": "gold",
+     "place": "above"
+    }
+   ],
+   [
+    "camera",
+    {
+     "preset": "orbit_slow",
+     "seconds": 8
+    }
+   ]
+  ],
+  "content": ""
+ },
+ {
+  "model": "hydra:1.0",
+  "prompt": "p4",
+  "hit": 3,
+  "of": 3,
+  "extra": 0,
+  "secs": 0.97,
+  "prompt_tokens": 1524,
+  "calls": [
+   [
+    "smooth",
+    {}
+   ],
+   [
+    "fill_holes",
+    {}
+   ],
+   [
+    "set_origin",
+    {
+     "where": "bottom"
+    }
+   ]
+  ],
+  "content": ""
+ },
+ {
+  "model": "hydra:1.0",
+  "prompt": "p5",
+  "hit": 2,
+  "of": 2,
+  "extra": 0,
+  "secs": 1.04,
+  "prompt_tokens": 1521,
+  "calls": [
+   [
+    "add_light",
+    {
+     "kind": "area",
+     "color": "yellow",
+     "side": "left",
+     "power": 100
+    }
+   ],
+   [
+    "render_preview",
+    {}
+   ]
+  ],
+  "content": ""
+ }
+]

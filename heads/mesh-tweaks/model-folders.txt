@@ -1,0 +1,16 @@
+# Where mesh-tweaks looks for a model named in the words. A chat attaches only pictures to a Head, so there you
+# name the model instead: "decimate test_photo__mesh to 20k triangles and export for mixxer", "make rock.glb red".
+# It is used only when nothing is attached and the edit needs a model.
+#
+# One folder per line: ~ is your home folder, {data} is Chimera3D's data folder (chimera3d.json); subfolders
+# are searched five levels deep. Only these folders are opened to the Head's sandbox, read-only. Chimera keeps
+# this Head to your own computers until you tick it in Settings -> Heads. Once it is lent, anyone it is lent
+# to can ask for a model from these folders by name and gets the edited copy back (a name that isn't found is
+# answered with these folders and up to six file names in them), so list only folders you are happy to share
+# from. Delete the lines to turn naming off. heads/install.sh keeps your changes to this file when it
+# installs the Head again.
+#
+# Chimera's own chat files (the files a splat-gen reply brought) are inside Chimera's data folder, which
+# Chimera never lets a Head read: save the file into one of these folders first.
+{data}/out
+~/Downloads

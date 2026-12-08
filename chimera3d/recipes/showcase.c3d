@@ -1,0 +1,10 @@
+# showcase: light rig, beat-synced camera move, animated preview, camera keys
+# param: preset=orbit  camera move (list them: campresets), like slingshot or idle
+# param: bpm=120  song tempo
+# param: bars=8  length in bars of 4 beats
+# param: lights=club|studio|soft|rim|neon|sunset|dark  light rig
+# example: recipe showcase slingshot 128 8
+lights {lights}
+cammove {preset} --bpm {bpm} --bars {bars}
+animate
+camexport

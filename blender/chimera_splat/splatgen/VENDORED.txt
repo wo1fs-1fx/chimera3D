@@ -1,0 +1,2 @@
+Copied from plugins/splatgen/splatgen by blender/build_extension.py on 2026-12-07 22:28:55.
+Do not edit here: edit the source and build again.

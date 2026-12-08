@@ -1,0 +1,199 @@
+# Chimera3D Studio
+
+The Studio is the window for **people**: open what agents made with Chimera3D (a scene, or a model file from Chimera's
+chat), look at it in 3D, and fix the small things by hand: turn a model the right way up, delete a stray floor, recolour,
+change a material, set the lights, then save it back or export it for Mixxer and Blender.
+
+Agents keep using the terminal (`c3d`, Chimera3D.app, the Heads). The Studio never changes anything agents see: every
+change it makes is an ordinary Chimera3D command line, run by the same code (`chimera3d.cli.run_lines`), so a scene
+edited by hand is exactly what an agent would have made with those commands. The History panel lists the lines.
+
+## Starting it
+
+| how | what you get |
+|---|---|
+| **Chimera3D Studio.app** (`.venv/bin/python tools/make_mac_app.py`) | its own window; Open With for .c3d .glb .gltf .obj .ply .stl .spz .splat; drop files on it; `chimera3d://open?file=<path>` |
+| `python -m chimera3d.studio [FILE]` (from this folder, with `PYTHONPATH=.` or the .venv) | the same page in your browser |
+
+Without a file it opens the **agents' scene** (`<data>/scenes/scene.c3d`, the one `c3d` and Chimera3D.app use), and
+shows what an agent does there as it happens. Options: `--scene PATH`, `--port N` (default: any free port),
+`--no-browser` (does not open the browser), `--allow-origin URL` (embedding, below), `--parent-pipe` (stop when stdin
+closes), `--token T`.
+
+The page needs the run's key (token), a new random one each run. To choose it yourself set `C3D_STUDIO_TOKEN`
+(`--token T` works too, but other accounts on the computer can read a program's arguments in the process list). The
+key never goes into a program's arguments when the browser opens: on a Mac without `$BROWSER`, the address reaches your
+default browser through osascript's input; with `$BROWSER` set (or if that fails) and on other systems, the browser
+opens a file only you can read (removed after 30 s) that leads to the page. In every mode the page's address with its
+key is also printed in the terminal (`Chimera3D Studio: <url>#token=<key>`), to open it in another browser.
+
+**In the app**, View > Reload loads the page again. If the app's server stops (it crashed, or was told to stop), the
+window shows its log and offers to start it again; Reload does the same. A server that has not started after 90
+seconds (a big agents' scene on a slow drive) is still waited for: the window says so and opens the page when it is
+ready, and from then on Reload starts a new one instead (before 90 seconds Reload waits for it too). The app is started by Finder or the Dock, so it does not see variables set
+in a shell (`CHIMERA_DATA`, `CHIMERA3D_DATA`, `C3D_SCENE` ...). To give it one, run for example
+`launchctl setenv CHIMERA_DATA "<Chimera's data folder>"`, then quit and reopen Chimera3D Studio (it lasts until you
+log out).
+
+## Documents
+
+* **A scene** (`.c3d`, such as the agents' scene): changes save as you make them, like agents' commands.
+* **A model file** (`.glb .gltf .obj .ply .stl .spz .splat`): it opens into a working scene of the Studio's own
+  (`<data>/scenes/studio/.run<pid>-<id>/<name>-<hash>.c3d`, removed when another document opens or the Studio stops;
+  one a crash left behind goes the next time a model opens). **Save** writes your changes back to the file in the same
+  format (a Mixxer file, `<name>__mesh.glb`, stays a Mixxer file). Until then the title shows it unsaved (in the app,
+  a dot in the window's close button), and the page or the app asks before you leave it, close the window or quit.
+  * If the format cannot hold some objects (a light or a camera in .obj .stl .ply .spz, points in .stl), Save says
+    which are not in the file and the document stays unsaved: Save As .glb keeps everything.
+  * If the file changed on disk since it was opened or saved (an agent wrote it), Save asks before replacing it.
+    Nothing else writes the open file unasked: an Export, or a line typed in the command box, that would write over it
+    asks first (or is stopped before it writes, and says why), even when nothing changed on disk, because it would
+    write only what it exports (Save writes the whole document).
+  * An .obj gives an object without a material `usemtl (null)` (a plain grey), so it never takes the material of the
+    object written before it.
+* **From Chimera**: Open > Chimera chats (in the app: File > Open from Chimera…) lists the 3D results Heads returned in
+  Chimera's chats, newest first. The Studio opens a copy (it never writes into Chimera's folder); **Save** writes it to
+  `<data>/out/<name>`, where the mesh-tweaks Head finds a model by its name ("decimate goblin to 20k triangles for
+  mixxer"). If that file is already there (you saved this result before), Save asks before replacing it: open it from
+  Open > Chimera3D exports to go on with those changes. While the Studio is open, a new 3D result in any Chimera chat
+  pops up with an Open button. When the Studio finds no Chimera chats, Open from Chimera says where it looked (see the
+  end of this page).
+* **Save As** writes a copy under another name or format (`.c3d`: the whole scene; a model format: a model file), which
+  the Studio then edits. It asks before replacing a file that is there. If the file was written but the Studio could
+  not open it next (its data drive went away), it says so and goes on editing the document it had. Saved from a scene
+  into a format that cannot hold everything (a light in an .obj), it says which objects are not in the file and that
+  the scene you saved from still has them, with a way to open that scene again.
+
+The Studio writes its files in one go (a temporary copy, then a rename): a crash can leave a
+`.<name>.<random>.studio-tmp` file beside one, which is safe to delete. A file it replaces keeps its permissions; a new
+one is readable by you only (0600), as c3d writes its files.
+
+Undo and redo go back up to 40 steps (copies kept in `<data>/scratch/studio/`, removed when the Studio closes); a
+change an agent makes while you watch is a step too. These are the Studio's own copies, not c3d's `.undoN` levels, so
+`c3d undo` in the terminal goes back over c3d's own saves only. Opening another document starts a new history; opening
+the scene that is already open (the Agents' scene button, or Open with its path) keeps it, and if its file was removed
+meanwhile, it becomes an empty scene again and Undo brings back what it held. If the Studio cannot keep an undo copy
+after a step (its data drive is full), it says so: Undo still takes that step back, but Redo can bring it back only if
+the Studio can write its copies again by then.
+
+**Quitting the app** with unsaved changes to a model file (or logging out, restarting, shutting down) asks Save, Don't
+Save or Cancel. Save keeps the quit (or the logout) waiting until the file is written, checks once more for a change
+made meanwhile, and then goes on; when it is not saved (you cancelled a question, the format left objects out, or it
+failed) the app stays open and says why. If writing takes more than a minute, the quit (or the logout) is called off
+so the Mac is not held up, and the window's title says it is still saving: once the file is written the app quits,
+asking first if you changed something meanwhile (a quit you started since decides instead). If the page has a
+question of its own open (for example "Replace its own colours?"), the quit is called off so you can answer it first.
+Closing the window while a quit waits only brings the window forward.
+
+The page's settings (panel sizes, view options, the command box's history and the like) are kept by the server in
+`<data>/scenes/studio/prefs.json`, so they come back in the app and in any browser (the app keeps no web data of its
+own between launches). Numbers JSON cannot carry (NaN, Infinity) are refused there.
+
+## What you can do
+
+* **Look**: orbit (drag), pan (right- or middle-drag, or Shift-drag), zoom (wheel or pinch); F frames the selection,
+  Home or A frames everything; 1 3 7 front, right, top (Ctrl: back, left, bottom), 5 perspective/orthographic, 0
+  through the camera.
+* **Select**: click in the view or the outliner (Shift adds); Esc clears.
+* **Move, turn, resize**: drag the gizmo's arrows, rings or handles (Cmd/Ctrl snaps to 0.1 m, 15 degrees, 0.1x; Shift is
+  finer), or type numbers in the Transform fields, or press G, R or S in the view then X, Y or Z to keep to one axis
+  (Shift+X: the other two; type a number for an exact amount; click or Enter to finish, Esc to cancel). Turning and
+  resizing keep an object that stands on the floor on the floor, as the commands do. Typed into the Scale field, a
+  turned object resizes along its own axes (`scale <obj> x,y,z --local`). The gizmo's handles and S then X, Y or Z
+  resize along the world axes they show (`scale <obj> x,y,z`): on a turned object that slants it, and the slant is
+  baked into its shape, as the preview shows. To stretch a turned object along its own sides, use the Scale field. An
+  even resize (the gizmo's ring, or S with no axis) never slants anything.
+* **Fix**: delete (Delete key), duplicate (Cmd/Ctrl+D), rename, hide; put on the floor, centre, fit to a size; cut away
+  a floor or a slab with a plane (Cut: pick the axis, slide the plane, keep above or below); split loose parts;
+  clean, weld, fill holes, smooth, fix normals, decimate; for points: point size, thin, denoise, crop.
+* **Look and light**: colour (replaces the colours of a photo mesh, point cloud or splats: the Studio asks first),
+  material presets (matte glossy plastic metal chrome gold glass emissive neon toon unlit; chrome and gold bring their
+  own colour, so the Studio asks first on a mesh with colours of its own), world colour and strength, light rigs
+  (studio soft rim club neon sunset dark), lights (add, power, colour, size, angle), a camera's lens (the camera renders
+  use stays the same: `camera <name> --lens <mm> --keep-active`).
+* **Add**: shapes, 3D text, lights, a camera.
+* **Out**: Export the whole scene (or only the selected object) for Blender, Mixxer or the web, into `<data>/out` (in
+  the app, File > Export exports the whole scene); an export that would write over the model file you have open asks
+  first. Render a preview with Chimera3D's own renderer; Show in Finder.
+* **Type**: the command box at the bottom runs any `c3d` line on the open scene (not `agent` or `models`: those stay in
+  the terminal). A line that would write over the model file you have open is stopped before it writes, and says why.
+
+## For other harnesses
+
+The Studio is a small local web app: start the server, read its ready line, then show the page and/or call the API.
+
+```
+python -m chimera3d.studio [FILE] --no-browser --port 0 [--parent-pipe] [--allow-origin http://localhost:5173]
+-> CHIMERA3D_STUDIO {"url": "http://127.0.0.1:52817/", "token": "...", "pid": 4242, "version": "0.1.0"}
+```
+
+(Set `C3D_STUDIO_TOKEN` in its environment to choose the token.)
+
+* **Show it**: in a browser tab or a WebView, load `url + "#token=" + token`. In an `<iframe>`, load
+  `url + "?embed=1#token=" + token` and start the server with `--allow-origin <your page's origin>` (which lets that
+  origin frame the page and also lets its own API calls through CORS).
+* **Drive it**: every `/api/` call needs the token in the header `X-C3D-Token: <token>`. A GET may give `?token=`
+  instead where a header cannot be set (EventSource, `<img>`); a POST takes it only in the header, with a JSON body
+  (`Content-Type: application/json`, a `Content-Length` of plain digits: `+0` is refused with 400). The server listens
+  on 127.0.0.1 only and checks the Host header. A request's line, headers and POST body must arrive within 20 s, and
+  any single read or write within 30 s; with 64 connections open, the oldest one that has not shown the token is closed
+  to make room (connections that showed it keep their place; a newcomer is turned away only when all of them have). A
+  request on a connection closed that way never runs, so it is safe to send again.
+
+| call | does |
+|---|---|
+| `GET /api/state` | the document (`doc`: kind, name, source, scene, dirty, version, can_undo, can_redo, problem, source_conflict ...), the scene summary (objects with transforms, bounds, world matrices, materials, lights, cameras), menus, `history` (below), `copy`, `places`, `chimera_looked` |
+| `GET /api/geometry/<object>[?max=N]` | one object's geometry: a small binary format (`chimera3d/studio/geometry.py` describes it) |
+| `GET /api/image/<name>` | one of the scene's pictures (textures), typed by its bytes (png, jpeg, webp, gif; else `application/octet-stream`) |
+| `GET /api/file?path=` | a file this run wrote, or one under `<data>/renders` or `<data>/out` (to show a render) |
+| `GET /api/files?where=recent\|out\|chimera\|downloads\|home` | scenes and models to open; `?path=<folder>` lists that folder (`~` works; the reply's `folder` is absolute) |
+| `GET /api/chimera` | Chimera's data folder and the 3D results in its chats |
+| `GET /api/events?token=` | Server-Sent Events (below) |
+| `GET /api/ping` | the server's version and the document's version |
+| `GET /api/prefs`, `POST /api/prefs {"prefs": {...}}` | the page's settings: one JSON object that POST replaces, up to 64 KB as UTF-8 JSON (over that the oldest `cmd-history` lines go first; the reply's `trimmed` says how many). NaN and Infinity are refused (GET never returns them: null instead). The object belongs to the page: send it back as you got it, or `{"prefs": {}}` to reset the page's settings |
+| `POST /api/run {"lines": ["rotate rock x 90", "ground rock"], "by"?, "force"?}` | run command lines (one undo step); returns each line's result. For a model document, a line that would write over the open model file (export, save with a model extension, a recipe ...) is stopped before it writes: `{ok: false, conflict: "changed" \| "exists" \| "open", path, message}` (`open`: nothing changed on disk, but it would write only part of the document over it); `force: true` lets it, and the document then stays unsaved. A reply may carry `note` (for example: the Studio could not keep an undo copy after this step) |
+| `POST /api/undo {"version"?, "steps"?, "outside"?, "ids"?}` | undo. With `version`: only if the document is still at that version (else `{ok: false, stale: true}`); `steps` (1-40) undoes several; `outside: true` only changes made outside the Studio; `ids` (history ids, oldest first) exactly the newest steps that have those ids (else `stale`) |
+| `POST /api/redo {"version"?}` | redo (`version` as for undo) |
+| `POST /api/open {"path": "/abs/file.glb"}` | open a scene or model (or a Chimera result, below); the scene already open keeps its history (`already: true`), also when its file was removed meanwhile (an empty scene, as an undo step) |
+| `POST /api/open-agents` | open the agents' scene |
+| `POST /api/save {"force"?}` | write the model back. When the file on disk is not the one opened or last saved: `{ok: false, conflict: "changed" \| "exists", path, message}`; `force: true` replaces it. `left_out: [names]`: the format cannot hold those objects; the file is written but the document stays unsaved |
+| `POST /api/save-as {"path", "replace"?}` | save under another name or format; a file that is there is replaced only with `replace: true` (else `{ok: false, exists: true, path, message}`). `{ok: false, written: true, path}`: the file was written but the Studio could not open it, and goes on with the document it had. `left_out` as for save. From a scene into a format that cannot hold everything: `not_in_file: [names]` and `kept_in` (the scene that still holds them) instead of `left_out`; the Studio now edits the written file, which is saved |
+| `POST /api/export {"target": "mixxer", "obj"?, "path"?, "format"?, "force"?}` | export into `<data>/out`: runs `export [path] --target T [--obj O] [--format F]` (whole scene without `obj`). For a model document, an export that would write over the open model file is stopped before it writes there: `{ok: false, conflict: "changed" \| "exists" \| "open", path, message}` as for run (the export's other files are written); `force: true` lets it replace the file, and the document then stays unsaved |
+| `POST /api/render {"view": "front", "size": 1024}` | a preview picture (`files[0]`), shown with `GET /api/file?path=` |
+| `POST /api/reveal {"path"}` | show a file in Finder (or the system's file manager) |
+| `POST /api/shutdown` | stop the server |
+
+Replies to run, undo, redo, open, save, save-as, export and render carry `doc` (the document after the call); Save and
+Save As replies also carry `version`, the document's version right after the save. A Chimera result opens with
+`{"path": "chimera:<chat>/<file>"}`, the `path` `GET /api/files?where=chimera` lists. The page changes a camera's lens
+with `camera <name> --lens <mm> --keep-active`, which leaves the camera renders use as it is (a new camera made with
+`--keep-active` does not become it either, unless the scene had no camera).
+
+* **Events** (`GET /api/events?token=`): `hello` {version, problem, source_conflict}; `changed` {version, by: studio,
+  outside, undo, redo, or the `by` a `/api/run` call gave; with `outside`, also `id`, that step's history id};
+  `opened` {version}; `saved` {version, path}; `history` {id, version} after every history entry; `problem` {version,
+  problem} when the scene file cannot be read or is gone (problem null: it is fine again), and {version, problem,
+  source_conflict} when the model file on disk stops or starts matching the document; `chimera-result` {ref, name,
+  plugin, title, bytes} for a new 3D result in a Chimera chat. A stream that (re)connects cannot know what changed
+  while it was away: read `/api/state` after every `hello`.
+* **History**: `state.history` is the last 80 entries, newest last (`history_older` says how many older ones the server
+  still has or has dropped; it keeps the last 2000). An entry is `{id, time, by, kind, lines, line_ok, ok, messages,
+  changed, undone}`. kind: `edit` (Studio or API lines), `outside` (an agent's change; no lines), `undo`, `redo`,
+  `file` (open, save, export; a removed scene made again). line_ok, per line: true (ran and kept), false (failed, a
+  write stopped over the open model file included, or not kept because saving failed), null (never ran). changed: it changed the scene (an undo step); undone: that step is undone now. An undo of
+  several steps has one line per step and its message on the last. `state.copy` is `{lines, cut}`: every line of this
+  session the History panel's Copy copies (the edits that changed the scene and are not undone, only the lines that ran
+  and were kept, oldest first), over all the entries the server keeps; cut: some were dropped (more than 2000 entries).
+* **In an iframe** loaded with `?embed=1`, the page talks to its parent with `postMessage`. It sends
+  `{source: "chimera3d-studio", type, ...}`: `ready` and `changed` {version, doc}, `selected` {names, name},
+  `saved` {path}, and `ran` {ok, message} (the answer to a `run`). It takes `{type: "open", path}`,
+  `{type: "run", lines}` and `{type: "select", name}` from the parent window only, and only when the parent's origin
+  was given with `--allow-origin`.
+* **On a Mac**, `open "chimera3d://open?file=/path/to/model.glb"` opens a file in Chimera3D Studio.app.
+
+The Studio reads Chimera's chats read-only, from `<Chimera data>/sessions`. `<Chimera data>` is
+`~/Library/Application Support/Chimera` on a Mac (`%APPDATA%\Chimera` on Windows, `~/.config/Chimera` on Linux), or
+`$CHIMERA_DATA` when it is set: the folder Chimera runs with (its `--data-dir`), the one that holds `sessions/`, not
+`sessions` itself. When it finds no chats there, `state.chimera_looked` names the folder it looked in. Chimera3D
+Studio.app does not see shell variables: use `launchctl setenv CHIMERA_DATA "<that folder>"` (above). Chimera itself
+needs no change.

@@ -1,0 +1,42 @@
+schema_version = "1.0.0"
+
+id = "chimera_splat"
+version = "0.1.2"
+name = "Chimera Splat"
+tagline = "Photo to depth mesh, point cloud and Gaussian splats"
+maintainer = "Chimera3D <noreply@example.com>"
+type = "add-on"
+tags = ["Import-Export", "Geometry Nodes", "Mesh"]
+
+blender_version_min = "5.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+copyright = [
+  "2026 Chimera3D authors",
+]
+
+platforms = ["macos-arm64", "windows-x64", "linux-x64"]
+
+# Copied in by blender/build_extension.py only for the build (from the Chimera3D SSD's wheels folder).
+wheels = [
+  "./wheels/onnxruntime-1.32.0-cp313-cp313-macosx_14_0_arm64.whl",
+  "./wheels/onnxruntime-1.32.0-cp313-cp313-win_amd64.whl",
+  "./wheels/onnxruntime-1.32.0-cp313-cp313-manylinux_2_28_x86_64.whl",
+  "./wheels/protobuf-7.36.2-py3-none-any.whl",
+  "./wheels/flatbuffers-25.12.19-py2.py3-none-any.whl",
+]
+
+[permissions]
+files = "Read photos and splat files, write exports and models"
+network = "Download depth models only when you press Fetch Model"
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  ".*",
+  "/*.zip",
+  "*.blend[1-9]",
+  "*.pyc",
+]

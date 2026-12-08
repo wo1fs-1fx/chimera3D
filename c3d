@@ -1,0 +1,5 @@
+#!/bin/sh
+# Chimera3D launcher: uses the project's own Python environment when present.
+HERE="$(cd "$(dirname "$0")" && pwd)"
+if [ -x "$HERE/.venv/bin/python" ]; then PY="$HERE/.venv/bin/python"; else PY="$(command -v python3)"; fi
+PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -m chimera3d "$@"

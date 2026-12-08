@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+# macOS and exFAT companions
+.DS_Store
+._*
+# this computer's own settings (data folder, Blender path): made by install.sh
+chimera3d.json

@@ -1,0 +1,12 @@
+# photo-points: photo -> point cloud: PLY for Blender, a Mixxer mesh, a preview
+# param: image  photo file: .jpg .png .webp
+# param: points=auto  how many points, like 200000 (auto = by detail)
+# param: detail=normal|draft|high  draft is fast, high is dense
+# param: name=auto  object name (auto = the photo's file name)
+# param: out=auto  folder for the files (auto = the out folder)
+# example: recipe photo-points cat.jpg 100000
+photo {image} points --points {points} --detail {detail} --name {name}
+denoise {name}
+export {out}/{slug}__points.ply --obj {name}
+export {out} mixxer --obj {name}
+views {name}

@@ -1,0 +1,630 @@
+{
+  "about": "Requests for the agent eval (tools/eval_agent.py). setup: c3d lines run before the agent, {dir} = the task's folder (the scene and its files live there; the agent's cwd), {assets} = the test assets folder. copy: [source, name in the task folder]. checks: machine checks on the final scene and the files (paths are relative to the task folder; data/ is the data folder, data/out the exports). held_out: added by the review after the tuning, to see how the prompts do on requests they were not tuned on. phase3: added for the phase 3 review findings (a wide object refined for Mixxer, dark grey, one warm light, stray points, a fast camera move); tuned on, so not held out.",
+  "version": 2,
+  "tasks": [
+    {
+      "id": "decimate-fit-mixxer",
+      "request": "Cut the rock down to 5000 triangles, make it 2 metres tall and export it for Mixxer.",
+      "setup": [
+        "add sphere rock 1 --segments 128",
+        "subdivide rock 1",
+        "noise rock 0.05"
+      ],
+      "checks": [
+        {
+          "tris": "rock",
+          "min": 3500,
+          "max": 5500
+        },
+        {
+          "size": "rock",
+          "axis": "z",
+          "value": 2.0,
+          "tol": 0.03
+        },
+        {
+          "file": "data/out/**/rock__mesh.glb"
+        }
+      ]
+    },
+    {
+      "id": "logo-neon",
+      "request": "Make a 3D text logo that says DROP with a neon pink material.",
+      "setup": [],
+      "checks": [
+        {
+          "text": "DROP"
+        },
+        {
+          "material": "@text",
+          "preset": [
+            "neon",
+            "emissive"
+          ]
+        },
+        {
+          "hue": "@text",
+          "value": 320,
+          "tol": 40,
+          "min_sat": 0.35
+        }
+      ]
+    },
+    {
+      "id": "lights-cam-128",
+      "request": "Add club lights and a slingshot camera move at 128 bpm for 8 bars.",
+      "setup": [
+        "add cube speaker 1"
+      ],
+      "checks": [
+        {
+          "count": "light",
+          "min": 3
+        },
+        {
+          "camanim": true,
+          "preset": [
+            "slingshot",
+            "MB15"
+          ],
+          "bpm": 128,
+          "bars": 8
+        }
+      ]
+    },
+    {
+      "id": "fix-broken",
+      "request": "The vase mesh has a hole at the top and its normals point inward. Fix it.",
+      "setup": [
+        "add sphere vase 1 --segments 32",
+        "cut vase z 0.8 below",
+        "normals vase flip"
+      ],
+      "checks": [
+        {
+          "open_edges": "vase",
+          "max": 0
+        },
+        {
+          "outward": "vase"
+        }
+      ]
+    },
+    {
+      "id": "recolor-red",
+      "request": "Paint the box red.",
+      "setup": [
+        "add cube box 1 --color blue"
+      ],
+      "checks": [
+        {
+          "hue": "box",
+          "value": 0,
+          "tol": 25,
+          "min_sat": 0.45
+        }
+      ]
+    },
+    {
+      "id": "yup-upright",
+      "request": "The statue came from a Y-up program and now lies on its back. Stand it upright.",
+      "setup": [
+        "add cone statue --radius 0.4 --height 2",
+        "rotate statue x -90",
+        "apply statue"
+      ],
+      "checks": [
+        {
+          "upright": "statue",
+          "min_height": 1.9
+        },
+        {
+          "tip_up": "statue"
+        },
+        {
+          "size": "statue",
+          "axis": "z",
+          "value": 2.0,
+          "tol": 0.03
+        }
+      ]
+    },
+    {
+      "id": "photo-mixxer",
+      "request": "Turn the photo photo.png into 3D files for Mixxer.",
+      "setup": [],
+      "copy": [
+        [
+          "{assets}/test_photo.png",
+          "photo.png"
+        ]
+      ],
+      "needs": [
+        "depth-model",
+        "assets"
+      ],
+      "checks": [
+        {
+          "file": "data/out/**/*__mesh.glb"
+        },
+        {
+          "file": "data/out/**/*__photo.png"
+        }
+      ]
+    },
+    {
+      "id": "half-size",
+      "request": "Make the vase half as big.",
+      "setup": [
+        "add cylinder vase 0.6 --height 1"
+      ],
+      "checks": [
+        {
+          "size": "vase",
+          "axis": "z",
+          "value": 0.5,
+          "tol": 0.03
+        },
+        {
+          "size": "vase",
+          "axis": "x",
+          "value": 0.3,
+          "tol": 0.03
+        }
+      ]
+    },
+    {
+      "id": "turn-90",
+      "request": "Turn the bench 90 degrees around the vertical axis.",
+      "setup": [
+        "add cube bench 2,0.5,0.5"
+      ],
+      "checks": [
+        {
+          "size": "bench",
+          "axis": "x",
+          "value": 0.5,
+          "tol": 0.03
+        },
+        {
+          "size": "bench",
+          "axis": "y",
+          "value": 2.0,
+          "tol": 0.03
+        }
+      ]
+    },
+    {
+      "id": "export-ply",
+      "request": "Export the scan as a PLY file for Blender.",
+      "setup": [
+        "add sphere ball 1",
+        "sample ball 5000 --name scan",
+        "delete ball"
+      ],
+      "checks": [
+        {
+          "file": "data/out/**/*.ply"
+        },
+        {
+          "count": "points",
+          "min": 1
+        }
+      ]
+    },
+    {
+      "id": "gold-ring",
+      "request": "Make the ring gold.",
+      "setup": [
+        "add torus ring 1"
+      ],
+      "checks": [
+        {
+          "material": "ring",
+          "preset": [
+            "gold",
+            "metal"
+          ]
+        },
+        {
+          "hue": "ring",
+          "value": 45,
+          "tol": 20,
+          "min_sat": 0.3
+        }
+      ]
+    },
+    {
+      "id": "text-two-lines",
+      "request": "Write HELLO on the first line and WORLD on the second line, in white letters 0.5 m tall.",
+      "setup": [],
+      "checks": [
+        {
+          "text": "HELLO|WORLD"
+        },
+        {
+          "text_size": "@text",
+          "value": 0.5,
+          "tol": 0.05
+        },
+        {
+          "white": "@text"
+        }
+      ]
+    },
+    {
+      "id": "center-floor",
+      "request": "Put the rock in the middle of the floor.",
+      "setup": [
+        "add ico rock 1 --at 3,2,1.5"
+      ],
+      "checks": [
+        {
+          "center_xy": "rock",
+          "tol": 0.05
+        },
+        {
+          "bottom": "rock",
+          "value": 0.0,
+          "tol": 0.02
+        }
+      ]
+    },
+    {
+      "id": "lowpoly-1000",
+      "request": "Give the rock a low-poly look with about 1000 triangles.",
+      "setup": [
+        "add sphere rock 1 --segments 96",
+        "subdivide rock 1",
+        "noise rock 0.04"
+      ],
+      "checks": [
+        {
+          "tris": "rock",
+          "min": 600,
+          "max": 1400
+        },
+        {
+          "flat": "rock"
+        }
+      ]
+    },
+    {
+      "id": "orbit-10s",
+      "request": "Add a slow orbiting camera move that lasts 10 seconds.",
+      "setup": [
+        "add cube box 1"
+      ],
+      "checks": [
+        {
+          "camanim": true,
+          "frames": 240,
+          "frames_tol": 12,
+          "motion": [
+            "calm"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "shrink-1mb",
+      "request": "The rock file is too big for Mixxer. Export the rock for Mixxer as a file under 1 MB.",
+      "setup": [
+        "add sphere rock 1 --segments 128",
+        "subdivide rock 2",
+        "noise rock 0.05"
+      ],
+      "checks": [
+        {
+          "file": "data/out/**/rock__mesh.glb",
+          "max_bytes": 1048576
+        }
+      ]
+    },
+    {
+      "id": "dark-blue-world",
+      "request": "Make the background dark blue.",
+      "setup": [
+        "add cube box 1"
+      ],
+      "checks": [
+        {
+          "world": true,
+          "hue": 225,
+          "tol": 30,
+          "max_value": 0.55,
+          "min_sat": 0.3
+        }
+      ]
+    },
+    {
+      "id": "row-of-posts",
+      "request": "Make a row of 5 posts, 2 metres apart.",
+      "setup": [
+        "add cylinder post 0.2 --height 1.5"
+      ],
+      "checks": [
+        {
+          "parts": "post",
+          "min": 5
+        },
+        {
+          "spacing": "post",
+          "value": 2.0,
+          "tol": 0.1
+        }
+      ]
+    },
+    {
+      "id": "import-fit",
+      "request": "Import boulder.glb and make it 3 metres long.",
+      "setup": [
+        "add ico boulder 1",
+        "scale boulder 1.6,1,0.8",
+        "apply boulder",
+        "export {dir}/boulder.glb --obj boulder",
+        "new"
+      ],
+      "checks": [
+        {
+          "count": "mesh",
+          "min": 1,
+          "max": 1
+        },
+        {
+          "size": "@mesh",
+          "axis": "longest",
+          "value": 3.0,
+          "tol": 0.03
+        }
+      ]
+    },
+    {
+      "id": "scatter-points",
+      "request": "Scatter 20000 points on the rock's surface.",
+      "setup": [
+        "add sphere rock 1"
+      ],
+      "checks": [
+        {
+          "points": "@points",
+          "min": 18000,
+          "max": 22000
+        }
+      ]
+    },
+    {
+      "id": "sunset-render",
+      "request": "Light the scene with the sunset light rig and render a preview picture.",
+      "setup": [
+        "add torus donut 1",
+        "add cube box 0.5 --at 1.5,0,0"
+      ],
+      "checks": [
+        {
+          "count": "light",
+          "min": 1
+        },
+        {
+          "file": "data/renders/**/*.png"
+        }
+      ]
+    },
+    {
+      "id": "gradient-tower",
+      "request": "Colour the tower with a gradient from blue at the bottom to pink at the top.",
+      "setup": [
+        "add cylinder tower 0.5 --height 2",
+        "subdivide tower 2"
+      ],
+      "checks": [
+        {
+          "gradient": "tower",
+          "bottom_hue": 220,
+          "top_hue": 325,
+          "tol": 40
+        }
+      ]
+    },
+    {
+      "id": "mixxer-ready-file",
+      "request": "Get statue.glb ready for Mixxer.",
+      "setup": [
+        "add sphere statue 1 --segments 160",
+        "subdivide statue 1",
+        "noise statue 0.03",
+        "export {dir}/statue.glb --obj statue",
+        "new"
+      ],
+      "checks": [
+        {
+          "file": "data/out/**/*__mesh.glb"
+        },
+        {
+          "verts": "@mesh",
+          "max": 65535
+        }
+      ]
+    },
+    {
+      "id": "copy-right",
+      "held_out": true,
+      "request": "Make a copy of the chair and put the copy 2 metres to the right of it.",
+      "setup": [
+        "add cube chair 0.5"
+      ],
+      "checks": [
+        {
+          "parts": "chair",
+          "min": 2
+        },
+        {
+          "spacing": "chair",
+          "value": 2.0,
+          "tol": 0.1
+        }
+      ]
+    },
+    {
+      "id": "spotlight",
+      "held_out": true,
+      "request": "Add a spotlight above the statue.",
+      "setup": [
+        "add cone statue --radius 0.3 --height 1.5"
+      ],
+      "checks": [
+        {
+          "light": "spot",
+          "above": "statue"
+        }
+      ]
+    },
+    {
+      "id": "web-export",
+      "held_out": true,
+      "request": "Export the rock for the web.",
+      "setup": [
+        "add ico rock 1"
+      ],
+      "checks": [
+        {
+          "file": "data/out/**/rock*.glb"
+        }
+      ]
+    },
+    {
+      "id": "glass-vase",
+      "held_out": true,
+      "request": "Make the vase look like glass.",
+      "setup": [
+        "add cylinder vase 0.4 --height 0.8"
+      ],
+      "checks": [
+        {
+          "material": "vase",
+          "preset": [
+            "glass"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "lift-ball",
+      "held_out": true,
+      "request": "Lift the ball 1 metre up.",
+      "setup": [
+        "add sphere ball 0.5"
+      ],
+      "checks": [
+        {
+          "bottom": "ball",
+          "value": 1.0,
+          "tol": 0.02
+        }
+      ]
+    },
+    {
+      "id": "wide-mixxer-smallest",
+      "request": "Make the slab 2 metres tall, cut its triangles in half and export the smallest file for Mixxer.",
+      "setup": [
+        "add sphere slab 1 --segments 96",
+        "scale slab 4,1,1",
+        "apply slab",
+        "noise slab 0.02"
+      ],
+      "checks": [
+        {
+          "size": "slab",
+          "axis": "z",
+          "value": 2.0,
+          "tol": 0.03
+        },
+        {
+          "tris": "slab",
+          "min": 4000,
+          "max": 5000
+        },
+        {
+          "file": "data/out/**/slab__mesh.glb"
+        }
+      ],
+      "phase3": true
+    },
+    {
+      "id": "dark-grey-rock",
+      "request": "Change the rock to a dark grey.",
+      "setup": [
+        "add ico rock 1 --color orange"
+      ],
+      "checks": [
+        {
+          "grey": "rock",
+          "max_value": 0.4
+        }
+      ],
+      "phase3": true
+    },
+    {
+      "id": "warm-key-light",
+      "request": "Add a warm key light from the left.",
+      "setup": [
+        "add cube box 1 --color white"
+      ],
+      "checks": [
+        {
+          "light_side": "left",
+          "warm": true
+        },
+        {
+          "white": "box"
+        }
+      ],
+      "phase3": true
+    },
+    {
+      "id": "stray-points",
+      "request": "Remove the stray floating points from the point cloud.",
+      "setup": [
+        "add sphere ball 1",
+        "sample ball 20000 --name scan",
+        "add sphere halo 5 --at 0,0,-2",
+        "sample halo 80 --name stray",
+        "join scan stray --name scan",
+        "delete ball",
+        "delete halo"
+      ],
+      "checks": [
+        {
+          "points": "scan",
+          "min": 18000,
+          "max": 20005
+        },
+        {
+          "size": "scan",
+          "axis": "longest",
+          "value": 1.0,
+          "tol": 0.1
+        }
+      ],
+      "phase3": true
+    },
+    {
+      "id": "fast-cam-140",
+      "request": "Add a fast camera move for a 140 bpm track, 16 bars.",
+      "setup": [
+        "add cube speaker 1"
+      ],
+      "checks": [
+        {
+          "camanim": true,
+          "bpm": 140,
+          "bars": 16,
+          "motion": [
+            "fast"
+          ]
+        }
+      ],
+      "phase3": true
+    }
+  ]
+}
