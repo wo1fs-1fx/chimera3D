@@ -1017,3 +1017,28 @@ def test_the_recipe_tool_leaves_expert_options_out():
     a = A()
     desc = a.recipe_tool()["function"]["description"]
     assert "draco" not in desc and "splat=spz|ply" in desc
+
+
+def test_request_notes_for_where_models_went_wrong(tmp_path):
+    from chimera3d.cli import Session, run_lines
+    ag = A()
+    sp = str(tmp_path / "s.c3d")
+    run_lines(["add sphere rock 1"], sp)
+    ses = Session(sp)
+    n = ag.request_notes("Three spheres with radii 0.5, 0.35 and 0.25, each resting on the one below.", ses)
+    assert any("--radius" in x for x in n) and any("--onto" in x for x in n)
+    n = ag.request_notes("Remove the floating bits around the rock.", ses)
+    assert any("clean <obj> --bits" in x for x in n)
+    assert "clean" in ag.request_hints("Remove the floating bits around the rock.")
+    assert "delete" not in ag.request_hints("Remove the floating bits around the rock.")
+    assert not any("--bits" in x for x in ag.request_notes("Remove the stray floating points.", ses))   # points
+    assert ag.request_notes("Paint the rock red.", ses) == []
+    assert not any("rigged" in x for x in ag.request_notes("Keep its skeleton.", ses))   # nothing rigged here
+    sc = ses.scene
+    sc.objects["rock"].meta["rig"] = {"bones": 65, "animations": 20}
+    n = ag.request_notes("Make it lighter, keeping its skeleton and all its animations.", ses)
+    assert any("rock came from a rigged file" in x and "65 bones) and 20 animations were not kept" in x for x in n)
+    p = ag.system_prompt(ses, "Make it lighter, keeping its skeleton and all its animations.")
+    head = "For this request these commands may help:"
+    hints = p.split(head, 1)[1].split("\n\n", 1)[0] if head in p else ""
+    assert "Notes for this request:" in p and "animate" not in hints        # (its own animations: no preview)

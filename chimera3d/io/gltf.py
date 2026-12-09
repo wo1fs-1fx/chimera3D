@@ -641,8 +641,6 @@ class _Reader:
     def build_mesh(self, mi: int, wm: np.ndarray, skin: Optional[np.ndarray], name: str) -> List[Obj]:
         tri, pts, gs = self.mesh_parts(mi)
         objs: List[Obj] = []
-        if skin is not None:
-            self.note("skinned meshes imported in their rest pose")
         m3 = C4_TO_C3D @ wm
         flip = np.linalg.det(m3[:3, :3]) < 0
         if tri:
@@ -1006,6 +1004,11 @@ class _Reader:
                 skin = self._skin_matrices(node, world)
                 skinned_nodes += skin is not None
                 for o in self.build_mesh(node["mesh"], wm, skin, oname):
+                    if skin is not None:
+                        # what this file had that Chimera3D does not keep (shown by info and the agent's scene
+                        # summary, so a model knows the skeleton is gone rather than looking for it)
+                        o.meta["rig"] = {"bones": int(len(skin)),
+                                         "animations": len(self.doc.get("animations") or [])}
                     self.sc.add(o)
                 if "EXT_mesh_gpu_instancing" in (node.get("extensions") or {}):
                     self.note("GPU instances (EXT_mesh_gpu_instancing) imported once")
@@ -1026,8 +1029,15 @@ class _Reader:
         if any(len(m.get("primitives", [])) and any("targets" in p for p in m["primitives"])
                for m in self.doc.get("meshes", [])):
             self.note("morph targets ignored (base shape kept)")
-        if self.doc.get("animations") and not any(o.kind == "camera" and o.data.anim is not None
-                                                  for o in self.sc.objects.values()):
+        if skinned_nodes:
+            bones = max((int(o.meta["rig"]["bones"]) for o in self.sc.objects.values()
+                         if isinstance(o.meta, dict) and "rig" in o.meta), default=0)
+            n_an = len(self.doc.get("animations") or [])
+            self.note(f"a rigged file: its skeleton ({bones} bone{'s' if bones != 1 else ''})"
+                      + (f" and {n_an} animation{'s' if n_an != 1 else ''}" if n_an else "")
+                      + f" {'are' if n_an else 'is'} not kept (Chimera3D keeps the mesh, in its rest pose)")
+        elif self.doc.get("animations") and not any(o.kind == "camera" and o.data.anim is not None
+                                                    for o in self.sc.objects.values()):
             self.note("object animations ignored (first frame kept)")
         if self.notes:
             self.sc.meta["io_notes"] = list(self.notes)

@@ -983,6 +983,13 @@ class Scene:
             parts.append("hidden")
         if o.parent:
             parts.append(f"parent {o.parent}")
+        rig = o.meta.get("rig") if isinstance(o.meta, dict) else None
+        if isinstance(rig, dict):
+            # came from a rigged file: the skeleton and animations were left behind on import
+            an, nb = int(rig.get("animations") or 0), int(rig.get("bones") or 0)
+            parts.append(f"(static: its skeleton of {nb} bone{'s' if nb != 1 else ''}"
+                         + (f" and {an} animation{'s' if an != 1 else ''}" if an else "")
+                         + f" {'were' if an else 'was'} not kept on import)")
         return " ".join(parts)
 
     def summary(self, max_objects: int = 25) -> str:

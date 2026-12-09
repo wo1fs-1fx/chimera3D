@@ -351,3 +351,18 @@ def test_a_lone_decimal_comma_with_a_zero_is_one_size(c3d):
     assert np.allclose(dims("s"), 0.5, atol=1e-6) and np.allclose(dims("k"), 0.25, atol=1e-6)
     assert np.allclose(dims("c2"), [0.5, 0.5, 2], atol=1e-5)      # two sizes as before (width, height)
     assert np.allclose(dims("c"), [1, 1, 5], atol=1e-5)
+
+
+def test_add_says_the_radius_and_stands_onto_another(c3d):
+    ok, res = c3d("add sphere bottom --radius 0.5")
+    assert ok and res[0]["message"].startswith("added sphere 'bottom' 1x1x1m (radius 0.5)"), res[0]["message"]
+    ok, res = c3d("add sphere middle 0.7 --onto bottom")
+    msg = res[0]["message"]
+    assert ok and "(radius 0.35)" in msg and "bottom at z=1 (on top of bottom, centred)" in msg, msg
+    ok, res = c3d("add cone hat 0.4 --at 5,5,0 --onto middle")
+    assert ok and "--onto places it, so --at was left out" in res[0]["message"]
+    sc = c3d.load()
+    lo, hi = sc.bounds(sc.objects["hat"])
+    assert np.allclose([lo[2], (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2], [1.7, 0, 0], atol=1e-6)
+    ok, res = c3d("add cube box 1")
+    assert ok and "radius" not in res[0]["message"]

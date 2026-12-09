@@ -2291,3 +2291,54 @@ def test_big_textures_are_read_reduced_for_baking(tmp_path):
     assert cv.decode_image(buf.getvalue()).shape == (300, 5000, 4)
     png, scaled = png_picture(buf.getvalue(), "image/png", max_side=2048)
     assert scaled and Image.open(_io.BytesIO(png)).size == (2048, 123)
+
+
+def _skinned_glb(tmp_path, animations=2):
+    """A one-triangle skinned mesh on a 3-bone skin with some (empty-channel) animations."""
+    g = GB()
+    pos = g.arr(np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32), 5126, "VEC3")
+    joints = g.arr(np.zeros((3, 4), np.uint8), 5121, "VEC4")
+    w = np.zeros((3, 4), np.float32)
+    w[:, 0] = 1
+    weights = g.arr(w, 5126, "VEC4")
+    ib = g.arr(np.tile(np.eye(4, dtype=np.float32).reshape(1, 16), (3, 1)), 5126, "MAT4")
+    mi = g.mesh([{"attributes": {"POSITION": pos, "JOINTS_0": joints, "WEIGHTS_0": weights}}])
+    j0 = g.node(name="hips", translation=[0, 0, 0])
+    j1 = g.node(name="spine", translation=[0, 1, 0])
+    j2 = g.node(name="head", translation=[0, 2, 0])
+    g.node(name="body", mesh=mi, skin=0)
+    g.doc["skins"] = [{"joints": [j0, j1, j2], "inverseBindMatrices": ib}]
+    t = g.arr(np.array([0.0, 1.0], np.float32), 5126, "SCALAR")
+    r = g.arr(np.array([[0, 0, 0, 1], [0, 0, 0, 1]], np.float32), 5126, "VEC4")
+    g.doc["animations"] = [{"name": f"clip{i}", "samplers": [{"input": t, "output": r}],
+                            "channels": [{"sampler": 0, "target": {"node": j1, "path": "rotation"}}]}
+                           for i in range(animations)]
+    path = tmp_path / "rigged.glb"
+    path.write_bytes(g.glb())
+    return path
+
+
+def test_a_rigged_file_says_what_was_not_kept(tmp_path):
+    # the skeleton and animations are not kept: the mesh says so (info, the agent's scene summary), not only the
+    # import's one-time note, so a model asked to keep them, or to drop them, knows they are already gone
+    sc = load_file(str(_skinned_glb(tmp_path)))
+    o = only(sc, "mesh")
+    assert o.meta["rig"] == {"bones": 3, "animations": 2}
+    notes = sc.meta.get("io_notes") or []
+    assert any("a rigged file: its skeleton (3 bones) and 2 animations are not kept" in n for n in notes), notes
+    assert "(static: its skeleton of 3 bones and 2 animations were not kept on import)" in sc.describe_object(o)
+    one = load_file(str(_skinned_glb(tmp_path, animations=0)))
+    assert any("its skeleton (3 bones) is not kept" in n for n in one.meta.get("io_notes") or [])
+    assert "(static: its skeleton of 3 bones was not kept on import)" in one.describe_object(only(one, "mesh"))
+
+
+def test_export_says_a_rigged_mesh_is_static(tmp_path, c3d):
+    path = _skinned_glb(tmp_path)
+    ok, res = c3d(f"import {path} body")
+    assert ok and "skeleton (3 bones)" in res[-1]["message"]
+    ok, res = c3d("save keep.c3d; info")                 # the note travels with the scene file
+    assert ok and "static: its skeleton of 3 bones" in res[-1]["message"]
+    ok, res = c3d(f"export {tmp_path / 'out.glb'}")
+    assert ok and "body: a static mesh, without the skeleton and animations its file had" in res[-1]["message"]
+    ok, res = c3d("add cube box; export box")            # an ordinary mesh: no such note
+    assert ok and "static mesh" not in res[-1]["message"]

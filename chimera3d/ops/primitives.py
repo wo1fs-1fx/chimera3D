@@ -264,6 +264,9 @@ def _opt_num(v, what: str, notes: List[str]) -> Optional[float]:
     return f
 
 
+RADIUS_SHAPES = ("sphere", "ico", "cylinder", "cone", "capsule", "disc")
+
+
 @command("add", group="shape", summary="add a shape standing on the floor: add cube box",
          args=[Arg("shape", "str", "cube sphere ico cylinder cone torus plane grid capsule pyramid tube disc"),
                Arg("name", "str", "object name; the shape's name if left out", default=None),
@@ -275,11 +278,22 @@ def _opt_num(v, what: str, notes: List[str]) -> Optional[float]:
                    default="auto", flag=True),
                Arg("thickness", "str", "tube wall / torus tube thickness in m", default="auto", flag=True),
                Arg("at", "vec3", "where the bottom centre goes", default=(0.0, 0.0, 0.0), flag=True),
-               Arg("color", "color", "colour like red or ff0044 (hex)", default=None, flag=True)],
+               Arg("color", "color", "colour like red or ff0044 (hex)", default=None, flag=True),
+               Arg("onto", "str", "stand it on top of this object, centred on it", default=None, flag=True,
+                   show="[--onto obj]")],
          example="add sphere ball 0.5 --at 1,0,0 --color red", aliases=["create", "spawn", "primitive"])
 def add_cmd(scene: Scene, shape, name=None, size=SIZE, radius="auto", height="auto", segments="auto",
-            thickness="auto", at=(0.0, 0.0, 0.0), color=None):
+            thickness="auto", at=(0.0, 0.0, 0.0), color=None, onto=None):
     notes: List[str] = []
+    base_obj = None
+    if onto is not None:
+        base_obj = scene.get(str(onto), ("mesh", "points", "splats"))
+        bb = scene.bounds(base_obj)
+        if bb is None:
+            raise C3DError(f"add: {base_obj.name} has no geometry to stand on")
+        if np.any(np.abs(np.asarray(at, dtype=np.float64)) > 1e-9):
+            notes.append("--onto places it, so --at was left out")
+        at = ((bb[0][0] + bb[1][0]) / 2, (bb[0][1] + bb[1][1]) / 2, bb[1][2])
     size_typed = not isinstance(size, _DefSize)
     try:
         shp, note = _resolve_shape(shape)
@@ -353,10 +367,15 @@ def add_cmd(scene: Scene, shape, name=None, size=SIZE, radius="auto", height="au
         apply_color(scene, o, color)
     dims_txt = "x".join(_dim(e) for e in ext)
     parts = [f"added {shp} '{o.name}' {dims_txt}m"]
+    if shp in RADIUS_SHAPES:
+        # size is a width: a radius said in the request shows up here as half of it
+        parts[0] += f" (radius {_dim(ext[0] / 2)})"
     if seg is not None or shp in ROUND or shp == "grid":
         parts.append(f"{mesh.n_faces:,} tris")
     where = f"bottom at z={fmt_num(at[2], 2)}"
-    if abs(at[0]) > 1e-9 or abs(at[1]) > 1e-9:
+    if base_obj is not None:
+        where += f" (on top of {base_obj.name}, centred)"
+    elif abs(at[0]) > 1e-9 or abs(at[1]) > 1e-9:
         where += f" (x={fmt_num(at[0], 2)} y={fmt_num(at[1], 2)})"
     parts.append(where)
     if color is not None:

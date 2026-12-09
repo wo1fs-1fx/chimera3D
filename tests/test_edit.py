@@ -813,3 +813,40 @@ def test_planar_loops_random_holes_never_overlap():
         expect = mu.polygon_area2d(outer) + sum(mu.polygon_area2d(h) for h in holes)
         assert len(tris) == len(pts) - 2 + 2 * len(holes), trial
         assert np.isclose(a.sum(), expect, rtol=1e-9) and a.min() > -1e-9, trial
+
+
+def test_clean_bits_removes_floating_bits_and_keeps_bigger_pieces(c3d):
+    # a 3D generator's floating bits: tiny loose pieces around the main one. --bits takes them in one step;
+    # a piece too big to be a bit (a wheel, a second rock) stays, and the result says so
+    ok, res = c3d("add sphere ball 2 --segments 128; add cube a 0.05 --at 1.4,0,1; add cube b 0.04 --at -1.3,0.2,1.5; "
+                  "add ico c 0.06 --segments 1 --at 0,1.3,0.4; add cube big 0.7 --at 2.6,0,0")
+    assert ok, res[-1]
+    ico = c3d.load().objects["c"].data.n_faces
+    ok, res = c3d("join ball a b c big --name ball")
+    assert ok, res[-1]
+    before = c3d.load().objects["ball"].data.n_faces
+    ok, res = c3d("clean ball")                          # plain clean: these are no specks (too many triangles)
+    assert ok and "loose bits" not in res[-1]["message"]
+    ok, res = c3d("clean ball --bits")
+    msg = res[-1]["message"]
+    assert ok and "3 loose bits" in msg and "kept 1 loose piece too big to be bits" in msg, msg
+    m = c3d.load().objects["ball"].data
+    from chimera3d import mesh_utils as mu
+    assert mu.loose_parts(m.positions, m.faces)[1] == 2               # the ball and the big cube
+    assert m.n_faces == before - 12 - 12 - ico
+    ok, res = c3d("clean ball --bits")
+    assert ok and "already clean" in res[-1]["message"] and "1 loose piece too big to be bits" in res[-1]["message"]
+
+
+def test_clean_bits_leaves_one_piece_alone(c3d):
+    ok, res = c3d("add sphere ball 1; clean ball --bits")     # (its UV seam is no cut)
+    assert ok and "already clean" in res[-1]["message"] and "loose" not in res[-1]["message"]
+
+
+def test_cut_says_where_along_the_object_it_cut(c3d):
+    # a cut meant 3 cm up from a model's bottom, typed from z=0 on a model that starts at z=-0.5, shows as the top half
+    ok, res = c3d("add cube box 1 --at 0,0,-0.5; cut box z 0.03 above")
+    msg = res[-1]["message"]
+    assert ok and "(it spanned z -0.5..0.5): kept above, the top 47% of it" in msg, msg
+    ok, res = c3d("add cube slab 1; cut slab z 0.9 below")
+    assert ok and "kept below, the bottom 90% of it" in res[-1]["message"]

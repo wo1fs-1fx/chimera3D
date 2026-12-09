@@ -32,12 +32,12 @@ center <obj> [xyz|xy|x|y|z|xz|yz] - move its center to 0,0,0 (xy keeps height)
 duplicate <obj> [name] .. - copy an object (optionally moved by --offset)
 fit <obj> <size> [longest|height|width|depth|x|y|z] - scale evenly so its size is N metres
 ground <obj> - put its bottom on the floor (z=0)
-move <obj> [offset] .. - move by x,y,z metres, or --to x,y,z
+move <obj> [offset] .. - move by x,y,z, or --to x,y,z (its centre), or --onto obj
 rotate <obj> <axis> [degrees] - turn around world x/y/z by degrees
 scale <obj> <factor> .. - resize: 2 = double, 0.5 = half, or x,y,z
 upaxis <obj> <y|-y|x|-x|z|-z> - fix the up axis: upaxis rock y (was Y-up)
 [mesh]
-clean <obj> - remove bad faces, unused verts, NaNs, specks
+clean <obj> .. - remove bad faces, NaNs, specks; --bits: floating bits too
 cut <obj> <x|y|z> <value> [above|below|both] .. - cut with a plane: cut rock z 0.5 keeps above
 decimate <obj> <amount> .. - reduce triangles: 0.3, 30% or a count like 5000
 fill-holes <obj> [max_edges] - close holes up to max_edges edges (0 = any size)

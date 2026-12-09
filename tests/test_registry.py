@@ -598,7 +598,7 @@ def test_cheat_sheet_lines():
         assert summary == c.summary or c.summary[len(summary)] in " :,"
     assert body["fit"].startswith(" fit <obj> <size> [longest|height|width|depth|x|y|z] - ")
     assert body["decimate"].startswith(" decimate <obj> <amount> .. - ")
-    assert body["clean"] == " clean <obj> - remove bad faces, unused verts, NaNs, specks"
+    assert body["clean"] == " clean <obj> .. - remove bad faces, NaNs, specks; --bits: floating bits too"
 
 
 def test_help_group_line_wraps_instead_of_dropping(reg):
@@ -1061,3 +1061,15 @@ def test_the_flip_hint_turns_upside_down_text_about_y():
     with pytest.raises(C3DError) as e:
         R.find_command("flip", ["logo"])
     assert "rotate logo y 180 (upside down)" in str(e.value)
+
+
+def test_a_missing_positional_gets_the_line_it_meant():
+    # a model that writes every value as a flag ('add --name top --size ...') gets the line back, not only the usage
+    import os
+    import tempfile
+    from chimera3d import run
+    with tempfile.TemporaryDirectory() as d:
+        ok, res = run("add --name top --size 1.2,0.8,0.05 --at 0,0,0.7", scene=os.path.join(d, "s.c3d"))
+        assert not ok and "like: add cube top 1.2,0.8,0.05 --at 0,0,0.7." in res[-1]["message"], res[-1]["message"]
+        ok, res = run("add", scene=os.path.join(d, "s.c3d"))            # nothing else typed: no line to fill
+        assert not ok and "like:" not in res[-1]["message"]
