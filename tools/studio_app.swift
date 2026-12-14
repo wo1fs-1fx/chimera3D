@@ -45,14 +45,26 @@ func pictureFile(_ path: String) -> URL? {
 /// cannot hold some objects keeps the document unsaved: the reply's left_out names them).
 enum SaveOutcome: Equatable {
     case saved
-    case conflict(String)                       // the file on disk is not the one opened or saved: replace it?
+    /// The file on disk is not the one opened or saved: replace it? With the reply's seen (the file's state when the
+    /// server refused) and key (the open document), which a forced save sends back so that it holds only while both
+    /// are still so.
+    case conflict(String, seen: String?, key: String?)
     case notSaved(String, String)               // a title and what the server said
+}
+
+/// A document's key as the server's Document.key and the page's docId spell it: kind|scene|source, "null" for none.
+func docKey(_ d: [String: Any]) -> String {
+    ["kind", "scene", "source"].map { (d[$0] as? String) ?? "null" }.joined(separator: "|")
 }
 
 func saveOutcome(_ obj: [String: Any]?) -> SaveOutcome {
     guard let obj = obj else { return .notSaved("The changes were not saved", "The Studio server did not answer.") }
     let message = obj["message"] as? String ?? ""
-    if obj["conflict"] is String { return .conflict(message) }
+    if (obj["stale"] as? Bool) == true {        // (another document was opened meanwhile: the server did nothing)
+        return .notSaved("Nothing was saved", "Another document is open in the Studio now, so the Save that was asked "
+                         + "about was not done.")
+    }
+    if obj["conflict"] is String { return .conflict(message, seen: obj["seen"] as? String, key: obj["key"] as? String) }
     if (obj["ok"] as? Bool) == true {
         if let left = obj["left_out"] as? [Any], !left.isEmpty {
             return .notSaved("Some objects are not in the file",
@@ -476,7 +488,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     func settleQuit(_ answer: Unsaved) {
         switch answer {
         case .clean: finishQuit(true)
-        case .dirty(let name): askToSave(name)
+        case .dirty(let name, let key): askToSave(name, key: key)
         case .asking:                           // the page waits on a question to the person: they answer, then quit
             finishQuit(false)
             bringWindowForward()
@@ -486,40 +498,107 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
     func applicationWillTerminate(_ notification: Notification) { server?.stop() }
 
-    enum Unsaved { case clean, dirty(String), asking, unknown }
+    /// What the unsaved-changes check found. dirty: the document's name and key (kind|scene|source, as the server's
+    /// Document.key and the page's docId spell it; nil when the page did not say), so that its Save writes that
+    /// document only.
+    enum Unsaved { case clean, dirty(String, key: String?), asking, unknown }
 
-    /// Does a model file have unsaved changes? The page answers first: it commits a number still being typed and
-    /// waits for edits on their way to the server; `asking` when a question of its own is open (an edit waits on the
-    /// person's answer). When it cannot answer (not loaded, crashed, busy for 5 s), the server's /api/state answers;
-    /// when that does not either, the answer is unknown.
+    /// How long the unsaved-changes check waits for an answer (an edit may wait in the page's queue behind a long Save,
+    /// Export or Render, and the server answers only once such a command has ended) before the person is asked; the
+    /// answer, when it comes later, still settles the quit.
+    static var quitCheckLimit: TimeInterval = 15
+    var quitCheckSeq = 0                        // each unsaved-changes check
+    var notAnswering: (alert: NSAlert, check: Int)?   // the "not answering" question while it is up, and its check
+
+    /// Does a model file have unsaved changes? The page answers: it commits a number still being typed and waits for
+    /// edits on their way to the server; `asking` when a question of its own is open (an edit waits on the person's
+    /// answer). After 5 s the server's /api/state is asked too, as a shortcut: its "unsaved" answers at once, but its
+    /// "saved" never counts while the page checks (it cannot see an edit still waiting there). When no page can answer
+    /// (not loaded, gone away, its call failed), the server does (serverAnswer). When nothing has answered within
+    /// quitCheckLimit, the answer is unknown: the person is asked, and the answer that comes later still settles the
+    /// quit while that question is up.
     func unsavedChanges(_ done: @escaping (Unsaved) -> Void) {
-        var answered = false, askedServer = false
+        quitCheckSeq += 1
+        let check = quitCheckSeq
+        var answered = false, pageChecking = false, pageWent = false, serverAsked = false, serverAnswering = false
         let answer: (Unsaved) -> Void = { u in
             if answered { return }
             answered = true
             done(u)
         }
-        let askServer = { [weak self] in
-            guard let self = self, !answered, !askedServer else { return }
-            askedServer = true
+        after(AppDelegate.quitCheckLimit) { answer(.unknown) }       // (nothing has answered: the person is asked)
+        let serverAnswers = { [weak self] in                         // (no page can answer: the server does, once)
+            guard let self = self, !serverAnswering else { return }
+            serverAnswering = true
+            self.serverAnswer(check: check, answered: { answered }, answer: answer)
+        }
+        guard pageReady, isOurs(web.url) else { serverAnswers(); return }
+        pageChecking = true
+        pageWaitSeq += 1
+        let wait = pageWaitSeq
+        pageWaits[wait] = {                     // (another document starts to load: the server answers for this one)
+            pageWent = true
+            pageChecking = false
+            serverAnswers()
+        }
+        after(5) { [weak self] in               // (the shortcut: a model the server holds unsaved needs no more waiting)
+            guard let self = self, pageChecking, !answered, !serverAsked else { return }
+            serverAsked = true
             self.serverJSON("api/state", post: nil, timeout: 4) { obj in
-                guard let doc = obj?["doc"] as? [String: Any] else { answer(.unknown); return }
-                let dirty = (doc["kind"] as? String) == "file" && (doc["dirty"] as? Bool) == true
-                answer(dirty ? .dirty(doc["name"] as? String ?? "the model") : .clean)
+                if let d = obj?["doc"] as? [String: Any], (d["kind"] as? String) == "file", (d["dirty"] as? Bool) == true {
+                    answer(.dirty(d["name"] as? String ?? "the model", key: docKey(d)))
+                }
             }
         }
-        guard pageReady, isOurs(web.url) else { askServer(); return }
-        after(5) { askServer() }
         web.callAsyncJavaScript("return await window.studioNative.quitCheck()", arguments: [:], in: nil,
-                                in: .page) { r in
-            if case .success(let v) = r, let d = v as? [String: Any] {
-                if (d["asking"] as? Bool) == true { answer(.asking); return }
-                let dirty = (d["dirty"] as? Bool) == true
-                answer(dirty ? .dirty(d["name"] as? String ?? "the model") : .clean)
-            } else {
-                askServer()
-            }
+                                in: .page) { [weak self] r in
+            self?.pageWaits[wait] = nil
+            if pageWent { return }
+            pageChecking = false
+            guard case .success(let v) = r, let d = v as? [String: Any] else { serverAnswers(); return }   // (it crashed)
+            let u: Unsaved = (d["asking"] as? Bool) == true ? .asking
+                : (d["dirty"] as? Bool) == true ? .dirty(d["name"] as? String ?? "the model", key: d["doc"] as? String)
+                : .clean
+            guard answered, let self = self else { answer(u); return }
+            // (late: it settles the "not answering" question; one still waiting behind another sheet is left to the
+            // server, which answers it once it shows)
+            if !self.settleLate(u, check: check) && self.notAnswering?.check == check { serverAnswers() }
         }
+    }
+
+    /// The server's answer for an unsaved-changes check that no page can answer: GET /api/state waits for the
+    /// document's lock, that is, until a long Save, Export or Render has ended (no page holds unsent edits then: the
+    /// one asked is gone or was never ready). It answers the check, or settles its "not answering" question if that
+    /// came first; no answer from it is unknown. While that question is up, a live server is asked again when it gave
+    /// no answer, or when the question still waits behind another sheet.
+    func serverAnswer(check: Int, answered: @escaping () -> Bool, answer: @escaping (Unsaved) -> Void) {
+        serverJSON("api/state", post: nil, timeout: 600) { [weak self] obj in
+            guard let self = self else { return }
+            if let d = obj?["doc"] as? [String: Any] {
+                let dirty = (d["kind"] as? String) == "file" && (d["dirty"] as? Bool) == true
+                let u: Unsaved = dirty ? .dirty(d["name"] as? String ?? "the model", key: docKey(d)) : .clean
+                if !answered() { answer(u); return }
+                if self.settleLate(u, check: check) { return }
+            } else if !answered() {
+                answer(.unknown)
+            }
+            guard self.notAnswering?.check == check, self.server?.isLive == true else { return }
+            after(2) { [weak self] in self?.serverAnswer(check: check, answered: answered, answer: answer) }
+        }
+    }
+
+    /// An answer that came after its check gave up: while that check's "not answering" question is the sheet shown
+    /// (not one waiting behind another sheet), the question goes and the answer settles the quit after all (true).
+    /// Cancel or Quit Anyway, once chosen, wins.
+    @discardableResult
+    func settleLate(_ u: Unsaved, check: Int) -> Bool {
+        guard let na = notAnswering, na.check == check, quitAsking, window.attachedSheet === na.alert.window else {
+            return false
+        }
+        notAnswering = nil
+        window.endSheet(na.alert.window)
+        settleQuit(u)
+        return true
     }
 
     func finishQuit(_ ok: Bool) {
@@ -535,7 +614,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         w.makeKeyAndOrderFront(nil)
     }
 
-    func askToSave(_ name: String) {
+    /// The quit's question about a model with unsaved changes. Its Save writes that document only (key): when another
+    /// one was opened meanwhile (by another client), nothing is saved and the quit is called off, saying so.
+    func askToSave(_ name: String, key: String?) {
+        let path = lastDocPath                  // (the file the window shows: the one asked about when key ends with it)
         bringWindowForward()
         let a = NSAlert()
         a.messageText = "Do you want to save the changes you made to “\(name)”?"
@@ -552,7 +634,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 // The quit stays pending while it saves (as a document app's does): a logout, restart or shutdown
                 // goes on once the file is saved, and stops (the app stays open) when it is not. All of this runs in
                 // the run-loop mode the pending quit uses: web view callbacks, sheets, onMain and after().
-                self.saveForQuit { [weak self] saved in self?.quitAfterSave(saved) }
+                self.saveForQuit(doc: key, name: name, path: path) { [weak self] saved in self?.quitAfterSave(saved) }
             case .alertThirdButtonReturn:
                 self.finishQuit(true)
             default:
@@ -573,26 +655,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         let a = NSAlert()
         a.messageText = "Chimera3D Studio is not answering"
         a.informativeText = "A command may still be running, so the app cannot tell whether a model file has unsaved "
-            + "changes. If you quit now, unsaved changes are lost."
+            + "changes. If you quit now, unsaved changes are lost. (If the command ends while this is open, the app "
+            + "goes on by itself.)"
         a.addButton(withTitle: "Cancel")
         a.addButton(withTitle: "Quit Anyway")
-        a.beginSheetModal(for: window) { [weak self] r in self?.finishQuit(r == .alertSecondButtonReturn) }
+        notAnswering = (a, quitCheckSeq)
+        a.beginSheetModal(for: window) { [weak self] r in
+            guard let self = self, self.notAnswering?.alert === a else { return }   // (the page's late answer settled it)
+            self.notAnswering = nil
+            self.finishQuit(r == .alertSecondButtonReturn)
+        }
     }
 
-    /// Save while the quit waits: done(true) once the file is saved, done(false) when it is not (the person chose
-    /// Cancel in the page's own question, the format left objects out, or it failed: the page or a sheet says why). A
+    /// Save while the quit waits, of the document the question named (doc): done(true) once the file is saved,
+    /// done(false) when it is not (the person chose Cancel in the page's own question, the format left objects out,
+    /// another document was opened meanwhile, or it failed: the page or a sheet says why). A
     /// save that has not finished after saveForQuitLimit seconds hands the quit (and a logout) back to the person, and
     /// the window says it is still saving. If it then saves after all, the app quits as if asked again: the usual
     /// check asks about anything changed since. A quit the person started (or answered) meanwhile decides instead.
-    func saveForQuit(_ done: @escaping (Bool) -> Void) {
+    /// If the page goes away before it answers (a crash, View > Reload, WebKit's own Reload, the app's own message
+    /// page), its answer no longer counts (a request the navigation cut off reads as not saved while the server goes on
+    /// writing the file, and a page kept in WebKit's back/forward cache never answers): the server answers for it.
+    func saveForQuit(doc: String?, name: String, path: String? = nil, _ done: @escaping (Bool) -> Void) {
         var replied = false
         let finish: (Bool) -> Void = { [weak self] saved in
             if !replied { replied = true; done(saved); return }
             guard let self = self else { return }
             self.setSavingNote(nil)
-            if saved && self.quitWhenSaved {                                      // (saved after the limit)
+            if self.quitWhenSaved {                                               // (it ended after the limit)
                 self.quitWhenSaved = false
-                onMain { [weak self] in self?.quitApp() }    // (out of the web view's callback; asks as any quit does)
+                if saved { onMain { [weak self] in self?.quitApp() } }   // (out of the web view's callback; asks as any quit does)
             }
         }
         after(AppDelegate.saveForQuitLimit) { [weak self] in
@@ -603,17 +695,91 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                                 + "something meanwhile)")
             done(false)
         }
-        guard pageReady, isOurs(web.url) else { serverSave(force: false, finish); return }
-        web.callAsyncJavaScript("return await window.studioNative.save()", arguments: [:], in: nil,
-                                in: .page) { [weak self] r in
-            switch r {
-            case .success(let v): finish((v as? Bool) == true)
-            case .failure:
-                // (WebKit may report a call that never finished much later, when the page goes away: past the limit
-                // the quit is the person's again, and nothing is saved behind their back)
-                if replied { self?.setSavingNote(nil); return }
-                if let self = self { self.serverSave(force: false, finish) } else { finish(false) }
+        guard pageReady, isOurs(web.url) else { serverSave(force: false, doc: doc, finish); return }
+        var pageDone = false
+        pageWaitSeq += 1
+        let wait = pageWaitSeq
+        let gone: () -> Void = { [weak self] in
+            guard !pageDone else { return }
+            pageDone = true
+            guard let self = self else { finish(false); return }
+            self.pageWaits[wait] = nil
+            self.pageSaveGone(doc: doc, name: name, path: path, handedBack: { replied }, finish)
+        }
+        pageWaits[wait] = gone                  // (pageGoing calls it when another document starts to load)
+        // (the page saves that document only: another one open by then is not saved, and the page says so)
+        web.callAsyncJavaScript("return await window.studioNative.save(doc)", arguments: ["doc": doc ?? NSNull()],
+                                in: nil, in: .page) { [weak self] r in
+            guard !pageDone else { return }     // (the page was going away: the server answered for it)
+            guard case .success(let v) = r else { gone(); return }   // (WebKit gave up on the call: it crashed)
+            pageDone = true
+            self?.pageWaits[wait] = nil
+            finish((v as? Bool) == true)
+        }
+    }
+
+    /// What to do, for each quit-time call still waiting on the page's answer (the unsaved-changes check, a Save), if
+    /// the page goes away first; by number.
+    var pageWaits: [Int: () -> Void] = [:]
+    var pageWaitSeq = 0
+
+    /// The window's document is going away (a Reload, WebKit's own Reload, the app's own message page): it answers
+    /// nothing more (a page kept in WebKit's back/forward cache never does), so every quit-time call still waiting on
+    /// it is answered by the server instead.
+    func pageGoing() {
+        let waiting = pageWaits
+        pageWaits = [:]
+        for k in waiting.keys.sorted() { waiting[k]?() }
+    }
+
+    /// A quit-time Save whose page went away before it answered: the server says what became of it (once a write in
+    /// progress has ended). Written (that document, doc, is open and not unsaved any more), it is saved. Not written,
+    /// the server saves it while the quit waits (asking about a file that changed on disk), but not once the quit was
+    /// handed back: nothing is saved behind the person's back then, and the window stops saying it is still saving.
+    /// The person's own Save As keeps it the same document: the server lists its earlier keys (doc's was). When
+    /// another document is open by then (another program opened it), the server cannot say whether the page's Save
+    /// was written before that: nothing is sent (it could only be refused) and nothing is claimed; the quit is called
+    /// off with a sheet that names what is open now and says the app cannot tell (name: the document the question
+    /// named; path: its file, as the window showed it then). Whether that is the asked file opened again is told by
+    /// its path, which the question's key ends with, never by its name (another folder can hold a file of the same
+    /// name: then each one's folder is named too).
+    func pageSaveGone(doc: String?, name: String, path: String? = nil, handedBack: @escaping () -> Bool,
+                      _ finish: @escaping (Bool) -> Void) {
+        serverJSON("api/state", post: nil, timeout: 600) { [weak self] obj in
+            if let d = obj?["doc"] as? [String: Any] {
+                let was = d["was"] as? [String] ?? []
+                let same = doc.map { docKey(d) == $0 || was.contains($0) } ?? true
+                if same && (d["dirty"] as? Bool) == false { finish(true); return }
+                if !same {
+                    guard let self = self, !handedBack() else { finish(false); return }
+                    let now = d["name"] as? String ?? ""
+                    let src = d["source"] as? String ?? ""
+                    let endsKey = { (p: String) -> Bool in !p.isEmpty && (doc?.hasSuffix("|" + p) ?? false) }
+                    let reopened = (d["kind"] as? String) == "file" && endsKey(src)    // (the asked file itself)
+                    let twins = !now.isEmpty && now == name             // (two files of one name: say where each is)
+                    let inFolder = { (p: String?) -> String in
+                        guard let p = p, !p.isEmpty else { return "" }
+                        let folder = (p as NSString).deletingLastPathComponent as NSString
+                        return " (in " + folder.abbreviatingWithTildeInPath + ")"
+                    }
+                    let asked = path.flatMap { endsKey($0) ? $0 : nil }
+                    self.bringWindowForward()
+                    let a = NSAlert()
+                    a.messageText = "The Studio cannot tell whether “\(name)” was saved"
+                    a.informativeText = (reopened
+                        ? "“\(name)” was opened again in the Studio meanwhile, so the app cannot tell whether your "
+                            + "changes were saved before that."
+                        : (now.isEmpty ? "Another document" : "“\(now)”" + (twins ? inFolder(src) : ""))
+                            + " is open in the Studio now, and the app cannot tell whether your changes to "
+                            + "“\(name)”" + (twins ? inFolder(asked) : "") + " were saved before it opened.")
+                        + " The quit was called off."
+                    a.addButton(withTitle: "OK")
+                    a.beginSheetModal(for: self.window) { _ in finish(false) }
+                    return
+                }
             }
+            guard let self = self, !handedBack() else { finish(false); return }
+            self.serverSave(force: false, doc: doc, finish)
         }
     }
 
@@ -623,22 +789,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         w.subtitle = text ?? ""
     }
 
-    /// POST /api/save straight to the server (the page is not there to do it); done(true) when it is saved.
-    func serverSave(force: Bool, _ done: @escaping (Bool) -> Void) {
-        serverJSON("api/save", post: force ? ["force": true] : [:], timeout: 600) { [weak self] obj in
+    /// POST /api/save straight to the server (the page is not there to do it); done(true) when it is saved. doc: the
+    /// document it is for (sent whenever known), so that when another one is open by then nothing is saved and a sheet
+    /// says so. A file that changed on disk is asked about first. Replace It sends back what that question was about
+    /// (the reply's seen and key), so it replaces only the file as the question saw it, of the document that was open:
+    /// a file that changed again is asked about again.
+    func serverSave(force: Bool, seen: String? = nil, doc: String? = nil, _ done: @escaping (Bool) -> Void) {
+        var body: [String: Any] = [:]
+        if force {
+            body["force"] = true
+            if let s = seen { body["seen"] = s }
+        }
+        if let k = doc { body["doc"] = k }      // (that document only: another one open by then is not saved)
+        serverJSON("api/save", post: body, timeout: 600) { [weak self] obj in
             guard let self = self else { done(false); return }
             switch saveOutcome(obj) {
             case .saved:
                 done(true)
-            case .conflict(let message):
+            case .conflict(let message, let seen, let key):
                 self.bringWindowForward()
                 let a = NSAlert()
-                a.messageText = "The file on disk is not the one you opened"
+                a.messageText = force ? "The file on disk changed again" : "The file on disk is not the one you opened"
                 a.informativeText = message
                 a.addButton(withTitle: "Cancel")
                 a.addButton(withTitle: "Replace It")
                 a.beginSheetModal(for: self.window) { r in
-                    if r == .alertSecondButtonReturn { self.serverSave(force: true, done) } else { done(false) }
+                    if r == .alertSecondButtonReturn { self.serverSave(force: true, seen: seen, doc: key ?? doc, done) }
+                    else { done(false) }
                 }
             case .notSaved(let title, let message):
                 self.bringWindowForward()
@@ -802,6 +979,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         guard let url = action.request.url else { decisionHandler(.cancel); return }
         // about:blank: the app's own messages (showMessage); otherwise only the page of our running server
         if url.scheme == "about" || isOurs(url) {
+            // (a new document: the page going away answers nothing more. Here, before WebKit stops its requests)
+            if action.targetFrame?.isMainFrame == true && !sameDocument(action) { pageGoing() }
             decisionHandler(.allow)
             return
         }
@@ -811,11 +990,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         decisionHandler(.cancel)
     }
 
+    /// A jump to a #fragment within the window's document (it stays).
+    func sameDocument(_ action: WKNavigationAction) -> Bool {
+        guard action.navigationType != .reload, let to = action.request.url, to.fragment != nil,
+              let now = web.url else { return false }
+        return to.absoluteString.components(separatedBy: "#")[0] == now.absoluteString.components(separatedBy: "#")[0]
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { pageGoing() }
 
     /// A new document in the window (a load, a reload, the app's own message): only it can say 'ready' again, so the
     /// bridge never keeps talking to a page that is gone, or waits for one that has already said it.
-    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { pageReady = false }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        pageReady = false
+        pageGoing()
+    }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {

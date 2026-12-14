@@ -642,18 +642,18 @@ def test_f9_the_undo_copy_is_atomic_and_stale_temp_files_go(c3d, monkeypatch):
     assert c3d("add cube")[0] and c3d("add sphere")[0]
     d = os.path.dirname(c3d.scene_path)
     levels = sorted(n for n in os.listdir(d) if ".undo" in n)
-    real = shutil.copy2
+    real = shutil.copyfileobj
 
-    def half_copy(src, dst, **kw):
-        with open(dst, "wb") as fh:
-            fh.write(b"PK half")
+    def half_copy(fsrc, fdst, length=0):
+        fdst.write(b"PK half")
         raise KeyboardInterrupt                                  # stopped in the middle of the copy
 
-    monkeypatch.setattr(shutil, "copy2", half_copy)
+    monkeypatch.setattr(shutil, "copyfileobj", half_copy)
     with pytest.raises(KeyboardInterrupt):
         c3d("add cone")
-    monkeypatch.setattr(shutil, "copy2", real)
+    monkeypatch.setattr(shutil, "copyfileobj", real)
     assert sorted(n for n in os.listdir(d) if ".undo" in n) == levels   # no half copy became a level
+    assert not [n for n in os.listdir(d) if n.endswith(".tmp")]         # (and its temp file went)
     assert names(c3d.scene_path) == ["cube", "sphere"]
     old, new = os.path.join(d, ".c3d_ab12cd34.tmp"), os.path.join(d, ".c3d_zz98yy76.tmp")
     for p in (old, new):

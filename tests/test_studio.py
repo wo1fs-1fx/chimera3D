@@ -2471,6 +2471,7 @@ def test_obj_objects_without_a_material_keep_none(tmp_path):
     assert "usemtl (null)" in (tmp_path / "two.obj").read_text()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Unix permissions (Windows has only a read-only flag)")
 def test_copies_keep_the_mode_of_the_file_they_replace(tmp_path):
     a, b = tmp_path / "a.bin", tmp_path / "b.bin"
     a.write_bytes(b"new")
@@ -2482,3 +2483,572 @@ def test_copies_keep_the_mode_of_the_file_they_replace(tmp_path):
     D._copy(str(a), str(c))
     assert (os.stat(c).st_mode & 0o777) == 0o600
     assert not [p for p in os.listdir(tmp_path) if p.endswith(".studio-tmp")]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Unix permissions (Windows has only a read-only flag)")
+def test_copies_set_the_mode_on_the_open_file_and_never_copy_setuid(tmp_path, monkeypatch):
+    a, b = tmp_path / "a.bin", tmp_path / "b.bin"
+    a.write_bytes(b"new")
+    b.write_bytes(b"old")
+    os.chmod(b, 0o4750)
+
+    def by_name(*args, **kw):
+        raise AssertionError("a mode set by name (a name in a shared folder can be swapped for a link)")
+    monkeypatch.setattr(os, "chmod", by_name)
+    D._copy(str(a), str(b))
+    assert b.read_bytes() == b"new" and (os.stat(b).st_mode & 0o7777) == 0o750
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Unix permissions (Windows has only a read-only flag)")
+def test_saves_and_exports_keep_the_permissions_of_the_file_they_replace(tmp_path):
+    scene = tmp_path / "s.c3d"
+    assert run_lines(["add cube box"], str(scene))[0]
+    os.chmod(scene, 0o644)
+    assert run_lines(["add sphere ball"], str(scene))[0]
+    assert (os.stat(scene).st_mode & 0o777) == 0o644
+    out = tmp_path / "box.glb"
+    assert run_lines([f"export {D.quote(out)} --format glb"], str(scene))[0]
+    assert (os.stat(out).st_mode & 0o777) == 0o600                # (a new file: yours only)
+    os.chmod(out, 0o664)
+    assert run_lines([f"export {D.quote(out)} --format glb"], str(scene))[0]
+    assert (os.stat(out).st_mode & 0o777) == 0o664
+    os.chmod(scene, 0o4755)
+    assert run_lines(["add cone"], str(scene))[0]
+    assert (os.stat(scene).st_mode & 0o7777) == 0o755               # (setuid never comes along)
+    assert not [p for p in os.listdir(tmp_path) if p.endswith(".tmp")]
+
+
+def test_a_very_long_content_length_is_answered(api):
+    port, token = api.port, api.studio.token
+    head = (f"POST /api/undo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-C3D-Token: {token}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: ")
+    assert raw_exchange(port, (head + "1" * 5000 + "\r\n\r\n").encode(), want=1)[:1] == [413]
+    assert raw_exchange(port, (head + "0" * 4990 + "2\r\n\r\n{}").encode(), want=1)[:1] == [200]
+    assert api.get("/api/ping").status == 200
+
+
+def test_settings_nested_too_deeply_are_refused_and_never_break_reading(api, env):
+    deep = "[" * 40 + "]" * 40
+    r = api.post("/api/prefs", ('{"prefs": {"x": ' + deep + "}}").encode())
+    assert r.status == 200 and r.json()["ok"] is False and "nested too deeply" in r.json()["message"]
+    very = "[" * 100000 + "]" * 100000
+    r = api.post("/api/prefs", ('{"prefs": {"x": ' + very + "}}").encode())
+    assert r.status == 400
+    assert api.call("/api/prefs", {"prefs": {"left-w": 240, "view": {"grid": False}}})["ok"]
+    assert strict_json(api.get("/api/prefs").body)["prefs"] == {"left-w": 240, "view": {"grid": False}}
+    pp = env.data / "scenes" / "studio" / "prefs.json"
+    for text in ('{"x": ' + "[" * 2000 + "]" * 2000 + "}", '{"x": ' + "[" * 50000 + "]" * 50000 + "}"):
+        pp.write_text(text)                                             # (a hand edit)
+        r = api.get("/api/prefs")
+        assert r.status == 200 and strict_json(r.body)["prefs"] == {}
+
+
+def test_an_unsaved_chimera_result_can_be_exported_where_save_will_write_it(studios, env):
+    m = make_models(env.tmp / "models")
+    ref = add_chimera_chat(env.chimera / "sessions", "a1b2c3d4e5f6a7b8", "0123456789abcdef", m.rock, "a rock")
+    api = studios()
+    assert api.call("/api/open", {"path": ref})["ok"]
+    target = env.data / "out" / "rock.glb"
+    assert not target.exists()
+    res = api.call("/api/export", {"target": "blender", "path": str(target)})
+    assert res["ok"] and "conflict" not in res, res["message"]
+    assert target.is_file() and api.state()["doc"]["dirty"] is True      # (the file holds the export: Save still asks)
+    assert api.run("add cone")["ok"]
+    assert api.call("/api/save")["ok"] and api.state()["doc"]["dirty"] is False
+    assert len(load_file(str(target)).objects) == 3
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a folder this user cannot write")
+def test_a_save_without_an_undo_copy_leaves_the_model_saved(studios, env):
+    m = make_models(env.tmp / "models")
+    api = studios()
+    assert api.call("/api/open", {"path": str(m.rock)})["ok"]
+    assert api.run("add cone")["ok"]
+    run = api.doc.work_dir()
+    os.chmod(run, 0o555)
+    try:
+        res = api.run("add torus")
+        assert res["ok"] and "could not keep an undo copy" in res["note"]
+        res = api.call("/api/save")
+        assert res["ok"], res["message"]
+        assert api.state()["doc"]["dirty"] is False
+    finally:
+        os.chmod(run, 0o755)
+    assert api.state()["doc"]["dirty"] is False
+    assert api.run("move cone 1,0,0")["ok"] and api.state()["doc"]["dirty"] is True
+    assert api.call("/api/undo")["ok"] and api.state()["doc"]["dirty"] is False   # (back to what Save wrote)
+
+
+def test_redoing_a_step_whose_history_entry_was_dropped_says_copy_lacks_it(api, monkeypatch):
+    monkeypatch.setattr(D, "HISTORY_KEEP", 5)
+    assert api.run("add cone mid")["ok"]
+    assert api.call("/api/undo")["ok"]
+    for _ in range(6):
+        assert api.run("move nothing_here 1,0,0")["ok"] is False      # (steps that change nothing)
+    assert api.state()["copy"] == {"lines": [], "cut": False}
+    assert api.call("/api/redo")["ok"] and "mid" in api.objects()
+    assert api.state()["copy"]["cut"] is True
+
+
+def test_a_forced_request_about_another_document_does_nothing(studios, env):
+    m = make_models(env.tmp / "models")
+    api = studios()
+
+    def page_key(d):                                   # (the page's docId: kind|scene|source, null for none)
+        return f"{d['kind']}|{d['scene']}|{'null' if d['source'] is None else d['source']}"
+    assert api.doc.key() == page_key(api.state()["doc"]) and api.doc.key().endswith("|null")
+    assert api.call("/api/open", {"path": str(m.rock)})["ok"]
+    key = page_key(api.state()["doc"])
+    assert api.doc.key() == key
+    assert api.run("add cone")["ok"]
+    res = api.call("/api/run", {"lines": [f"export {D.quote(m.rock)} --format glb"]})
+    assert res["ok"] is False and res["conflict"] == "open"
+    before = m.rock.read_bytes()
+    assert api.call("/api/open", {"path": str(m.dots)})["ok"]            # (another client opens another document)
+    for path, body in (("/api/run", {"lines": [f"export {D.quote(m.rock)} --format glb"], "force": True, "doc": key}),
+                       ("/api/save", {"force": True, "doc": key}),
+                       ("/api/export", {"target": "blender", "path": str(m.rock), "force": True, "doc": key}),
+                       ("/api/save-as", {"path": str(m.rock), "replace": True, "doc": key})):
+        res = api.call(path, body)
+        assert res["ok"] is False and res.get("stale") is True, (path, res["message"])
+    assert m.rock.read_bytes() == before and api.state()["doc"]["source"] == str(m.dots)
+    assert api.call("/api/run", {"lines": ["add cube"], "doc": api.doc.key()})["ok"]
+
+
+def test_undo_and_redo_about_another_document_do_nothing(studios, env):
+    m = make_models(env.tmp / "models")
+    api = studios()
+    assert api.call("/api/open", {"path": str(m.rock)})["ok"]
+    old = api.doc.key()
+    assert api.call("/api/open", {"path": str(m.dots)})["ok"]
+    assert api.run("add cube extra")["ok"]
+    for path, body in (("/api/run", {"lines": ["undo"], "doc": old}), ("/api/run", {"lines": ["  UNDO  "], "doc": old}),
+                       ("/api/undo", {"doc": old})):
+        res = api.call(path, body)
+        assert res["ok"] is False and res.get("stale") is True, (path, res["message"])
+        assert "extra" in api.objects()
+    assert api.call("/api/undo", {"doc": api.doc.key()})["ok"] and "extra" not in api.objects()
+    res = api.call("/api/redo", {"doc": old})
+    assert res["ok"] is False and res.get("stale") is True and "extra" not in api.objects()
+    assert api.call("/api/redo", {"doc": api.doc.key()})["ok"] and "extra" in api.objects()
+    assert api.run("move extra 1,0,0")["key"] == api.doc.key()          # (replies name their document)
+
+
+def test_a_forced_write_is_asked_again_when_the_file_changed_since_its_question(studios, env):
+    m = make_models(env.tmp / "models")
+    api = studios()
+    assert api.call("/api/open", {"path": str(m.rock)})["ok"]
+    line = f"export {D.quote(m.rock)} --format glb"
+    res = api.call("/api/run", {"lines": [line]})
+    assert res["conflict"] == "open" and res["seen"] and res["key"] == api.doc.key()
+    asked = res["seen"]
+    agent = env.tmp / "agent.c3d"
+    assert run_lines(["add torus agentmade", f"export {D.quote(m.rock)} --format glb"], str(agent))[0]
+    newer = m.rock.read_bytes()
+    res = api.call("/api/run", {"lines": [line], "force": True, "doc": api.doc.key(), "seen": asked})
+    assert res["ok"] is False and res["conflict"] == "changed" and res["seen"] != asked, res["message"]
+    assert m.rock.read_bytes() == newer
+    res = api.call("/api/run", {"lines": [line], "force": True, "doc": api.doc.key(), "seen": res["seen"]})
+    assert res["ok"] and m.rock.read_bytes() != newer                   # (answered for the file as it is: written)
+    assert run_lines([f"export {D.quote(m.rock)} --format glb"], str(agent))[0]
+    res = api.call("/api/save")
+    assert res["conflict"] == "changed" and res["seen"] and res["key"] == api.doc.key()
+    asked = res["seen"]
+    assert run_lines(["add cone again", f"export {D.quote(m.rock)} --format glb"], str(agent))[0]
+    newest = m.rock.read_bytes()
+    res = api.call("/api/save", {"force": True, "seen": asked})
+    assert res["ok"] is False and res["conflict"] == "changed" and m.rock.read_bytes() == newest
+    assert api.call("/api/save", {"force": True, "seen": res["seen"]})["ok"] and m.rock.read_bytes() != newest
+
+
+def test_a_run_that_makes_the_save_target_may_write_it_again(studios, env):
+    m = make_models(env.tmp / "models")
+    ref = add_chimera_chat(env.chimera / "sessions", "a1b2c3d4e5f6a7b8", "0123456789abcdef", m.rock, "a rock")
+    api = studios()
+    assert api.call("/api/open", {"path": ref})["ok"]
+    target = env.data / "out" / "rock.glb"
+    line = f"export {D.quote(target)} --format glb"
+    res = api.call("/api/run", {"lines": [line, line]})
+    assert res["ok"] and "nothing was written" not in res["message"], res["message"]
+    doc = api.state()["doc"]
+    assert target.is_file() and doc["dirty"] is True and doc["source_conflict"] is None
+    assert api.call("/api/save")["ok"] and api.state()["doc"]["dirty"] is False
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a folder this user cannot write")
+def test_a_save_with_hidden_objects_and_no_room_for_its_copy_says_so(studios, env):
+    m = make_models(env.tmp / "models")
+    api = studios()
+    assert api.call("/api/open", {"path": str(m.rock)})["ok"]
+    assert api.run("add cone", "hide cone")["ok"]
+    before = m.rock.read_bytes()
+    run = api.doc.work_dir()
+    os.chmod(run, 0o555)
+    try:
+        r = api.post("/api/save")
+    finally:
+        os.chmod(run, 0o755)
+    assert r.status == 200 and r.json()["ok"] is False and "could not make the copy" in r.json()["message"]
+    assert m.rock.read_bytes() == before and api.state()["doc"]["dirty"] is True
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "O_NOFOLLOW"), reason="Unix links and permissions")
+def test_undo_levels_never_go_through_links_and_never_copy_setuid(tmp_path):
+    scene = tmp_path / "s.c3d"
+    assert run_lines(["add cube box"], str(scene))[0]
+    os.chmod(scene, 0o4755)
+    assert run_lines(["add sphere ball"], str(scene))[0]
+    lv = tmp_path / ".s.c3d.undo1"
+    assert (os.stat(lv).st_mode & 0o7777) == 0o755 and (os.stat(scene).st_mode & 0o7777) == 0o755
+    victim = tmp_path / "victim.txt"
+    victim.write_text("KEY")
+    os.chmod(victim, 0o600)
+    planted = tmp_path / ".s.c3d.undo1.tmp"                  # (the name older c3d copied through)
+    if not symlink(victim, planted):
+        pytest.skip("no links here")
+    assert run_lines(["add cone"], str(scene))[0]
+    assert victim.read_text() == "KEY" and (os.stat(victim).st_mode & 0o777) == 0o600
+    secret_dir = tmp_path / "private"
+    secret_dir.mkdir()
+    secret = secret_dir / "secret.c3d"
+    assert run_lines(["add torus hidden_thing"], str(secret))[0]
+    linked = tmp_path / "linked.c3d"
+    assert symlink(secret, linked)
+    held = secret.read_bytes()
+    assert run_lines(["add cube"], str(linked))[0]
+    assert not (tmp_path / ".linked.c3d.undo1").exists()     # (no copy of what a link points at)
+    assert secret.read_bytes() == held
+    assert not [p for p in os.listdir(tmp_path) if p.endswith(".tmp") and p != planted.name]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Unix groups")
+def test_a_replaced_file_keeps_its_group_or_gives_the_group_no_more_than_others(tmp_path, monkeypatch):
+    folder_gid = os.stat(tmp_path).st_gid
+    other = next((g for g in os.getgroups() if g != folder_gid), None)
+    out = tmp_path / "box.glb"
+    scene = tmp_path / "s.c3d"
+    assert run_lines(["add cube box", f"export {D.quote(out)} --format glb"], str(scene))[0]
+    os.chmod(out, 0o640)
+    if other is not None:
+        try:
+            os.chown(out, -1, other)
+        except OSError:
+            other = None
+    assert run_lines([f"export {D.quote(out)} --format glb"], str(scene))[0]
+    st = os.stat(out)
+    assert (st.st_mode & 0o777) == 0o640 and (other is None or st.st_gid == other)
+    if other is None:
+        return
+    real = os.fchown
+
+    def refused(*a, **k):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(os, "fchown", refused)
+    assert run_lines([f"export {D.quote(out)} --format glb"], str(scene))[0]
+    monkeypatch.setattr(os, "fchown", real)
+    st = os.stat(out)
+    assert st.st_gid == folder_gid and (st.st_mode & 0o777) == 0o600    # (the folder's group gets nothing)
+
+
+def _agent_bytes(env, name="agentmade") -> bytes:
+    """What an agent's export of another model looks like (bytes to drop in place of a model file)."""
+    other = env.tmp / f"{name}.glb"
+    assert run_lines([f"add torus {name}", f"export {D.quote(other)} --format glb"], str(env.tmp / f"{name}.c3d"))[0]
+    return other.read_bytes()
+
+
+def test_a_write_that_lands_during_a_run_is_asked_about_as_changed(studios, env, monkeypatch):
+    import chimera3d.cli as cli
+    m = make_models(env.tmp / "models")
+    api = studios()
+    assert api.call("/api/open", {"path": str(m.rock)})["ok"]
+    agent = _agent_bytes(env)
+    real = cli.run_lines
+    calls = []
+
+    def agent_writes_first(lines, path):          # (an agent writes the open file while the Studio's run goes on)
+        if not calls:
+            m.rock.write_bytes(agent)
+        calls.append(lines)
+        return real(lines, path)
+    monkeypatch.setattr(cli, "run_lines", agent_writes_first)
+    line = f"export {D.quote(m.rock)} --format glb"
+    res = api.call("/api/run", {"lines": ["add cone", line]})
+    assert res["ok"] is False and res["conflict"] == "changed" and m.rock.read_bytes() == agent, res["message"]
+    monkeypatch.setattr(cli, "run_lines", real)
+    seen = api.call("/api/run", {"lines": [line]})["seen"]          # (asked about the agent's file, as it is now)
+    newer = _agent_bytes(env, "newer")
+    monkeypatch.setattr(cli, "run_lines", lambda lines, path: (m.rock.write_bytes(newer), real(lines, path))[1])
+    res = api.call("/api/run", {"lines": [line], "force": True, "doc": api.doc.key(), "seen": seen})
+    assert res["ok"] is False and res["conflict"] == "changed" and res.get("again") is True, res["message"]
+    assert "again" in res["message"] and m.rock.read_bytes() == newer   # (a forced run checks at the write too)
+
+
+def test_a_run_never_replaces_what_someone_else_wrote_between_its_own_writes(studios, env, monkeypatch):
+    from chimera3d import io as c3dio
+    m = make_models(env.tmp / "models")
+    ref = add_chimera_chat(env.chimera / "sessions", "a1b2c3d4e5f6a7b8", "0123456789abcdef", m.rock, "a rock")
+    api = studios()
+    assert api.call("/api/open", {"path": ref})["ok"]
+    target = env.data / "out" / "rock.glb"
+    agent = _agent_bytes(env)
+    real = c3dio._write_files
+    n = []
+
+    def then_an_agent(files, out_dir):
+        paths = real(files, out_dir)
+        if not n:
+            n.append(1)
+            target.write_bytes(agent)               # (an agent writes the Save target right after the run's first write)
+        return paths
+    monkeypatch.setattr(c3dio, "_write_files", then_an_agent)
+    line = f"export {D.quote(target)} --format glb"
+    res = api.call("/api/run", {"lines": [line, line]})
+    assert res["ok"] is False and res["conflict"] == "changed" and target.read_bytes() == agent, res["message"]
+    assert api.state()["doc"]["source_conflict"] == "changed"
+
+
+def test_a_forced_write_that_lists_no_files_still_counts_as_the_studios_own(studios, env, monkeypatch):
+    import chimera3d.cli as cli
+    m = make_models(env.tmp / "models")
+    api = studios()
+    assert api.call("/api/open", {"path": str(m.rock)})["ok"]
+    assert api.call("/api/save")["ok"] and api.state()["doc"]["dirty"] is False
+    line = f"export {D.quote(m.rock)} --format glb"
+    seen = api.call("/api/run", {"lines": [line]})["seen"]
+    real = cli.run_lines
+
+    def stopped(lines, path):                      # (a recipe that wrote the file, then stopped: it lists no files)
+        ok, results = real(lines, path)
+        for r in results:
+            r["files"] = []
+        return False, results
+    monkeypatch.setattr(cli, "run_lines", stopped)
+    api.call("/api/run", {"lines": [line], "force": True, "doc": api.doc.key(), "seen": seen})
+    doc = api.state()["doc"]
+    assert doc["source_conflict"] is None and doc["dirty"] is True
+
+
+def test_every_reply_names_its_document(studios, env):
+    api = studios()
+    assert api.run("add cube a")["ok"]
+    key = api.doc.key()
+    for body in ({"lines": ["undo"]}, {"lines": []}, {"lines": ["agent do it"]}, {"lines": ["undo", "add cube"]},
+                 {"lines": ["add cube"], "doc": "scene|/nowhere.c3d|null"}):
+        assert api.call("/api/run", body).get("key") == key, body
+    assert api.call("/api/redo").get("key") == key and api.call("/api/save").get("key") == key
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links")
+def test_a_link_put_in_place_of_the_scene_is_neither_read_nor_written_through(studios, env):
+    job = env.tmp / "job.c3d"
+    assert run_lines(["add cube mine"], str(job))[0]
+    private = env.tmp / "private"
+    private.mkdir()
+    secret = private / "secret.c3d"
+    assert run_lines(["add torus SECRET_PART"], str(secret))[0]
+    held = secret.read_bytes()
+    api = studios()
+    assert api.call("/api/open", {"path": str(job)})["ok"]
+    assert api.run("add sphere ball")["ok"]
+    os.remove(job)
+    if not symlink(secret, job):
+        pytest.skip("no links here")
+    api.doc.check_outside()
+    assert "link" in (api.state()["doc"]["problem"] or "")
+    res = api.run("add cone")
+    assert res["ok"] is False and "link" in res["message"]
+    assert secret.read_bytes() == held and os.path.islink(job)
+    assert not [p for p in os.listdir(env.tmp) if p.startswith(".job.c3d.undo")
+                and b"SECRET_PART" in (env.tmp / p).read_bytes()]
+    assert api.state()["scene"] is None                # (the page is not shown the scene through the link either)
+    assert api.call("/api/undo")["ok"]                 # (Undo puts the scene back in place of the link, edits kept)
+    assert not os.path.islink(job) and set(api.objects()) == {"mine", "ball"} and secret.read_bytes() == held
+    assert api.run("add cone")["ok"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links")
+def test_c3d_undo_never_moves_a_link_into_the_scene(tmp_path):
+    from chimera3d.cli import pop_undo
+    scene = tmp_path / "s.c3d"
+    assert run_lines(["add cube box"], str(scene))[0]
+    held = scene.read_bytes()
+    secret = tmp_path / "secret.c3d"
+    assert run_lines(["add torus SECRET_PART"], str(secret))[0]
+    level = tmp_path / ".s.c3d.undo1"
+    if level.exists():
+        os.remove(level)
+    if not symlink(secret, level):
+        pytest.skip("no links here")
+    assert pop_undo(str(scene)) is False and scene.read_bytes() == held and os.path.islink(level)
+
+
+def test_a_save_answered_for_a_file_that_changed_again_says_so(studios, env):
+    m = make_models(env.tmp / "models")
+    api = studios()
+    assert api.call("/api/open", {"path": str(m.rock)})["ok"]
+    m.rock.write_bytes(_agent_bytes(env))
+    res = api.call("/api/save")
+    assert res["conflict"] == "changed"
+    newer = _agent_bytes(env, "newer")
+    m.rock.write_bytes(newer)
+    res = api.call("/api/save", {"force": True, "seen": res["seen"], "doc": api.doc.key()})
+    assert res["ok"] is False and res.get("again") is True and "again" in res["message"] and m.rock.read_bytes() == newer
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links")
+def test_a_scene_reopened_through_a_link_is_edited_where_it_lives(studios, env):
+    job = env.tmp / "job.c3d"
+    assert run_lines(["add cube mine"], str(job))[0]
+    private = env.tmp / "private"
+    private.mkdir()
+    secret = private / "secret.c3d"
+    assert run_lines(["add torus SECRET_PART"], str(secret))[0]
+    api = studios()
+    assert api.call("/api/open", {"path": str(job)})["ok"]
+    os.remove(job)
+    if not symlink(secret, job):
+        pytest.skip("no links here")
+    assert api.call("/api/undo")["ok"] and not os.path.islink(job)   # (no step yet: still put back)
+    assert set(api.objects()) == {"mine"}
+    os.remove(job)
+    assert symlink(secret, job)
+    assert api.call("/api/open-agents")["ok"]
+    assert api.call("/api/open", {"path": str(job)})["ok"]          # (opened again: the file the link points to)
+    assert api.state()["doc"]["scene"] == os.path.realpath(secret)
+    assert api.run("add sphere ball")["ok"]
+    assert os.path.islink(job) and "ball" in Scene.load(str(secret)).objects   # (edited there, not copied here)
+
+
+def test_a_replace_that_meets_another_write_leaves_the_document_unsaved(studios, env, monkeypatch):
+    from chimera3d import io as c3dio
+    m = make_models(env.tmp / "models")
+    api = studios()
+    assert api.call("/api/open", {"path": str(m.rock)})["ok"]
+    line = f"export {D.quote(m.rock)} --format glb"
+    seen = api.call("/api/run", {"lines": [line]})["seen"]
+    agent = _agent_bytes(env)
+    real = c3dio._write_files
+
+    def then_an_agent(files, out_dir):
+        paths = real(files, out_dir)
+        m.rock.write_bytes(agent)                   # (another program writes right after the Studio's write)
+        return paths
+    monkeypatch.setattr(c3dio, "_write_files", then_an_agent)
+    res = api.call("/api/run", {"lines": [line, line], "force": True, "doc": api.doc.key(), "seen": seen})
+    assert res["ok"] is False and res.get("again") is True and m.rock.read_bytes() == agent
+    doc = api.state()["doc"]
+    assert doc["dirty"] is True and doc["source_conflict"] == "changed"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links")
+def test_links_and_the_agents_scene(studios, env):
+    api = studios()                                    # (the agents' scene is open)
+    assert api.run("add cube agents_box")["ok"]
+    mine = env.tmp / "mine.c3d"
+    if not symlink(env.scene, mine):
+        pytest.skip("no links here")
+    assert api.call("/api/open-agents")["ok"]
+    res = api.call("/api/open", {"path": str(mine)})      # (a link to the agents' scene: the agents' scene itself)
+    assert res["ok"] and api.state()["doc"]["agents_scene"] is True and api.state()["doc"]["scene"] == str(env.scene)
+    private = env.tmp / "private"
+    private.mkdir()
+    secret = private / "secret.c3d"
+    assert run_lines(["add torus SECRET_PART"], str(secret))[0]
+    held = secret.read_bytes()
+    os.remove(env.scene)
+    assert symlink(secret, env.scene)                 # (the agents' scene itself is a link now)
+    st = api.state()
+    assert st["scene"] is None and st["doc"]["can_undo"] is True          # (Undo, in the top bar too, puts it back)
+    res = api.call("/api/undo", {"version": st["doc"]["version"]})
+    assert res["ok"] is False and res.get("stale") is True and os.path.islink(env.scene)   # (an exact Undo: no)
+    assert api.call("/api/undo")["ok"] and not os.path.islink(env.scene)
+    assert "agents_box" in api.objects() and secret.read_bytes() == held
+    os.remove(env.scene)
+    assert symlink(secret, env.scene)
+    job = env.tmp / "job.c3d"
+    assert run_lines(["add cube j"], str(job))[0]
+    assert api.call("/api/open", {"path": str(job)})["ok"]
+    res = api.call("/api/open-agents")
+    assert res["ok"] is False and "is a link now" in res["message"] and secret.read_bytes() == held
+
+
+def test_your_own_save_as_keeps_naming_the_same_document(studios, env):
+    m = make_models(env.tmp / "models")
+    api = studios()
+    assert api.call("/api/open", {"path": str(m.rock)})["ok"]
+    old = api.doc.key()
+    assert api.run("add cone")["ok"]
+    assert api.call("/api/save-as", {"path": str(env.tmp / "rock2.glb")})["ok"]
+    doc = api.state()["doc"]
+    assert doc["was"] == [old] and api.doc.key() != old
+    assert api.run("move cone 1,0,0")["ok"]
+    assert api.call("/api/save", {"doc": old})["ok"]                      # (your own Save As: the same document)
+    res = api.call("/api/save", {"doc": old, "force": True})
+    assert res["ok"] is False and res.get("stale") is True                # (a Replace is about that exact file)
+    assert api.call("/api/open", {"path": str(m.rock)})["ok"]
+    assert api.state()["doc"]["was"] == []                                # (another open: forgotten)
+    res = api.call("/api/run", {"lines": ["add cube"], "doc": api.doc.key()})
+    assert res["ok"]
+
+
+def test_a_refusal_after_the_run_wrote_the_file_says_so(studios, env, monkeypatch):
+    from chimera3d import io as c3dio
+    m = make_models(env.tmp / "models")
+    ref = add_chimera_chat(env.chimera / "sessions", "a1b2c3d4e5f6a7b8", "0123456789abcdef", m.rock, "a rock")
+    api = studios()
+    assert api.call("/api/open", {"path": ref})["ok"]
+    target = env.data / "out" / "rock.glb"
+    agent = _agent_bytes(env)
+    real = c3dio._write_files
+    n = []
+
+    def then_an_agent(files, out_dir):
+        paths = real(files, out_dir)
+        if not n:
+            n.append(1)
+            target.write_bytes(agent)
+        return paths
+    monkeypatch.setattr(c3dio, "_write_files", then_an_agent)
+    line = f"export {D.quote(target)} --format glb"
+    res = api.call("/api/run", {"lines": [line, line]})
+    assert res["conflict"] == "changed" and "nothing was written" not in res["message"]
+    assert "an earlier step of this run wrote it" in res["message"] and api.state()["doc"]["dirty"] is True
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="links, and a folder this user cannot write")
+def test_a_link_with_no_copy_of_the_last_step_goes_back_to_before_it(studios, env):
+    job = env.tmp / "job.c3d"
+    assert run_lines(["add cube mine"], str(job))[0]
+    secret = env.tmp / "secret.c3d"
+    assert run_lines(["add torus SECRET_PART"], str(secret))[0]
+    api = studios()
+    assert api.call("/api/open", {"path": str(job)})["ok"]
+    run = api.doc.work_dir()
+    os.chmod(run, 0o555)
+    try:
+        assert api.run("add sphere ball")["ok"]       # (no copy after this step)
+    finally:
+        os.chmod(run, 0o755)
+    os.remove(job)
+    if not symlink(secret, job):
+        pytest.skip("no links here")
+    assert api.call("/api/undo", {"steps": 2})["stale"] is True and os.path.islink(job)
+    res = api.call("/api/undo")
+    assert res["ok"] and res["put_back"] is True and "before your last step" in res["message"]
+    assert not os.path.islink(job) and set(api.objects()) == {"mine"}
+    assert api.call("/api/open", {"path": str(secret)})["ok"]          # (its target opens as itself)
+    assert "SECRET_PART" in api.objects()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links")
+def test_a_model_opened_through_a_link_is_saved_where_it_lives(studios, env):
+    m = make_models(env.tmp / "models")
+    link = env.tmp / "shortcut.glb"
+    if not symlink(m.rock, link):
+        pytest.skip("no links here")
+    api = studios()
+    res = api.call("/api/open", {"path": str(link)})
+    assert res["ok"] and api.state()["doc"]["source"] == os.path.realpath(m.rock)
+    assert api.run("add cone")["ok"] and api.call("/api/save")["ok"]
+    assert os.path.islink(link) and len(load_file(str(m.rock)).objects) == 3

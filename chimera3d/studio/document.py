@@ -16,6 +16,7 @@ the Studio (an agent in the terminal) are steps too. These are the Studio's own 
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -34,7 +35,7 @@ import numpy as np
 
 from .. import config
 from .. import io as c3dio
-from ..scene import C3DError, Scene
+from ..scene import C3DError, Scene, keep_mode
 from . import chimera
 
 UNDO_STEPS = 40
@@ -46,7 +47,10 @@ FORMAT_KINDS = {"glb": EXPORT_KINDS, "gltf": EXPORT_KINDS,              # what e
                 "obj": ("mesh", "points", "splats"), "ply": ("mesh", "points", "splats"), "stl": ("mesh",),
                 "spz": ("points", "splats"), "splat": ("points", "splats")}
 HISTORY_KEEP = 2000
+LINKED = ("the scene file was replaced by a link (from outside the Studio), which the Studio neither reads nor writes "
+          "through: Undo puts the scene back as the Studio last saw it")
 PREFS_MAX = 64 * 1024
+PREFS_DEPTH = 32                           # settings nest at most this deep (the page's own go three deep)
 # commands the Studio's command box does not run, and what to do instead
 REFUSED = {
     "agent": "agents run in the Chimera3D app (Terminal) or in Chimera; the Studio shows what they change as they "
@@ -76,6 +80,11 @@ def _digest(path: str) -> Optional[str]:
     return h.hexdigest()
 
 
+def _seen_of(st: Optional[Tuple[int, int, int]]) -> str:
+    """A file's stamp as a conflict reply's seen ('none' for no file)."""
+    return "none" if st is None else "-".join(str(x) for x in st)
+
+
 def _same(a: Optional[str], b: Optional[str]) -> bool:
     """One file (or one place) on disk: by the file system when both exist (letter case, links), else by path."""
     if not a or not b:
@@ -88,28 +97,34 @@ def _same(a: Optional[str], b: Optional[str]) -> bool:
     return os.path.realpath(a) == os.path.realpath(b)
 
 
-def _copy(src: str, dst: str) -> None:
+def _copy(src: str, dst: str, nofollow: bool = False) -> None:
     """dst becomes a copy of src, all at once (readers never see half a file; a failed copy leaves nothing). The
-    temporary file gets a name nobody can guess and is made new (a link planted beside dst is never written through),
-    and dst keeps the mode it had (a new file: 0600, as c3d writes its files)."""
-    folder = os.path.dirname(os.path.abspath(dst))
-    try:
-        st = os.lstat(dst)
-        mode = st.st_mode & 0o7777 if stat.S_ISREG(st.st_mode) else 0o600
-    except OSError:
-        mode = 0o600
-    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(dst)[:80] + ".", suffix=".studio-tmp", dir=folder)
-    try:
-        with os.fdopen(fd, "wb") as out, open(src, "rb") as fh:
-            shutil.copyfileobj(fh, out, 1 << 20)
+    temporary file gets a name nobody can guess and is made new, and it is written and given its mode through the open
+    file, never by name (so a link planted or swapped in beside dst is never written through or changed). dst keeps
+    its permissions when it is a file of yours (as c3d's own writes do); anything else is 0600. nofollow: src is read
+    only when it is a regular file, never through a link (the scene file: OSError otherwise)."""
+    if nofollow:
+        fd_in = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         try:
-            os.chmod(tmp, mode)
-        except OSError:
-            pass                                     # (a drive without Unix modes)
-        os.replace(tmp, dst)
-    except BaseException:
-        _unlink(tmp)
-        raise
+            if not stat.S_ISREG(os.fstat(fd_in).st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", src)
+            fh = os.fdopen(fd_in, "rb")
+        except BaseException:
+            os.close(fd_in)
+            raise
+    else:
+        fh = open(src, "rb")
+    with fh:
+        folder = os.path.dirname(os.path.abspath(dst))
+        fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(dst)[:80] + ".", suffix=".studio-tmp", dir=folder)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                shutil.copyfileobj(fh, out, 1 << 20)
+                keep_mode(out.fileno(), dst)
+            os.replace(tmp, dst)
+        except BaseException:
+            _unlink(tmp)
+            raise
 
 
 def quote(value: str) -> str:
@@ -158,6 +173,7 @@ class Document:
         self.history: List[Dict[str, Any]] = []
         self.hist_dropped = 0                    # entries past HISTORY_KEEP (state says how many are not sent)
         self.copy_cut = False                    # a dropped entry had lines History Copy would have copied
+        self._gone_undone: set = set()           # dropped undone edits with such lines (a Redo brings them back)
         self._hist_seq = 0
         self._heal_at = 0.0
         self._seq = 0
@@ -168,8 +184,10 @@ class Document:
         self._undo: List[Step] = []
         self._redo: List[Step] = []
         self._work: Optional[str] = None
+        self._was: List[str] = []                # this document's keys before your own Save As (newest last)
         self._current: Optional[str] = None     # a copy of the scene file as the Studio last saw it
         self._clean: Optional[str] = None       # the copy that matches the file on disk (opened or saved)
+        self._saved_now = False                  # the scene as it is now is in the file, though no copy names it
         self.last_problem: Optional[str] = None
         self._bad_stamp: Optional[Tuple[int, int, int]] = None     # the unreadable scene file last reported
         # the model file on disk: what it held when it was opened or saved, so Save never silently replaces a
@@ -227,10 +245,11 @@ class Document:
             return {"ok": False, "message": f"error: the Studio opens {' '.join(OPENABLE)} files, not {ext or path}"}
         if os.path.isdir(path):
             return {"ok": False, "message": f"error: {path} is a folder"}
+        if ext in MODEL_EXTS and os.path.islink(path):   # (Save then writes the file it points to, there)
+            path = os.path.realpath(path)
         with self.lock:
             # (the open scene's own file, removed meanwhile: _open_scene makes it again, empty, as an undo step)
-            reopen = ext in SCENE_EXTS and self.kind == "scene" and bool(self.scene_path) \
-                and _same(path, self.scene_path)
+            reopen = ext in SCENE_EXTS and self.kind == "scene" and self._is_open_scene(path)
             if not os.path.isfile(path) and not ((create or reopen) and ext in SCENE_EXTS
                                                  and os.path.isdir(os.path.dirname(path))):
                 return {"ok": False, "message": f"error: no file {path}"}
@@ -295,7 +314,7 @@ class Document:
         self._work = None
         try:
             first = self._new_copy("current")          # (a fresh run folder)
-            _copy(scene_path, first)
+            _copy(scene_path, first, nofollow=True)
         except BaseException:
             if self._work and self._work != old_work:
                 shutil.rmtree(self._work, ignore_errors=True)
@@ -308,6 +327,7 @@ class Document:
         if old_kind == "file" and old_scene and not _same(old_scene, scene_path) and _is_working_scene(old_scene):
             _remove_working_scene(old_scene)           # (the last model's working scene: this open's own)
         self.kind, self.scene_path, self.source, self.agents_scene = kind, scene_path, source, agents
+        self._was = []
         self.origin = None
         self.dirty = False
         self._scene = None
@@ -316,8 +336,10 @@ class Document:
         self.history = []
         self.hist_dropped = 0
         self.copy_cut = False
+        self._gone_undone = set()
         self._current = first
         self._clean = first
+        self._saved_now = False
         self._stamp = _stamp(scene_path)
         self.last_problem = None
         self._bad_stamp = None
@@ -329,8 +351,26 @@ class Document:
         self.notify({"type": "opened", "version": self.version})
 
     def _open_scene(self, path: str, agents: bool) -> Dict[str, Any]:
+        from ..cli import default_scene_path
+        try:
+            agents_path: Optional[str] = os.path.abspath(default_scene_path())
+        except (OSError, C3DError):
+            agents_path = None
+        if os.path.islink(path) and os.path.abspath(path) != agents_path:
+            # never through a link: one to the agents' scene opens the agents' scene by its own path (where agents and
+            # the Studio share it); any other opens the file it points to, which the Studio then edits there
+            real = os.path.realpath(path)
+            if agents_path and _is_agents_scene(real):
+                path, agents = agents_path, True
+            else:
+                path, agents = real, False
         agents = agents or _is_agents_scene(path)
-        if self.kind == "scene" and self.scene_path and _same(path, self.scene_path):
+        if os.path.islink(path):                     # (the agents' scene itself is a link now)
+            return {"ok": False, "message": f"error: the agents' scene ({path}) is a link now (to "
+                                            f"{os.path.realpath(path)}), which the Studio does not open: remove the "
+                                            f"link, then open the agents' scene again (the next c3d command makes a "
+                                            f"real scene there)"}
+        if self.kind == "scene" and self._is_open_scene(path):
             # already open: keep the undo history (an agent's change since is a step, as always). Its file gone
             # (removed outside the Studio): the empty scene c3d would make, as a step, so Undo brings back what it held
             what = "the agents' scene" if agents else os.path.basename(path)
@@ -413,6 +453,9 @@ class Document:
             if not self.scene_path:
                 return False
             self._check_source()
+            if self._linked_now():                   # (whatever stamp was kept: a link is never followed)
+                self._report_problem(("link", 0, 0), LINKED)
+                return False
             now = _stamp(self.scene_path)
             if now == self._stamp:
                 if self._bad_stamp is not None:      # (back as it was)
@@ -439,10 +482,11 @@ class Document:
             held, held_dirty = self._current, self.dirty
             try:
                 cur: Optional[str] = self._new_copy("current")
-                _copy(self.scene_path, cur)
+                _copy(self.scene_path, cur, nofollow=True)
             except (OSError, C3DError):
                 cur = None                           # (no copy after it: Undo still takes it back, Redo cannot)
             self._current = cur
+            self._saved_now = False
             self._stamp = now
             self._redo_clear()
             self.version += 1
@@ -492,8 +536,25 @@ class Document:
                          "source_conflict": None})
 
     # ------------------------------------------------------------------ edits
+    def _is_open_scene(self, path: str) -> bool:
+        """path is the open scene file (by its path while a link stands there: never the file the link points to)."""
+        if not self.scene_path:
+            return False
+        if self._linked_now():
+            return os.path.abspath(path) == os.path.abspath(self.scene_path)
+        return _same(path, self.scene_path)
+
+    def _linked_now(self) -> bool:
+        """The scene file was replaced by a link (a co-writer of a shared folder can do that; the Studio never opens a
+        scene through a link): the Studio neither reads nor writes through it, and nothing runs on it. Undo puts the
+        scene back in its place."""
+        return bool(self.scene_path) and os.path.islink(self.scene_path)
+
     def _ready_for_steps(self) -> None:
-        """Raises (the 'plug it in' message) when the undo copies cannot be kept: nothing runs then."""
+        """Raises (the 'plug it in' message) when the undo copies cannot be kept, or the scene file is a link now:
+        nothing runs then."""
+        if self._linked_now():
+            raise C3DError(f"nothing ran: {LINKED}")
         config.scratch_dir()
         if not os.path.isdir(self.work_dir()):
             raise C3DError(f"the Studio's undo folder {self._work} is not there")
@@ -513,11 +574,13 @@ class Document:
         if not self.scene_path or _stamp(self.scene_path) != self._stamp:
             return
         cur = self._new_copy("current")
-        _copy(self.scene_path, cur)
+        _copy(self.scene_path, cur, nofollow=True)
         if _stamp(self.scene_path) != self._stamp:  # (it changed during the copy: check_outside sees to it)
             _unlink(cur)
             return
         self._current = cur
+        if self._saved_now:                          # (the state a Save wrote without a copy: now it has one)
+            self._clean, self._saved_now = cur, False
         self._update_dirty()
 
     def _push_step(self, held: Optional[str], held_dirty: bool, hid: int) -> None:
@@ -530,10 +593,14 @@ class Document:
             copy, dirty, hids = self._undo[-1]
             self._undo[-1] = (copy, dirty, hids + (hid,))
 
-    def run(self, lines: List[str], by: str = "studio", force_source: bool = False) -> Dict[str, Any]:
+    def run(self, lines: List[str], by: str = "studio", force_source: bool = False,
+            expect_doc: Optional[str] = None, seen: Optional[str] = None) -> Dict[str, Any]:
         """Runs command lines on the scene (one undo step for all of them). For a model document no line writes the
         open model file unless force_source: such a write is refused before anything is written (export, save,
-        recipes: every model write asks io.WRITE_CHECK first), and the reply says why, as Save's question does."""
+        recipes: every model write asks io.WRITE_CHECK first), and the reply says why, as Save's question does (with
+        seen: the file as it was then). expect_doc (key()): only while that document is the open one (a question's
+        answer is about that one). seen: force_source holds only while the file is still as that question saw it
+        (else it is asked again, about what the file is now)."""
         from ..cli import run_lines
         from ..registry import split_line
         lines = [str(ln).strip() for ln in lines if str(ln).strip()]
@@ -550,26 +617,60 @@ class Document:
             verbs.append(verb)
         if "undo" in verbs:
             if len(lines) == 1:
-                return self.undo()
+                return self.undo(expect_doc=expect_doc)
             return self._refused("error: undo goes on a line of its own (it takes back a whole step)")
         with self.lock:
             self.check_outside()
+            gone = self._not_open(expect_doc, forced=force_source)
+            if gone:
+                return gone
             try:
                 self._ready_for_steps()
             except (OSError, C3DError) as e:
                 return self._refused(f"error: {e}")
             conflict = self.source_conflict if self.kind == "file" else None
             source = self.source if self.kind == "file" else None
-            refused: List[str] = []
+            # (the file as check_outside's _check_source just judged it: the same look that gave `conflict`)
+            start_seen = _seen_of(self._source_seen) if source else "none"
+            asked = force_source                     # (a Replace: refused, it is about a file that changed again)
+            again = [False]
+            if force_source and seen is not None and seen != start_seen:
+                force_source, again[0] = False, True   # (changed since that question: ask about it as it is now)
+            refused: List[Tuple[str, str, str]] = []   # (path, why: changed/exists/open, the file as it was then)
+            made: List[str] = []                     # this run's own writes of the source
+            mine: List[Optional[Tuple[int, int, int]]] = [None]   # the stamp its last one left
 
             def keep_source(path: str) -> None:
-                # (every model-file write asks first: the open model file is written only by Save, or when asked)
-                if source and _same(path, source):
-                    refused.append(path)
-                    raise C3DError(f"{os.path.basename(source)} is the file open in the Studio: not written over "
-                                   f"(Save writes your whole document there)")
+                # Every model-file write asks first: the open model file is written only by Save, or when asked
+                # (force_source: for the file as its question saw it, seen). A Save target that is not there yet,
+                # such as an unsaved Chimera result's, has nothing to write over: the write makes it, and the document
+                # stays unsaved. A later write of this run replaces what this run wrote, while nobody else wrote it
+                if not (source and _same(path, source)):
+                    return
+                now = self._seen()
+                if mine[0] is not None:
+                    if _stamp(source) == mine[0]:
+                        return
+                    why = "changed"                  # (someone else wrote it since this run did)
+                elif force_source:
+                    if seen is None or now in (seen, "none"):
+                        return
+                    why, again[0] = "changed", True
+                elif now == "none" and not conflict:
+                    return
+                else:
+                    why = "changed" if now != start_seen else (conflict or "open")
+                refused.append((path, why, now))
+                raise C3DError(f"{os.path.basename(source)} is the file open in the Studio: not written over "
+                               f"(Save writes your whole document there)")
 
-            token = c3dio.WRITE_CHECK.set(keep_source) if source and not force_source else None
+            def written(path: str) -> None:          # (io._write_files: a write of path has just ended)
+                if source and _same(path, source):
+                    made.append(path)
+                    mine[0] = _stamp(source)
+
+            keep_source.written = written            # type: ignore[attr-defined]
+            token = c3dio.WRITE_CHECK.set(keep_source) if source else None
             before = _stamp(self.scene_path)
             held, held_dirty = self._current, self.dirty
             try:
@@ -583,55 +684,82 @@ class Document:
             if changed:
                 try:
                     cur: Optional[str] = self._new_copy("current")
-                    _copy(self.scene_path, cur)
+                    _copy(self.scene_path, cur, nofollow=True)
                 except (OSError, C3DError) as e:
                     cur = None
-                    note = (f"the Studio could not keep an undo copy after this step "
-                            f"({getattr(e, 'strerror', None) or e}): Undo still takes it back, but Redo can bring it "
-                            f"back only if the Studio can write its undo copies again by then (free some space on the "
-                            f"data drive)")
+                    if self._linked_now():
+                        note = ("a link was put in place of the scene file right after this step (from outside the "
+                                "Studio), before the Studio could keep a copy of it: Undo puts the scene back as it "
+                                "was before this step")
+                    else:
+                        note = (f"the Studio could not keep an undo copy after this step "
+                                f"({getattr(e, 'strerror', None) or e}): Undo still takes it back, but Redo can bring "
+                                f"it back only if the Studio can write its undo copies again by then (free some space "
+                                f"on the data drive)")
                 self._current = cur
+                self._saved_now = False
                 self._stamp = after
                 self._redo_clear()
                 self.version += 1
             files = [f for r in results for f in (r.get("files") or [])]
             if files:
                 config.tidy_sidecars(files)
-            wrote_source = bool(source) and any(_same(f, source) for f in files)
+            # (this run's own writes of the source count, even when their command stopped later (a stopped recipe
+            # lists no files), while the file is still what the last one left: written over since, it is someone
+            # else's, and _check_source says so)
+            wrote_source = bool(source) and ((bool(made) and _stamp(source) == mine[0])
+                                             or (not made and any(_same(f, source) for f in files)))
             hid = self._record(lines, ok, results, by=by, kind="edit", changed=changed)
             if changed:
                 self._push_step(held, held_dirty, hid)
-            if wrote_source:                             # (asked for: the file now holds that export, not the document)
-                self._mark_source_clean()
+            if wrote_source or made:                     # (the file holds that export, or another's: not the document)
+                if wrote_source:
+                    self._mark_source_clean()
                 self._clean = None
-            if changed or wrote_source:
+                self._saved_now = False
+            if changed or wrote_source or made:
                 self._update_dirty()
             if changed:
                 self.notify({"type": "changed", "version": self.version, "by": by})
             self._check_source()
             last = (results[-1]["message"] if results else "") + (f" ({note})" if note else "")
             out = {"ok": ok, "message": last, "results": results, "changed": changed, "files": files,
-                   "version": self.version}
+                   "version": self.version, "key": self.key()}
             if note:
                 out["note"] = note
             if refused:
                 name = os.path.basename(source)
-                kind = conflict or "open"
+                _, kind, seen_then = refused[0]
+                now = self._seen()
+                if now != seen_then:                 # (it changed again after that: the question is about it as it is)
+                    kind, seen_then = (self.source_conflict or "changed"), now
                 why = {"changed": f"{name} changed on disk since the Studio opened or saved it",
                        "exists": f"{source} already exists (saved earlier)",
                        "open": f"{name} is the file you have open (Save writes your whole document there)"}[kind]
-                out.update(ok=False, conflict=kind, path=source,
-                           message=f"{why}: this would have written over it, so nothing was written there. Replace "
-                                   f"it with this export?")
+                if asked or again[0]:
+                    why = f"{name} changed on disk again since that question (an agent may still be writing it)"
+                    out["again"] = True
+                tail = ("an earlier step of this run wrote it, and the run stopped before writing over it again"
+                        if made else "this would have written over it, so nothing was written there")
+                out.update(ok=False, conflict=kind, path=source, seen=seen_then,
+                           message=f"{why}: {tail}. Replace it with this export?")
             return out
 
     def undo(self, version: Optional[int] = None, steps: int = 1, outside: bool = False,
-             ids: Optional[List[int]] = None) -> Dict[str, Any]:
+             ids: Optional[List[int]] = None, expect_doc: Optional[str] = None) -> Dict[str, Any]:
         """Takes back the newest step (or `steps` of them). version: only if the document is still at that
         version (a toast's Undo must undo its own step). outside: only steps made outside the Studio. ids: exactly
-        the steps of those history entries (oldest first), which must be the newest ones."""
+        the steps of those history entries (oldest first), which must be the newest ones. expect_doc: as for run."""
         with self.lock:
             self.check_outside()
+            gone = self._not_open(expect_doc)
+            if gone:
+                return gone
+            if self._linked_now():
+                if version is not None or ids is not None or outside or (steps or 1) > 1:
+                    return {**self._refused("the scene file was replaced by a link: nothing undone (Undo in the top "
+                                            "bar puts the scene back first)"), "stale": True}
+                return self._put_back()
             stale = "the scene changed since: nothing undone (Undo in the top bar takes back the newest step)"
             if version is not None and int(version) != self.version:
                 return {**self._refused(stale), "stale": True}
@@ -679,11 +807,14 @@ class Document:
                           for i in range(done)], by="studio", kind="undo")
             self.notify({"type": "changed", "version": self.version, "by": "undo"})
             return {"ok": True, "message": msg, "results": [], "changed": True, "version": self.version,
-                    "steps": done}
+                    "steps": done, "key": self.key()}
 
-    def redo(self, version: Optional[int] = None) -> Dict[str, Any]:
+    def redo(self, version: Optional[int] = None, expect_doc: Optional[str] = None) -> Dict[str, Any]:
         with self.lock:
             self.check_outside()
+            gone = self._not_open(expect_doc)
+            if gone:
+                return gone
             if version is not None and int(version) != self.version:
                 return {**self._refused("the scene changed since: nothing redone"), "stale": True}
             if not self._redo:
@@ -706,16 +837,68 @@ class Document:
             self._record(["(redo)"], True, [{"command": "(redo)", "ok": True, "message": "redone"}], by="studio",
                          kind="redo")
             self.notify({"type": "changed", "version": self.version, "by": "redo"})
-            return {"ok": True, "message": "redone", "results": [], "changed": True, "version": self.version}
+            return {"ok": True, "message": "redone", "results": [], "changed": True, "version": self.version,
+                    "key": self.key()}
+
+    def _put_back(self) -> Dict[str, Any]:
+        """Undo while a link is in place of the scene file: the scene as the Studio last saw it goes back in its
+        place (the link is replaced, never followed); the undo steps and your edits stay as they were."""
+        undone: Tuple[int, ...] = ()
+        if self._current and os.path.exists(self._current):
+            back = self._current
+            msg = "the scene is back in its place (a link had been put there from outside the Studio)"
+        elif self._undo:                             # (no copy after the last step: the scene as it was before it)
+            back, _, undone = self._undo[-1]
+            msg = ("the scene is back in its place as it was before your last step (a link had been put there from "
+                   "outside the Studio right after that step, before the Studio could keep a copy of it)")
+        else:
+            return self._refused("error: the Studio has no copy of the scene to put back: remove the link")
+        try:
+            self._restore(back)
+        except (OSError, C3DError) as e:
+            return self._refused(f"error: cannot put the scene back: {e}")
+        if undone:
+            self._undo.pop()
+            self._set_undone(undone, True)
+            self._update_dirty()
+        self._bad_stamp = None
+        self.last_problem = None
+        self._record(["(undo)"], True, [{"command": "(undo)", "ok": True, "message": msg}], by="studio", kind="undo")
+        self.notify({"type": "problem", "version": self.version, "problem": None})
+        self.notify({"type": "changed", "version": self.version, "by": "undo"})
+        return {"ok": True, "message": msg, "results": [], "changed": True, "version": self.version, "key": self.key(),
+                "put_back": True}
 
     def _update_dirty(self) -> None:
         """A model file is unsaved when the scene is not the state last opened or saved (undo can make it saved
         again, and undo past a save makes it unsaved)."""
-        self.dirty = self.kind == "file" and (self._current is None or self._current != self._clean)
+        self.dirty = self.kind == "file" and not self._saved_now and (self._current is None
+                                                                       or self._current != self._clean)
 
     def _refused(self, message: str) -> Dict[str, Any]:
         return {"ok": False, "message": message, "results": [], "changed": False, "files": [],
-                "version": self.version}
+                "version": self.version, "key": self.key()}
+
+    def key(self) -> str:
+        """Which document is open, as the page names it (kind|scene|source, from info(); null for none)."""
+        return "|".join("null" if v is None else str(v) for v in (self.kind, self.scene_path, self.source))
+
+    def _seen(self) -> str:
+        """The model file on disk as it is now ('none' when it is not there), as a conflict reply's seen: a forced
+        write answered for that state is let through only while the file is still in it."""
+        return _seen_of(_stamp(self.source) if self.kind == "file" and self.source else None)
+
+    def _not_open(self, expect_doc: Optional[str], forced: bool = False) -> Optional[Dict[str, Any]]:
+        """A request about a document that is no longer the open one (another was opened meanwhile, for example by
+        another client) is refused: nothing is done. None when it still is, or when the request names none. A key
+        this document had before your own Save As (was) still names it, except for a forced request (a Replace is
+        about that exact file)."""
+        if expect_doc is None or expect_doc == self.key():
+            return None
+        if not forced and expect_doc in self._was:
+            return None
+        return {**self._refused("another document is open now: nothing was done (that was about the one open "
+                                "before)"), "stale": True}
 
     def _restore(self, copy_path: Optional[str]) -> None:
         if not copy_path:
@@ -723,6 +906,7 @@ class Document:
         _copy(copy_path, self.scene_path)
         config.tidy_sidecars([self.scene_path])
         self._current = copy_path
+        self._saved_now = False
         self._stamp = _stamp(self.scene_path)
         self.version += 1
 
@@ -737,29 +921,44 @@ class Document:
             if self.kind != "file" or path != self._clean:
                 _unlink(path)
         self._redo.clear()
+        self._gone_undone.clear()                    # (undone steps can no longer come back)
 
     # ------------------------------------------------------------------ saving
-    def save(self, force: bool = False) -> Dict[str, Any]:
+    def save(self, force: bool = False, expect_doc: Optional[str] = None,
+             seen: Optional[str] = None) -> Dict[str, Any]:
         """A model file: writes the scene back to it (same format; a Mixxer file stays a Mixxer file). A file that
         changed on disk since it was opened or saved (or a Chimera result's target that was already there) is not
         replaced unless force. A scene: nothing to do (it saves as it goes)."""
         with self.lock:
             self.check_outside()
+            gone = self._not_open(expect_doc, forced=force)
+            if gone:
+                return gone
+            if self._linked_now():
+                return self._refused(f"error: not saved: {LINKED}")
             if self.kind != "file" or not self.source:
                 return {"ok": True, "message": f"the scene saves as you change it ({self.scene_path})",
-                        "path": self.scene_path, "version": self.version}
+                        "path": self.scene_path, "version": self.version, "key": self.key()}
             name = os.path.basename(self.source)
             if os.path.isdir(self.source):
-                return {"ok": False, "message": f"error: {self.source} is a folder now: use Save As"}
+                return {"ok": False, "message": f"error: {self.source} is a folder now: use Save As", "key": self.key()}
+            again = False
+            if force and seen is not None and seen != self._seen():
+                force, again = False, True           # (the file changed since that question: ask about it as it is now)
             if self.source_conflict and not force:
-                if self.source_conflict == "exists":
+                if again:
+                    msg = (f"{name} changed on disk again since that question (an agent may still be writing it): "
+                           f"replace it with this version?")
+                elif self.source_conflict == "exists":
                     msg = f"{self.source} already exists (saved earlier): replace it with this version?"
                 else:
                     msg = (f"{name} changed on disk since the Studio opened or saved it (an agent may have written "
                            f"it): replace it with this version?")
                 return {"ok": False, "conflict": self.source_conflict, "path": self.source, "message": msg,
-                        "version": self.version}
+                        "version": self.version, "key": self.key(), "seen": self._seen(),
+                        **({"again": True} if again else {})}
             res = self._export_to(self.source)
+            res["key"] = self.key()
             if not res["ok"]:
                 return res
             if not _same(res["path"], self.source):
@@ -776,15 +975,18 @@ class Document:
 
     def _settle_save(self, res: Dict[str, Any]) -> None:
         """After a write of the document to its file: saved, unless the format left objects out (then no state of
-        the Studio's matches the file, and closing or quitting still asks)."""
+        the Studio's matches the file, and closing or quitting still asks). Saved also when the Studio could not keep
+        an undo copy of this state: the file holds the scene as it is now, until the next change."""
         try:
             self._ensure_current()
         except (OSError, C3DError):
             pass
-        self._clean = None if res.get("left_out") else self._current
+        left = bool(res.get("left_out"))
+        self._clean = None if left else self._current
+        self._saved_now = not left and self._current is None
         self._update_dirty()
 
-    def save_as(self, path: str, replace: bool = False) -> Dict[str, Any]:
+    def save_as(self, path: str, replace: bool = False, expect_doc: Optional[str] = None) -> Dict[str, Any]:
         """.c3d: a copy of the scene, which the Studio then edits. A model file: the scene written as that file,
         which the Studio then edits (Save writes to it). An existing file is only replaced with replace=True."""
         path = os.path.abspath(os.path.expanduser(str(path)))
@@ -797,6 +999,9 @@ class Document:
             return {"ok": False, "message": f"error: no folder {os.path.dirname(path)}"}
         with self.lock:
             self.check_outside()
+            gone = self._not_open(expect_doc, forced=replace)
+            if gone:
+                return gone
             own_scene = _same(path, self.scene_path)
             own_source = self.kind == "file" and _same(path, self.source)
             if not (ext in SCENE_EXTS and own_scene):
@@ -809,19 +1014,24 @@ class Document:
                 return {"ok": False, "exists": True, "path": path,
                         "message": f"{os.path.basename(path)} already exists in {os.path.dirname(path)}: "
                                    f"replace it?"}
+            before, was = self.key(), list(self._was)
             try:
                 if ext in SCENE_EXTS:
-                    return self._save_as_scene(path, own_scene)
-                return self._save_as_model(path)
+                    res = self._save_as_scene(path, own_scene)
+                else:
+                    res = self._save_as_model(path)
             except (OSError, C3DError) as e:
                 return {"ok": False, "message": f"error: cannot write {path}: {getattr(e, 'strerror', None) or e}"}
+            if res.get("ok") and self.key() != before:   # (the same document under its new name: was)
+                self._was = [k for k in was if k != self.key()][-19:] + [before]
+            return res
 
     def _save_as_scene(self, path: str, own: bool) -> Dict[str, Any]:
         if own:
             return {"ok": True, "message": f"this is the scene being edited ({path})", "path": path,
                     "version": self.version}
         Scene.load(self.scene_path)                  # (never copy a scene that cannot be read over a file)
-        _copy(self.scene_path, path)
+        _copy(self.scene_path, path, nofollow=True)
         config.tidy_sidecars([path])
         try:
             res = self._open_scene(path, agents=False)
@@ -887,8 +1097,14 @@ class Document:
         line = f"export {quote(path)} {target} --format {ext}"
         hidden = self._hidden_objects()
         if hidden:
-            temp = self._new_copy("save")
-            _copy(self.scene_path, temp)
+            try:
+                temp = self._new_copy("save")
+                _copy(self.scene_path, temp, nofollow=True)
+            except (OSError, C3DError) as e:
+                return {"ok": False, "message": f"error: not written: the Studio could not make the copy it writes "
+                                                f"the hidden objects from ({getattr(e, 'strerror', None) or e}). Free "
+                                                f"some space on the data drive", "path": path, "files": [],
+                        "results": [], "left_out": []}
             shows = [f"show {quote(n)}" for n, _ in hidden]
             try:
                 ok, results = run_lines(shows + [line], temp)
@@ -934,8 +1150,11 @@ class Document:
 
     # ------------------------------------------------------------------ reading
     def scene(self) -> Scene:
-        """The scene as it is in the file now (loaded again only when the file changed)."""
+        """The scene as it is in the file now (loaded again only when the file changed). Not through a link put in
+        place of the scene file (LINKED)."""
         with self.lock:
+            if self._linked_now():
+                raise C3DError(LINKED)
             now = _stamp(self.scene_path)
             if self._scene is None or now != self._scene_stamp:
                 sc = Scene.load(self.scene_path)
@@ -972,6 +1191,8 @@ class Document:
         if len(self.history) > HISTORY_KEEP:
             gone = self.history[:-HISTORY_KEEP]
             self.copy_cut = self.copy_cut or bool(replay_lines(gone))
+            self._gone_undone.update(e["id"] for e in gone             # (Redo can still bring these back)
+                                     if e.get("undone") and replay_lines([{**e, "undone": False}]))
             self.hist_dropped += len(gone)
             del self.history[:-HISTORY_KEEP]
         self.notify({"type": "history", "id": self._hist_seq, "version": self.version})
@@ -988,13 +1209,16 @@ class Document:
             e = self._entry(hid)
             if e is not None:
                 e["undone"] = undone
+            elif not undone and hid in self._gone_undone:
+                self.copy_cut = True                 # (redone, but its entry was dropped: Copy does not have its lines)
 
     def info(self) -> Dict[str, Any]:
         name = os.path.basename(self.source or self.scene_path)
         return {"kind": self.kind, "scene": self.scene_path, "source": self.source, "name": name,
                 "agents_scene": self.agents_scene, "origin": self.origin, "dirty": self.dirty,
                 "source_exists": bool(self.source and os.path.exists(self.source)), "version": self.version,
-                "can_undo": bool(self._undo), "can_redo": bool(self._redo), "problem": self.last_problem,
+                "can_undo": bool(self._undo) or self._linked_now(), "can_redo": bool(self._redo),
+                "problem": self.last_problem, "was": list(self._was),
                 "source_conflict": self.source_conflict}
 
 
@@ -1021,9 +1245,14 @@ def _slug(text: str) -> str:
 
 
 def _is_agents_scene(path: str) -> bool:
+    """path is the agents' scene. When the agents' scene path is itself a link, only that path is (never the file the
+    link points to)."""
     from ..cli import default_scene_path
     try:
-        return _same(path, default_scene_path())
+        agents = default_scene_path()
+        if os.path.islink(agents):
+            return os.path.abspath(path) == os.path.abspath(agents)
+        return _same(path, agents)
     except (OSError, C3DError):
         return False
 
@@ -1187,25 +1416,37 @@ def prefs_path() -> str:
     return os.path.join(config.data_dir(), "scenes", "studio", "prefs.json")
 
 
-def _finite(v: Any) -> Any:
-    """NaN and Infinity (which JSON cannot carry to the page) become None, as JSON.stringify would make them."""
-    if isinstance(v, float) and not math.isfinite(v):
-        return None
-    if isinstance(v, dict):
-        return {k: _finite(x) for k, x in v.items()}
-    if isinstance(v, list):
-        return [_finite(x) for x in v]
-    return v
+def _finite_float(text: str) -> Optional[float]:
+    """A JSON number as read: one too big for a float (1e400) reads as None (JSON.stringify writes Infinity as null)."""
+    f = float(text)
+    return f if math.isfinite(f) else None
+
+
+def _depth(v: Any) -> int:
+    """How deeply lists and objects nest in v (1 for a flat one), counted without recursion (it stops counting a
+    little past PREFS_DEPTH)."""
+    deepest, todo = 0, [(v, 1)]
+    while todo:
+        x, d = todo.pop()
+        if not isinstance(x, (dict, list)):
+            continue
+        deepest = max(deepest, d)
+        if d > PREFS_DEPTH:
+            break
+        todo.extend((y, d + 1) for y in (x.values() if isinstance(x, dict) else x))
+    return deepest
 
 
 def load_prefs() -> Dict[str, Any]:
-    """The page's settings (panel sizes, view options ...), kept here so they do not depend on the port."""
+    """The page's settings (panel sizes, view options ...), kept here so they do not depend on the port. NaN and
+    Infinity (which JSON cannot carry to the page) read as null, as JSON.stringify makes them; settings nested deeper
+    than save_prefs keeps (only a hand edit makes them) read as none, so what GET sends is always what POST took."""
     try:
         with open(prefs_path(), "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError, config.DataDirError):
+            data = json.load(fh, parse_constant=lambda _name: None, parse_float=_finite_float)
+    except (OSError, ValueError, RecursionError, config.DataDirError):
         return {}
-    return _finite(data) if isinstance(data, dict) else {}
+    return data if isinstance(data, dict) and _depth(data) <= PREFS_DEPTH else {}
 
 
 def _prefs_size(prefs: Dict[str, Any]) -> int:
@@ -1216,6 +1457,8 @@ def _prefs_size(prefs: Dict[str, Any]) -> int:
 def save_prefs(prefs: Dict[str, Any]) -> int:
     """Keeps the page's settings. Over PREFS_MAX the oldest command-history lines go first (so the other settings
     are never stuck behind a long history); returns how many went. The file is ASCII-escaped JSON, always valid."""
+    if _depth(prefs) > PREFS_DEPTH:
+        raise C3DError(f"the settings are nested too deeply (over {PREFS_DEPTH} levels)")
     try:
         json.dumps(prefs, allow_nan=False)
     except ValueError:

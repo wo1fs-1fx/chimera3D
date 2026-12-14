@@ -41,6 +41,7 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 import zipfile
 import zlib
@@ -56,6 +57,41 @@ DEFAULT_RESOLUTION = (1920, 1080)          # Mixxer renders 1920x1080 (scene.met
 
 class C3DError(Exception):
     """An error with a short, model-friendly message (no traceback shown)."""
+
+
+def keep_mode(fd: int, path: str) -> None:
+    """A new file (fd, made by mkstemp: 0600) that is about to replace path gets the permissions path has, when path
+    is a regular file of this user's (anyone else's, a link, and a new file keep 0600): copy_mode."""
+    if os.name == "nt" or not hasattr(os, "fchmod"):
+        return
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    copy_mode(fd, st)
+
+
+def copy_mode(fd: int, st: os.stat_result) -> None:
+    """fd (a new file of this user's) gets the permissions of the file st describes, when that is a regular file of
+    this user's; otherwise it keeps what it has (mkstemp: 0600). Set on the open file, never by name (a name in a
+    shared folder can be swapped for a link meanwhile); setuid, setgid and sticky never come along. The group comes
+    along too when this user may give it (a member of it); when not, the group gets no more than others get, so the
+    bits never go to the folder's group, which a new file takes. Not on Windows, where the mode is only a read-only
+    flag (a read-only file could then be neither replaced nor removed)."""
+    if os.name == "nt" or not hasattr(os, "fchmod"):
+        return
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        return
+    m = stat.S_IMODE(st.st_mode) & 0o777
+    try:
+        if os.fstat(fd).st_gid != st.st_gid:
+            os.fchown(fd, -1, st.st_gid)
+    except OSError:
+        m = (m & 0o707) | ((m & 0o007) << 3)
+    try:
+        os.fchmod(fd, m)
+    except OSError:
+        pass                                     # (a drive without Unix modes)
 
 
 # --------------------------------------------------------------------------
@@ -1054,16 +1090,17 @@ class Scene:
                "materials": {k: m.to_json() for k, m in self.materials.items()},
                "images": imgs, "objects": objs_json, "meta": _jsonable(self.meta)}
         fd, tmp = tempfile.mkstemp(prefix=".c3d_", suffix=".tmp", dir=d)
-        os.close(fd)
         try:
-            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as z:
-                z.writestr("scene.json", json.dumps(doc, indent=1))
-                for ref, arr in arrays.items():
-                    buf = io.BytesIO()
-                    np.save(buf, np.ascontiguousarray(arr), allow_pickle=False)
-                    z.writestr(ref, buf.getvalue())
-                for name, (blob, mime) in self.images.items():
-                    z.writestr(imgs[name]["file"], blob)
+            with os.fdopen(fd, "w+b") as fh:     # (written through the new file itself, never by its name)
+                with zipfile.ZipFile(fh, "w", compression=zipfile.ZIP_STORED) as z:
+                    z.writestr("scene.json", json.dumps(doc, indent=1))
+                    for ref, arr in arrays.items():
+                        buf = io.BytesIO()
+                        np.save(buf, np.ascontiguousarray(arr), allow_pickle=False)
+                        z.writestr(ref, buf.getvalue())
+                    for name, (blob, mime) in self.images.items():
+                        z.writestr(imgs[name]["file"], blob)
+                keep_mode(fh.fileno(), path)
             os.replace(tmp, path)
         finally:
             if os.path.exists(tmp):

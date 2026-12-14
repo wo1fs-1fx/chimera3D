@@ -24,7 +24,9 @@ import os
 import re
 import shutil
 import signal
+import stat
 import sys
+import tempfile
 import time
 import traceback
 from typing import Any, Dict, List, Optional, Tuple
@@ -32,7 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import registry
 from .registry import (C3DError, Result, find_command, object_hint, parse, parse_ex, split_line,  # noqa: F401
                        split_script)
-from .scene import Scene
+from .scene import Scene, copy_mode
 
 UNDO_LEVELS = 3
 STALE_TMP_SECONDS = 15 * 60          # a '.c3d_*.tmp' this old beside a scene is left from a stopped save
@@ -68,34 +70,59 @@ def _undo_path(scene_path: str, level: int) -> str:
 
 
 def push_undo(scene_path: str) -> bool:
-    """The scene file becomes undo level 1 (older levels move up one; 3 are kept). The copy is made under a
-    temp name first, so a copy that is stopped halfway never becomes a level. -> True when a level was made."""
-    if not os.path.exists(scene_path):
-        return False
-    first = _undo_path(scene_path, 1)
-    tmp = first + ".tmp"
+    """The scene file becomes undo level 1 (older levels move up one; 3 are kept). The copy is made in a new temp file
+    first ('.c3d_<random>.tmp', made new and written through its own descriptor), so a copy that is stopped halfway
+    never becomes a level and a link put at a name beside the scene is never written through. The scene is read only
+    when it is a regular file, never through a link, and the level gets its permissions (scene.copy_mode).
+    -> True when a level was made."""
     try:
-        shutil.copy2(scene_path, tmp)
-        for lv in range(UNDO_LEVELS, 1, -1):
-            src = _undo_path(scene_path, lv - 1)
-            if os.path.exists(src):
-                os.replace(src, _undo_path(scene_path, lv))
-        os.replace(tmp, first)
-    finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+        src = os.open(scene_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return False                             # (not there, or a link: no level)
+    try:
+        st = os.fstat(src)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        fd, tmp = tempfile.mkstemp(prefix=".c3d_", suffix=".tmp", dir=os.path.dirname(os.path.abspath(scene_path)))
+        try:
+            with os.fdopen(fd, "wb") as out, os.fdopen(src, "rb", closefd=False) as fh:
+                shutil.copyfileobj(fh, out, 1 << 20)
+                copy_mode(out.fileno(), st)
+            for lv in range(UNDO_LEVELS, 1, -1):
+                older = _undo_path(scene_path, lv - 1)
+                if os.path.lexists(older):
+                    os.replace(older, _undo_path(scene_path, lv))
+            os.replace(tmp, _undo_path(scene_path, 1))
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
             tidy([tmp])
+            raise
+    finally:
+        os.close(src)
     return True
 
 
+def _regular(path: str) -> bool:
+    """A regular file (not a link, a folder or anything else) at path."""
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
 def pop_undo(scene_path: str) -> bool:
+    """Undo level 1 becomes the scene file again (older levels move down). Only regular files move: a link put
+    at a level's name is never moved into the scene's place."""
     first = _undo_path(scene_path, 1)
-    if not os.path.exists(first):
+    if not _regular(first):
         return False
     os.replace(first, scene_path)
     for lv in range(2, UNDO_LEVELS + 1):
         src = _undo_path(scene_path, lv)
-        if os.path.exists(src):
+        if _regular(src):
             os.replace(src, _undo_path(scene_path, lv - 1))
     return True
 

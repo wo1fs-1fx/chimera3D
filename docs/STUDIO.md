@@ -48,7 +48,20 @@ log out).
   * If the file changed on disk since it was opened or saved (an agent wrote it), Save asks before replacing it.
     Nothing else writes the open file unasked: an Export, or a line typed in the command box, that would write over it
     asks first (or is stopped before it writes, and says why), even when nothing changed on disk, because it would
-    write only what it exports (Save writes the whole document).
+    write only what it exports (Save writes the whole document). A model that has no file yet (a Chimera result before
+    its first Save) has nothing to write over: an export there just makes the file, and the document stays unsaved.
+    An answer applies only to the document it was asked about. When another document opens (by you, another client,
+    or an embedding page), a question about the one before closes as if cancelled, one still waiting is never shown,
+    and a toast about it goes; the page says so once. Every request that answers a question (Replace it, Save's and
+    Export's Replace, Save As and its Replace, the Mac save panel's answer) names its document, and the server writes
+    nothing when another one is open by then. The Replace of Save, of Export and of the command box also answers the
+    file as its question saw it: if the file changed on disk again before the answer (even while the run that asked
+    was still going), nothing is written and the question comes back titled "<name> changed on disk again" (the
+    command box's toast says so too). Save As's Replace replaces whatever is at the path you chose when it is written.
+    Your own Save As does not count as another document: what was made for the document before it (a colour, a look,
+    a question, a second Save As started meanwhile, the quit question's Save) carries on in it under its new name,
+    until another document is opened (reopening the document you saved from counts: from then on, what is made for it
+    is for it alone). A Replace stays tied to the exact file it was asked about, so after a Save As it does nothing.
   * An .obj gives an object without a material `usemtl (null)` (a plain grey), so it never takes the material of the
     object written before it.
 * **From Chimera**: Open > Chimera chats (in the app: File > Open from Chimera…) lists the 3D results Heads returned in
@@ -64,9 +77,20 @@ log out).
   into a format that cannot hold everything (a light in an .obj), it says which objects are not in the file and that
   the scene you saved from still has them, with a way to open that scene again.
 
-The Studio writes its files in one go (a temporary copy, then a rename): a crash can leave a
-`.<name>.<random>.studio-tmp` file beside one, which is safe to delete. A file it replaces keeps its permissions; a new
-one is readable by you only (0600), as c3d writes its files.
+The Studio writes its files in one go (a temporary copy, then a rename), as c3d does: a crash can leave a
+`.<name>.<random>.studio-tmp` or `.c3d_<random>.tmp` file beside one, which is safe to delete. A file it replaces
+keeps its permissions when it is yours (Save, Save As, edits, Undo, and c3d's own undo levels beside a scene alike),
+and its group when you belong to that group; when you do not, the group gets no more than everyone else. A new file,
+or one that belonged to another account, is readable by you only (0600). Setuid and setgid bits never come along,
+and nothing is written through a link put beside a scene. If the open scene file itself is replaced by a link from
+outside the Studio, the Studio neither reads nor writes through it: it says so, shows and runs nothing, and Undo (the
+button too) puts the scene back as the Studio last saw it, your edits kept (if the link came right after a step,
+before the Studio could keep a copy of it: as it was before that step); an Undo of one exact step is refused then. The
+Studio never opens a file through a link: a scene or model you open through a link is opened as the file it points to,
+and edited and saved there; a link to the agents' scene opens the agents' scene itself; and when the agents' scene has
+become a link, the Studio does not open it, and a start with no file (the app's) stops with that message: remove the
+link (the next c3d command makes a real scene there), then start again. On Windows only the read-only flag
+exists, and the new file is always writable.
 
 Undo and redo go back up to 40 steps (copies kept in `<data>/scratch/studio/`, removed when the Studio closes); a
 change an agent makes while you watch is a step too. These are the Studio's own copies, not c3d's `.undoN` levels, so
@@ -77,13 +101,30 @@ after a step (its data drive is full), it says so: Undo still takes that step ba
 the Studio can write its copies again by then.
 
 **Quitting the app** with unsaved changes to a model file (or logging out, restarting, shutting down) asks Save, Don't
-Save or Cancel. Save keeps the quit (or the logout) waiting until the file is written, checks once more for a change
-made meanwhile, and then goes on; when it is not saved (you cancelled a question, the format left objects out, or it
-failed) the app stays open and says why. If writing takes more than a minute, the quit (or the logout) is called off
-so the Mac is not held up, and the window's title says it is still saving: once the file is written the app quits,
-asking first if you changed something meanwhile (a quit you started since decides instead). If the page has a
-question of its own open (for example "Replace its own colours?"), the quit is called off so you can answer it first.
-Closing the window while a quit waits only brings the window forward.
+Save or Cancel. It first waits for anything still on its way (an edit made while a Save, Export or Render ran); if that
+takes more than 15 seconds it says the Studio is not answering (Cancel or Quit Anyway), and goes on by itself if the
+command ends while that question is open (also after the window is reloaded or its page crashes; not if the Studio
+server itself stops). Save keeps the quit (or the logout) waiting until the file is written, checks
+once more for a change made meanwhile, and then goes on; when it is not saved (you cancelled a question, the format
+left objects out, or it failed) the app stays open and says why. If writing takes more than a minute, the quit (or the
+logout) is called off so the Mac is not held up, and the window's title says it is still saving: once the file is
+written the app quits, asking first if you changed something meanwhile (a quit you started since decides instead). If
+the window is reloaded while a quit waits for a Save, the server takes the Save over (asking first if the file changed
+on disk: Replace It replaces only the file as that question saw it; if the file changes again the app asks again, and
+if another document was opened meanwhile nothing is saved and the quit is called off) and otherwise the quit goes on;
+after the minute, a Reload saves nothing more, and the app quits only if the file had
+already been written (asking first if you changed something). If the page has a question of its own open (for example
+"Replace its own colours?"), the quit is called off so you can answer it first. While the app waits to quit, the
+window stays usable: the page answers once everything on its way has run, including changes made after you chose
+Quit (an edit, Undo or Duplicate from the menu, a value typed in a field). A colour waiting for its turn is waited for
+too; the quit is called off only when a question is on screen to answer, and a long wait shows the app's 'not
+answering' sheet, which goes on by itself once the page answers; if you quit again while the first check is still
+waiting (after Cancel on 'not answering'), the second quit gets the same answer when it comes. The quit question's Save writes only the document
+it named: if another document was opened meanwhile, nothing is saved, and the app stays open and says so. If the
+window's page went away during the Save and another document is open by then (not counting your own Save As, which
+keeps naming the same document), the app cannot tell whether your changes were saved first: within the minute it says
+so, names the document that is open now, and stays open; after it, it just stays open. Closing the
+window while a quit waits only brings the window forward.
 
 The page's settings (panel sizes, view options, the command box's history and the like) are kept by the server in
 `<data>/scenes/studio/prefs.json`, so they come back in the app and in any browser (the app keeps no web data of its
@@ -106,7 +147,10 @@ own between launches). Numbers JSON cannot carry (NaN, Infinity) are refused the
 * **Fix**: delete (Delete key), duplicate (Cmd/Ctrl+D), rename, hide; put on the floor, centre, fit to a size; cut away
   a floor or a slab with a plane (Cut: pick the axis, slide the plane, keep above or below); split loose parts;
   clean, weld, fill holes, smooth, fix normals, decimate; for points: point size, thin, denoise, crop.
-* **Look and light**: colour (replaces the colours of a photo mesh, point cloud or splats: the Studio asks first),
+* **Look and light**: colour (replaces the colours of a photo mesh, point cloud or splats: the Studio asks first. A
+  colour or look applies to the objects selected when you picked it, in that document; if it has to wait, because a
+  question is open or the colour before it is still being applied, it is decided when its turn comes, from what those
+  objects then show. Objects removed meanwhile are left out, and if none is left the page says so),
   material presets (matte glossy plastic metal chrome gold glass emissive neon toon unlit; chrome and gold bring their
   own colour, so the Studio asks first on a mesh with colours of its own), world colour and strength, light rigs
   (studio soft rim club neon sunset dark), lights (add, power, colour, size, angle), a camera's lens (the camera renders
@@ -142,7 +186,7 @@ python -m chimera3d.studio [FILE] --no-browser --port 0 [--parent-pipe] [--allow
 
 | call | does |
 |---|---|
-| `GET /api/state` | the document (`doc`: kind, name, source, scene, dirty, version, can_undo, can_redo, problem, source_conflict ...), the scene summary (objects with transforms, bounds, world matrices, materials, lights, cameras), menus, `history` (below), `copy`, `places`, `chimera_looked` |
+| `GET /api/state` | the document (`doc`: kind, name, source, scene, dirty, version, can_undo, can_redo, problem, source_conflict, was (its keys before your own Save As, newest last; cleared when another document opens) ...), the scene summary (objects with transforms, bounds, world matrices, materials, lights, cameras), menus, `history` (below), `copy`, `places`, `chimera_looked` |
 | `GET /api/geometry/<object>[?max=N]` | one object's geometry: a small binary format (`chimera3d/studio/geometry.py` describes it) |
 | `GET /api/image/<name>` | one of the scene's pictures (textures), typed by its bytes (png, jpeg, webp, gif; else `application/octet-stream`) |
 | `GET /api/file?path=` | a file this run wrote, or one under `<data>/renders` or `<data>/out` (to show a render) |
@@ -150,15 +194,15 @@ python -m chimera3d.studio [FILE] --no-browser --port 0 [--parent-pipe] [--allow
 | `GET /api/chimera` | Chimera's data folder and the 3D results in its chats |
 | `GET /api/events?token=` | Server-Sent Events (below) |
 | `GET /api/ping` | the server's version and the document's version |
-| `GET /api/prefs`, `POST /api/prefs {"prefs": {...}}` | the page's settings: one JSON object that POST replaces, up to 64 KB as UTF-8 JSON (over that the oldest `cmd-history` lines go first; the reply's `trimmed` says how many). NaN and Infinity are refused (GET never returns them: null instead). The object belongs to the page: send it back as you got it, or `{"prefs": {}}` to reset the page's settings |
-| `POST /api/run {"lines": ["rotate rock x 90", "ground rock"], "by"?, "force"?}` | run command lines (one undo step); returns each line's result. For a model document, a line that would write over the open model file (export, save with a model extension, a recipe ...) is stopped before it writes: `{ok: false, conflict: "changed" \| "exists" \| "open", path, message}` (`open`: nothing changed on disk, but it would write only part of the document over it); `force: true` lets it, and the document then stays unsaved. A reply may carry `note` (for example: the Studio could not keep an undo copy after this step) |
-| `POST /api/undo {"version"?, "steps"?, "outside"?, "ids"?}` | undo. With `version`: only if the document is still at that version (else `{ok: false, stale: true}`); `steps` (1-40) undoes several; `outside: true` only changes made outside the Studio; `ids` (history ids, oldest first) exactly the newest steps that have those ids (else `stale`) |
-| `POST /api/redo {"version"?}` | redo (`version` as for undo) |
+| `GET /api/prefs`, `POST /api/prefs {"prefs": {...}}` | the page's settings: one JSON object that POST replaces, up to 64 KB as UTF-8 JSON (over that the oldest `cmd-history` lines go first; the reply's `trimmed` says how many). NaN and Infinity are refused (GET never returns them: null instead), and so are settings nested more than 32 levels deep (GET reads a hand-edited file nested deeper as `{}`). The object belongs to the page: send it back as you got it, or `{"prefs": {}}` to reset the page's settings |
+| `POST /api/run {"lines": ["rotate rock x 90", "ground rock"], "by"?, "force"?, "doc"?, "seen"?}` | run command lines (one undo step); returns each line's result. For a model document, a line that would write over the open model file (export, save with a model extension, a recipe ...) is stopped before it writes: `{ok: false, conflict: "changed" \| "exists" \| "open", path, message}` (`open`: nothing changed on disk, but it would write only part of the document over it; a model with no file yet is not stopped); `force: true` lets it, and the document then stays unsaved. Such a refusal also carries `seen` (the file on disk as it was then): `force` sent with that `seen` holds only while the file is still so; otherwise nothing is written and the reply is the conflict as it is now, with a new `seen` (so a Replace given for one question never covers a newer file an agent wrote since). `doc` (`kind\|scene\|source` from `state.doc`, `null` for no source): run only while that document is the open one (a key it had before your own Save As, listed in `state.doc.was`, still names it, except for a forced request), else `{ok: false, stale: true}` and nothing runs (the page sends `doc` with Save, Save As, Export, Colour and Look, and with every forced request together with the refusal's `seen`, so a Replace never lands on a document another client opened meanwhile). Every reply carries `key`, the key of the document it ran on (also a refusal, and a lone `undo` line's), and a refusal of a forced request (its file changed again since the question) carries `again: true`. A reply may carry `note` (for example: the Studio could not keep an undo copy after this step) |
+| `POST /api/undo {"version"?, "steps"?, "outside"?, "ids"?, "doc"?}` | undo. With `version`: only if the document is still at that version (else `{ok: false, stale: true}`); `doc` as for run. While the scene file is a link (`doc.problem` says so), a plain Undo (no `version`, `ids` or `outside`, `steps` 1) puts the scene back instead (`put_back: true`; nothing else is undone), and `version`, `ids`, `outside` or more `steps` are refused with `stale: true`; `steps` (1-40) undoes several; `outside: true` only changes made outside the Studio; `ids` (history ids, oldest first) exactly the newest steps that have those ids (else `stale`) |
+| `POST /api/redo {"version"?, "doc"?}` | redo (`version` and `doc` as for undo) |
 | `POST /api/open {"path": "/abs/file.glb"}` | open a scene or model (or a Chimera result, below); the scene already open keeps its history (`already: true`), also when its file was removed meanwhile (an empty scene, as an undo step) |
 | `POST /api/open-agents` | open the agents' scene |
-| `POST /api/save {"force"?}` | write the model back. When the file on disk is not the one opened or last saved: `{ok: false, conflict: "changed" \| "exists", path, message}`; `force: true` replaces it. `left_out: [names]`: the format cannot hold those objects; the file is written but the document stays unsaved |
-| `POST /api/save-as {"path", "replace"?}` | save under another name or format; a file that is there is replaced only with `replace: true` (else `{ok: false, exists: true, path, message}`). `{ok: false, written: true, path}`: the file was written but the Studio could not open it, and goes on with the document it had. `left_out` as for save. From a scene into a format that cannot hold everything: `not_in_file: [names]` and `kept_in` (the scene that still holds them) instead of `left_out`; the Studio now edits the written file, which is saved |
-| `POST /api/export {"target": "mixxer", "obj"?, "path"?, "format"?, "force"?}` | export into `<data>/out`: runs `export [path] --target T [--obj O] [--format F]` (whole scene without `obj`). For a model document, an export that would write over the open model file is stopped before it writes there: `{ok: false, conflict: "changed" \| "exists" \| "open", path, message}` as for run (the export's other files are written); `force: true` lets it replace the file, and the document then stays unsaved |
+| `POST /api/save {"force"?, "doc"?, "seen"?}` | write the model back. When the file on disk is not the one opened or last saved: `{ok: false, conflict: "changed" \| "exists", path, message}`; `force: true` replaces it. The conflict reply also carries `seen` and `key`, and `force` with `seen` holds only as for run. `left_out: [names]`: the format cannot hold those objects; the file is written but the document stays unsaved. `doc` as for run |
+| `POST /api/save-as {"path", "replace"?, "doc"?}` | save under another name or format; a file that is there is replaced only with `replace: true` (else `{ok: false, exists: true, path, message}`). `{ok: false, written: true, path}`: the file was written but the Studio could not open it, and goes on with the document it had. `left_out` as for save. From a scene into a format that cannot hold everything: `not_in_file: [names]` and `kept_in` (the scene that still holds them) instead of `left_out`; the Studio now edits the written file, which is saved. `doc` as for run |
+| `POST /api/export {"target": "mixxer", "obj"?, "path"?, "format"?, "force"?, "doc"?, "seen"?}` | export into `<data>/out`: runs `export [path] --target T [--obj O] [--format F]` (whole scene without `obj`). For a model document, an export that would write over the open model file is stopped before it writes there: `{ok: false, conflict: "changed" \| "exists" \| "open", path, message}` as for run (the export's other files are written); `force: true` lets it replace the file, and the document then stays unsaved. `doc`, `seen` and the reply's `key` as for run |
 | `POST /api/render {"view": "front", "size": 1024}` | a preview picture (`files[0]`), shown with `GET /api/file?path=` |
 | `POST /api/reveal {"path"}` | show a file in Finder (or the system's file manager) |
 | `POST /api/shutdown` | stop the server |
