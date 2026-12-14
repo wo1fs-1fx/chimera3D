@@ -771,17 +771,43 @@ def parse_offset(text: str, name: str = "rock") -> np.ndarray:
     return out
 
 
-@command("move", group="edit", summary="move by x,y,z metres, or --to x,y,z",
+@command("move", group="edit", summary="move by x,y,z, or --to x,y,z (its centre), or --onto obj",
          args=[OBJ_ARG,
                Arg("offset", "text", "metres x,y,z (z is up), or a direction: up 0.5, left 2", default=None),
-               Arg("to", "vec3", "put the center at this point instead", default=None, flag=True)],
+               Arg("to", "vec3", "put the center at this point instead", default=None, flag=True),
+               Arg("onto", "str", "stand it on top of this object, centred on it", default=None, flag=True,
+                   show="[--onto obj]")],
          example="move rock 0,0,1", aliases=["translate"])
 @mu.quiet
-def move_cmd(scene: Scene, obj, offset=None, to=None):
+def move_cmd(scene: Scene, obj, offset=None, to=None, onto=None):
     obj, typo = own_name(scene, obj)
     objs = resolve(scene, obj, all_kinds=GEOM)
     if offset is not None and not str(offset).strip():
         offset = None
+    if offset is not None and onto is None:
+        # 'move middle onto bottom', 'move lid on top of box': an object to stand it on
+        m = re.match(r"^(?:onto|on\s+top\s+of|on\s+to|on)\s+(?:the\s+)?(\S+)$", _plain(offset).strip(), re.I)
+        if m and m.group(1).lower() in {k.lower() for k in scene.objects}:
+            onto, offset = m.group(1), None
+    if onto is not None:
+        if offset is not None or to is not None:
+            raise C3DError(f"move: give --onto alone, like 'move {objs[0].name} --onto table' (it stands "
+                           f"{objs[0].name} on top of table, centred), or a point or metres without it")
+        base = scene.get(str(onto), GEOM)
+        if any(o.name == base.name for o in objs):
+            raise C3DError(f"move: {base.name} can not stand on itself. name another object to stand it on")
+        bb, b = world_bounds(scene, [base]), world_bounds(scene, objs)
+        if bb is None or b is None:
+            raise C3DError(f"move: {base.name if bb is None else objs[0].name} has no geometry to stand on")
+        delta = np.array([(bb[0][0] + bb[1][0]) / 2 - (b[0][0] + b[1][0]) / 2,
+                          (bb[0][1] + bb[1][1]) / 2 - (b[0][1] + b[1][1]) / 2, bb[1][2] - b[0][2]])
+        transform_objects(scene, objs, mat_t(delta))
+        b2 = world_bounds(scene, objs)
+        c1 = (b2[0] + b2[1]) / 2
+        msg = with_note(f"move {label(objs, obj)}: on top of {base.name}, centred (bottom z={b2[0][2]:.2f}, "
+                        f"top z={b2[1][2]:.2f}, center {vec(c1)})", typo)
+        return Result(msg, data={"center": [float(x) for x in c1], "moved": [float(x) for x in delta],
+                                 "onto": base.name}, changed=bool(np.any(np.abs(delta) > 1e-12)))
     if offset is not None:
         offset, target = split_target(drop_own_name(offset, objs[0], scene))   # 'move rock to 0,0,0' = --to
         if target is not None:
@@ -806,7 +832,14 @@ def move_cmd(scene: Scene, obj, offset=None, to=None):
     transform_objects(scene, objs, mat_t(delta))
     b2 = world_bounds(scene, objs)
     c1 = c0 + delta if b2 is None else (b2[0] + b2[1]) / 2
-    msg = with_note(f"move {label(objs, obj)}: center {vec(c1)} (moved {vec(delta)})", typo)
+    msg = f"move {label(objs, obj)}: center {vec(c1)} (moved {vec(delta)})"
+    if b2 is not None:
+        # the height it spans: a centre put where a bottom was meant (or a move by where it should go) shows here
+        msg += f", bottom z={b2[0][2] + 0.0:.2f} top z={b2[1][2] + 0.0:.2f}"
+        if b is not None and b[0][2] >= -0.005 and b2[0][2] < -0.005:
+            msg += (f"; now {-b2[0][2]:.2f}m under the floor: 'ground {objs[0].name if len(objs) == 1 else obj}' "
+                    f"stands it on the floor")
+    msg = with_note(msg, typo)
     return Result(msg, data={"center": [float(x) for x in c1], "moved": [float(x) for x in delta]},
                   changed=bool(np.any(np.abs(delta) > 1e-12)))
 

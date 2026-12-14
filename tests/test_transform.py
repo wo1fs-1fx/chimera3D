@@ -969,3 +969,26 @@ def test_mesh_edits_on_points_name_the_mesh_and_denoise(tmp_path):
         assert not ok and res[-1]["message"].startswith(
             f"error: 'photo_points' is a point cloud; {cmd} works on meshes: photo. for stray points: denoise "
             f"photo_points"), res[-1]["message"]
+
+
+def test_move_onto_stands_it_centred_on_top(c3d):
+    ok, res = c3d("add sphere bottom 1; add sphere middle 0.7 --at 3,2,0; move middle --onto bottom")
+    msg = res[-1]["message"]
+    assert ok and "on top of bottom, centred (bottom z=1.00, top z=1.70, center 0,0,1.35)" in msg, msg
+    ok, res = c3d("add sphere head 0.5; move head onto middle")      # said in words
+    assert ok and "on top of middle" in res[-1]["message"]
+    sc = c3d.load()
+    lo, hi = sc.bounds(sc.objects["head"])
+    assert np.allclose([lo[2], (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2], [1.7, 0, 0], atol=1e-6)
+    ok, res = c3d("move head --onto middle --to 0,0,5")
+    assert not ok and "give --onto alone" in res[-1]["message"]
+    ok, res = c3d("move head --onto head")
+    assert not ok and "can not stand on itself" in res[-1]["message"]
+
+
+def test_move_says_its_height_and_when_it_sank_into_the_floor(c3d):
+    ok, res = c3d("add cube leg 0.05,0.05,0.7; move leg --to 0.5,0.3,0")
+    msg = res[-1]["message"]
+    assert ok and "bottom z=-0.35 top z=0.35" in msg and "now 0.35m under the floor: 'ground leg'" in msg, msg
+    ok, res = c3d("ground leg; move leg 0,0,0.5")
+    assert ok and "bottom z=0.50 top z=1.20" in res[-1]["message"] and "under the floor" not in res[-1]["message"]

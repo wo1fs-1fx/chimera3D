@@ -320,6 +320,11 @@ def export_cmd(scene: Scene, file: Optional[str] = None, format: str = "auto", t
             shown = ", ".join(o.name for o in clouds[:3]) + (f" +{len(clouds) - 3} more" if len(clouds) > 3 else "")
             notes.append(f"left out {shown}: Mixxer takes one mesh; export them for blender")
     geo = [o for o in objs if o.kind in cv.GEOMETRY]
+    rigged = [o.name for o in geo if isinstance(o.meta, dict) and isinstance(o.meta.get("rig"), dict)]
+    if rigged:
+        # (the file had a skeleton: what is written is the static mesh, which a request to keep the rig should know)
+        notes.append(f"{', '.join(rigged[:3])}: a static mesh, without the skeleton and animations its file had "
+                     f"(Chimera3D does not keep rigs)")
     if len(objs) == 1 or len(geo) == 1:
         stem = cv.slugify((geo or objs)[0].name)
     else:

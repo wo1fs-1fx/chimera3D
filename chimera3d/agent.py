@@ -686,6 +686,8 @@ def request_hints(request: str, limit: int = 4) -> List[str]:
         score["light"] = 2
     if _STRAY_RE.search(low) and _POINTS_RE.search(low) and "denoise" in R.COMMANDS:
         score["denoise"] = 2
+    elif _STRAY_RE.search(low) and _BITS_RE.search(low) and "clean" in R.COMMANDS:
+        score["clean"] = 2                      # floating bits on a mesh: clean --bits (a request note says so)
     for w in words:
         for cand in (w, w[:-1] if len(w) > 3 and w.endswith("s") else w):
             hits = list(HINT_WORDS.get(cand, ()))
@@ -694,8 +696,9 @@ def request_hints(request: str, limit: int = 4) -> List[str]:
                     score[h] = score.get(h, 0) + 1
             if hits:
                 break
-    if "denoise" in score and "delete" in score and not re.search(r"\b(delete|erase)\b", low):
-        del score["delete"]                     # 'remove the stray points': denoise, not delete
+    if ("denoise" in score or "clean" in score) and "delete" in score and \
+            (_STRAY_RE.search(low) and not re.search(r"\b(delete|erase)\b", low)):
+        del score["delete"]                     # 'remove the stray points / floating bits': not delete
     ranked = sorted(score, key=lambda k: -score[k])
     return ranked[:limit]
 
@@ -733,6 +736,47 @@ def recipe_hints(request: str, recipes: Optional[Dict[str, Any]] = None) -> List
     return out
 
 
+_RADIUS_RE = re.compile(r"\bradi(?:us|i|uses)\b", re.I)
+_STACK_RE = re.compile(r"\b(?:on top of|rests? on|resting on|stacked|stack(?:ed|s)? on|sits? on|sitting on|"
+                       r"placed on|on the one below|one on top of (?:another|the other)|on top)\b", re.I)
+_RIG_RE = re.compile(r"\b(?:rig|rigs|rigged|rigging|skeletons?|bones?|armatures?|skinned|skinning|"
+                     r"animations?|animated)\b", re.I)
+_BITS_RE = re.compile(r"\b(?:bits?|pieces?|debris|fragments?|chunks?|blobs?|specks?|floaters?)\b", re.I)
+
+
+def request_notes(request: str, session=None) -> List[str]:
+    """Short notes for what a request's words are about where models went wrong (measured on 5 local models,
+    13 multi-step jobs): a radius given as add's size (a width), stacking worked out by hand, floating bits
+    on a mesh, and a skeleton that the import already left behind."""
+    out: List[str] = []
+    req = str(request)
+    sc = getattr(session, "scene", None)
+    objs = list(sc.objects.values()) if sc is not None else []
+    if _RADIUS_RE.search(req):
+        out.append("add takes a size, which is a width (a diameter). For a radius use --radius: "
+                   "add sphere ball --radius 0.3 makes a ball 0.6 m across.")
+    if _STACK_RE.search(req):
+        out.append("To stand an object on top of another, centred on it: add <shape> <name> --onto <other>, or "
+                   "move <obj> --onto <other>. (move --to x,y,z puts the object's centre at the point.)")
+    if _STRAY_RE.search(req) and _BITS_RE.search(req) and not _POINTS_RE.search(req) and \
+            any(o.kind == "mesh" for o in objs):
+        out.append("Floating bits on a mesh: clean <obj> --bits removes the loose pieces much smaller than the "
+                   "main one, in one step.")
+    rigged = [o for o in objs if isinstance(o.meta, dict) and isinstance(o.meta.get("rig"), dict)]
+    if rigged and _RIG_RE.search(req):
+        o = rigged[0]
+        an = int(o.meta["rig"].get("animations") or 0)
+        nb = int(o.meta["rig"].get("bones") or 0)
+        gone = f"its skeleton ({nb} bone{'s' if nb != 1 else ''})" + (f" and {an} animation{'s' if an != 1 else ''}"
+                                                                        if an else "")
+        out.append(f"{o.name} came from a rigged file, and Chimera3D keeps meshes only: {gone} "
+                   f"{'were' if an else 'was'} not kept when "
+                   f"it was imported, so it is already a static mesh and there is nothing to remove. If the request "
+                   f"asks to keep them, do the rest and say in your answer that Chimera3D cannot keep a skeleton "
+                   f"or animations.")
+    return out
+
+
 def pose_hints(request: str, obj: str = "<obj>") -> List[str]:
     """Lines for a model said to lie on its face or back: the upaxis that stands it up (see _FACE_DOWN_RE)."""
     out = []
@@ -756,6 +800,9 @@ def system_prompt(session, request: str = "") -> str:
     except Exception:  # noqa: BLE001 - the recipes are optional here
         pass
     hints = request_hints(request) if request else []
+    notes = request_notes(request, session) if request else []
+    if any("rigged file" in n for n in notes):
+        hints = [h for h in hints if h != "animate"]        # (a model's own animations, not a preview to render)
     if hints:
         tools = {n for n, _ in tool_specs(request)}
         lines += ["", "For this request these commands may help:"] + \
@@ -765,6 +812,8 @@ def system_prompt(session, request: str = "") -> str:
         lines += ["", "The request names a recipe (recipe tool):"] + \
             [" ".join([r.name] + [f"<{p.name}>" for p in r.params if p.required]) + f" - {r.summary}"
              for r in (rec[n] for n in named)]
+    if notes:
+        lines += ["", "Notes for this request:"] + [f"- {n}" for n in notes]
     geo = [o.name for o in sc.objects.values() if o.kind in ("mesh", "points", "splats")]
     poses = pose_hints(request, geo[0] if len(geo) == 1 else "<obj>") if request else []
     if poses:

@@ -317,7 +317,9 @@ command or alias wins over a group name and adds "more in [group]: ...". `cheat_
 load_file(path: str, name: str | None = None, **opts) -> Scene
     # .glb .gltf .obj(.mtl) .ply (mesh / points / 3DGS auto-detected) .splat .spz .stl .c3d
     # World transforms are baked into geometry on import (objects come in with identity TRS),
-    # except cameras and lights, which keep their transforms.
+    # except cameras and lights, which keep their transforms. A skinned glTF mesh comes in static, in its rest
+    # pose: Obj.meta["rig"] = {"bones", "animations"} says what its file had (info and the agent's scene summary
+    # show it, export notes it), since Chimera3D keeps no skeleton or animations.
 save_file(scene: Scene, path: str, objects: list[str] | None = None, fmt: str | None = None, **opts) -> dict
     # returns {"path", "format", "bytes" (main file), "files", "info", "total_bytes"}; fmt from the
     # extension when None

@@ -803,6 +803,43 @@ def _near_object(tok: str, scene: Scene) -> bool:
     return bool(difflib.get_close_matches(str(tok).lower(), low, n=1, cutoff=0.6))
 
 
+def _filled_line(cmd: "Command", missing: "Arg", kwargs: Dict[str, Any], given) -> str:
+    """The line a call missing one positional meant, from what it did type: 'add --name top --size
+    1.2,0.8,0.05' -> 'add cube top 1.2,0.8,0.05' (a model that wrote every value as a flag sends the same
+    call again when only the usage comes back). The missing value is the arg's first choice, else its
+    help's first word when the help is a list of the values it takes. Empty when there is no such value, or
+    nothing else was typed."""
+    others = [x for x in given if x != missing.name]
+    if not others or missing.type == "obj":
+        return ""
+    words = str(missing.help or "").split()
+    if missing.choices:
+        fill = str(list(missing.choices)[0])
+    elif len(words) >= 6 and all(w.isalpha() and w.islower() for w in words):     # a list of the values it takes
+        fill = words[0]
+    else:
+        return ""                              # (no value to put in: the usage says the rest)
+
+    def text(v) -> str:
+        if isinstance(v, (tuple, list)):
+            return ",".join(f"{float(x):g}" if isinstance(x, (int, float)) else str(x) for x in v)
+        t = str(v)
+        return shlex.quote(t) if (" " in t or not t) else t
+
+    out = [cmd.name]
+    for a in [x for x in cmd.args if not x.flag]:
+        if a.name == missing.name:
+            out.append(fill)
+        elif a.name in given:
+            out.append(text(kwargs.get(a.name)))
+        elif a.name not in given and any(b.name in given for b in cmd.args[cmd.args.index(a) + 1:] if not b.flag):
+            out.append(f"<{a.name}>")
+    for a in [x for x in cmd.args if x.flag and x.name in given]:
+        v = kwargs.get(a.name)
+        out.append(f"--{a.name}" if a.type == "bool" and v is True else f"--{a.name} {text(v)}")
+    return " ".join(out)
+
+
 def parse_ex(cmd: Command, tokens: List[str], scene: Optional[Scene]
              ) -> Tuple[Dict[str, Any], FrozenSet[str], List[str]]:
     """Tokens -> (kwargs, given, notes).
@@ -1411,7 +1448,9 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
                     if len(fitting) == 1:
                         kwargs[a.name] = fitting[0].name
                         continue
-                raise fail(f"{cmd.name}: missing <{a.name}> ({a.help}). usage: {cmd.usage()}"
+                like = _filled_line(cmd, a, kwargs, given)
+                raise fail(f"{cmd.name}: missing <{a.name}> ({a.help}). "
+                           + (f"like: {like}. " if like else "") + f"usage: {cmd.usage()}"
                            + (f"  example: {cmd.example}" if cmd.example else ""))
             kwargs[a.name] = a.default
     return kwargs, frozenset(given), notes

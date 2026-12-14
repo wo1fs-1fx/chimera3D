@@ -675,15 +675,57 @@ def clean_mesh(m: Mesh) -> Tuple[Mesh, Dict[str, int]]:
     return out, st
 
 
-@command("clean", group="mesh", summary="remove bad faces, unused verts, NaNs, specks",
-         args=[MESH_ARG], example="clean rock", aliases=["cleanup"])
+BITS_TRIS = 0.05             # clean --bits: a loose bit has under 5% of the triangles ...
+BITS_SIZE = 0.2              # ... and is under 20% of the main piece's size (bounding-box diagonal)
+
+
+def remove_bits(m: Mesh) -> Tuple[Mesh, Dict[str, float]]:
+    """Loose pieces much smaller than the main piece (the floating bits 3D generators leave): under
+    BITS_TRIS of the triangles and BITS_SIZE of the main piece's size. Pieces are found as separate finds them
+    (a UV seam is no cut; parts that only touch are two). Bigger loose pieces (a wheel, a second rock) stay."""
+    st = {"bits": 0, "bit_tris": 0, "bit_size": 0.0, "kept_parts": 0}
+    f = mu.as_faces(m.faces)
+    if len(f) < 2:
+        return m, st
+    lab, k = mu.loose_parts(m.positions, f)        # as separate finds them: touching parts are two
+    lab = np.asarray(lab, dtype=np.int64)
+    if k <= 1:
+        return m, st
+    sizes = np.bincount(lab, minlength=k)
+    main = int(np.argmax(sizes))
+    parts = np.arange(k)
+    diag = _part_diagonals(m.positions, f, lab, parts)
+    bit = (sizes < BITS_TRIS * len(f)) & (diag < BITS_SIZE * diag[main])
+    bit[main] = False
+    if not bit.any():
+        st["kept_parts"] = int(k - 1)
+        return m, st
+    st["bits"] = int(bit.sum())
+    st["bit_tris"] = int(sizes[bit].sum())
+    st["bit_size"] = float(diag[bit].max())
+    st["kept_parts"] = int(k - 1 - bit.sum())
+    out = mu.keep_faces(m, ~bit[lab])
+    out, _ = mu.remove_unused_vertices(out)
+    return out, st
+
+
+@command("clean", group="mesh", summary="remove bad faces, NaNs, specks; --bits: floating bits too",
+         args=[MESH_ARG, Arg("bits", "bool", "also remove loose bits much smaller than the main piece "
+                                             "(floating bits a 3D generator left)", default=False, flag=True)],
+         example="clean rock", aliases=["cleanup"])
 @mu.quiet
-def clean_cmd(scene: Scene, obj):
+def clean_cmd(scene: Scene, obj, bits=False):
     objs = meshes(scene, obj, "clean")
     tot: Dict[str, int] = {}
     fb = fa = 0
+    bt = {"bits": 0, "bit_tris": 0, "bit_size": 0.0, "kept_parts": 0}
     for o in objs:
         new, st = clean_mesh(o.data)
+        if bits:
+            new, sb = remove_bits(new)
+            for k2 in ("bits", "bit_tris", "kept_parts"):
+                bt[k2] += sb[k2]
+            bt["bit_size"] = max(bt["bit_size"], sb["bit_size"])
         fb += o.data.n_faces
         fa += new.n_faces
         for k, v in st.items():
@@ -707,10 +749,20 @@ def clean_cmd(scene: Scene, obj):
         bits.append(f"{tot['verts_removed']:,} unused verts")
     if tot.get("fixed_values"):
         bits.append(f"fixed {tot['fixed_values']:,} NaN colours/uvs/normals")
+    if bt["bits"]:
+        bits.append(f"{bt['bits']:,} loose bits ({bt['bit_tris']:,} tris, the biggest {bt['bit_size']:.2g}m across)")
+    kept = ""
+    if bits and bt["kept_parts"]:
+        kept = (f"; kept {bt['kept_parts']:,} loose piece{'s' if bt['kept_parts'] != 1 else ''} too big to be "
+                f"bits (separate {who} lists them)")
     if not bits:
-        return Result(f"clean {who}: already clean ({_tris(fb)})", data=tot, changed=False)
-    msg = f"clean {who}: removed " + ", ".join(bits) + f"; {fb:,} -> {fa:,} tris"
-    return Result(msg, data=dict(tot, tris_before=fb, tris_after=fa))
+        msg = f"clean {who}: already clean ({_tris(fb)})"
+        if bt["kept_parts"]:
+            msg += (f"; {bt['kept_parts']:,} loose piece{'s' if bt['kept_parts'] != 1 else ''} too big to be bits "
+                    f"(separate {who} lists them)")
+        return Result(msg, data=dict(tot, **bt), changed=False)
+    msg = f"clean {who}: removed " + ", ".join(bits) + f"; {fb:,} -> {fa:,} tris" + kept
+    return Result(msg, data=dict(tot, tris_before=fb, tris_after=fa, **bt))
 
 
 # ============================================================== solidify
@@ -958,7 +1010,15 @@ def cut_cmd(scene: Scene, obj, axis, value, keep="above", cap=False):
         else:
             res, inf = (up, info) if keep == "above" else (down, info_d)
             o.data = res
-            line = f"cut {o.name} at {axis}={num(val)}: kept {keep}, {fb:,} -> {res.n_faces:,} tris"
+            kept = (hi - val) if keep == "above" else (val - lo)
+            share = int(round(100 * kept / max(hi - lo, 1e-12)))
+            # (where it was cut along the object, not only the triangles left: a slab under a model holds most
+            # of its triangles, so a right cut can remove 90% of them, and a cut a model meant 3 cm up from the
+            # floor but typed from z=0 on a model that starts at z=-0.28 shows here as 'the top 44%')
+            part = {"above": {"z": "top", "y": "back", "x": "right"}, "below": {"z": "bottom", "y": "front",
+                                                                               "x": "left"}}[keep][axis]
+            line = (f"cut {o.name} at {axis}={num(val)} (it spanned {span}): kept {keep}, the {part} {share}% of it, "
+                    f"{fb:,} -> {res.n_faces:,} tris")
             capped = inf["cap_tris"]
         if cap:
             line += f", capped (+{capped:,} tris)" if capped else ", nothing to cap (the cut edge is not closed)"

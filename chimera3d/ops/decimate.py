@@ -92,7 +92,9 @@ def loose_faces(m: Mesh) -> np.ndarray:
     return (ec[ei.reshape(-1)] == 1).reshape(-1, 3).all(1)
 
 
-def _decimate_mesh(o: Obj, target: int, mode: str, keep_edges: bool) -> Dict[str, object]:
+def _decimate_mesh(o: Obj, target: int, mode: str, keep_edges: bool, fallback: bool = False) -> Dict[str, object]:
+    """fallback: when edge collapse stops above the target (texture seams, borders or non-manifold parts lock
+    the rest: a generated model's many small UV islands stop it well short), cluster the rest down to it."""
     m = o.data
     before = m.n_faces
     if keep_edges and mode != "cluster" and before > S.COLLAPSE_MAX and before > target:
@@ -113,6 +115,15 @@ def _decimate_mesh(o: Obj, target: int, mode: str, keep_edges: bool) -> Dict[str
     info = dict(info)
     info["before"] = before
     info["after"] = o.data.n_faces
+    stuck = info["after"] > target * 1.02 + 2 and not (info.get("pre_cluster") and target >= S.COLLAPSE_MAX)
+    if fallback and stuck and mode == "collapse" and not keep_edges and info["after"] > 4:
+        # measured on a raw room-3d rock (150k tris, locked at 8,838): collapse then cluster kept the texture
+        # about as well as clustering from the start, with a better shape; welding the seams first smeared it
+        new2, info2 = S.simplify_mesh(o.data, target, mode="cluster")
+        if not info2.get("unchanged") and new2.n_faces < info["after"]:
+            info["fallback_from"] = info["after"]
+            o.data = new2
+            info["after"] = o.data.n_faces
     return info
 
 
@@ -131,6 +142,10 @@ def _mesh_line(o: Obj, info: Dict[str, object], target: int, mode: str) -> str:
     elif info.get("pre_cluster"):
         tag = f", over {S.COLLAPSE_MAX:,}: clustered to {int(info['pre_cluster']):,} first"
     line = f"decimate {o.name}: {b:,} -> {a:,} tris ({_pct(a, b)}{tag}){dnote}"
+    if info.get("fallback_from"):
+        ff = int(info["fallback_from"])
+        return (line + f": edge collapse stopped at {ff:,} (texture seams or borders lock the rest), so the rest "
+                       f"was clustered, a little coarser (--mode collapse keeps it at {ff:,})")
     if a > target * 1.02 + 2 and not (info.get("pre_cluster") and target >= S.COLLAPSE_MAX):
         line += (f". stopped above {target:,}: the rest is locked (borders, seams or non-manifold parts)."
                  f" For more: decimate {o.name} {target} --mode cluster")
@@ -168,8 +183,9 @@ def split_count(count: int, sizes: List[int]) -> List[int]:
                Arg("each", "bool", "with a count and several objects: that count for each one", default=False,
                    flag=True)],
          example="decimate rock 0.3", aliases=["simplify"])
-def decimate_cmd(scene: Scene, obj, amount, mode="collapse", each=False, **kw):
+def decimate_cmd(scene: Scene, obj, amount, mode="collapse", each=False, given=frozenset(), **kw):
     keep_edges = bool(kw.get("keep-edges", kw.get("keep_edges", False)))
+    fallback = "mode" not in given           # a --mode typed out is kept to; the default reaches its target
     objs = scene.select(obj, ("mesh", "points", "splats"))
     who = objs[0].name if len(objs) == 1 else "all"
     amount = amount_text(scene, amount, "amount", f"decimate {who} 0.3",
@@ -204,7 +220,7 @@ def decimate_cmd(scene: Scene, obj, amount, mode="collapse", each=False, **kw):
                 data[o.name] = {"before": 0, "after": 0}
                 continue
             target = targets.get(o.name) or _amount_target(amount, n)
-            info = _decimate_mesh(o, target, mode, keep_edges)
+            info = _decimate_mesh(o, target, mode, keep_edges, fallback=fallback)
             lines.append(_mesh_line(o, info, target, mode))
             b, a = int(info["before"]), int(info["after"])
             word_all.add("tris")
@@ -279,15 +295,19 @@ def lowpoly_cmd(scene: Scene, obj, tris=None, preset="low"):
             val, share = read_share_or_count(tris, "tris")
             budget = max(4, int(round(val * n)) if share else int(min(round(val), 2 ** 62)))
             why = f"budget {_big(budget)}"
+        info = {}
         if budget < n:
-            info = _decimate_mesh(o, budget, "collapse", False)
+            info = _decimate_mesh(o, budget, "collapse", False, fallback=True)
             a = int(info["after"])
         else:
             a = n
         o.data.smooth = False
         if a < n:
             line = f"lowpoly {o.name}: {n:,} -> {a:,} tris ({_pct(a, n)}), flat shading ({why})"
-            if a > budget * 1.02 + 2:
+            if info.get("fallback_from"):
+                line += (f"; edge collapse stopped at {int(info['fallback_from']):,} (texture seams or borders), "
+                         f"so the rest was clustered")
+            elif a > budget * 1.02 + 2:
                 line += f". stopped above {budget:,} (locked parts); try: decimate {o.name} {budget} --mode cluster"
         elif budget < n:
             line = (f"lowpoly {o.name}: {n:,} tris, could not reduce (loose, locked or non-manifold parts); "

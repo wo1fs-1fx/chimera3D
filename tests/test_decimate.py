@@ -642,3 +642,45 @@ def test_huge_meshes_are_clustered_before_collapse(c3d, monkeypatch):
     assert not ok and "--mode cluster" in res[-1]["message"]
     r = S.simplify(P, F, 15000, accelerate=False)    # a target past the limit: clustered only, near it
     assert r.info.get("pre_cluster") and 15000 <= len(r.faces) <= 15000 * 1.1
+
+
+def _seam_locked_ball(tmp_path):
+    """A ball whose every triangle has its own vertices and its own UVs (a generator's thousands of tiny UV
+    islands, in the extreme): every edge is a texture seam, so edge collapse can not take any of it."""
+    from chimera3d import run
+    from chimera3d.scene import Mesh, Obj, Scene
+    path = str(tmp_path / "seams.c3d")
+    run("add sphere ball 1 --segments 32", scene=path)
+    sc = Scene.load(path)
+    m = sc.objects["ball"].data
+    f = np.asarray(m.faces, np.int64)
+    p = np.asarray(m.positions)[f].reshape(-1, 3).astype(np.float32)
+    uv = np.random.default_rng(3).random((len(p), 2)).astype(np.float32)
+    sc.objects["ball"].data = Mesh(positions=p, faces=np.arange(len(p), dtype=np.int32).reshape(-1, 3), uvs=uv)
+    sc.save(path)
+    return path, len(f)
+
+
+def test_decimate_clusters_the_rest_when_seams_lock_it(tmp_path):
+    from chimera3d import run
+    from chimera3d.scene import Scene
+    path, n = _seam_locked_ball(tmp_path)
+    ok, res = run("decimate ball 200", scene=path)
+    msg = res[-1]["message"]
+    assert ok and "edge collapse stopped at" in msg and "so the rest was clustered" in msg, msg
+    assert Scene.load(path).objects["ball"].data.n_faces <= 204
+    path2, _ = _seam_locked_ball(tmp_path / "again" if (tmp_path / "again").mkdir() is None else tmp_path)
+    ok, res = run("decimate ball 200 --mode collapse", scene=path2)          # a --mode typed out is kept to
+    msg = res[-1]["message"]
+    assert ok and "clustered" not in msg and ("could not remove any" in msg or "stopped above" in msg), msg
+    assert Scene.load(path2).objects["ball"].data.n_faces > 204
+
+
+def test_lowpoly_clusters_the_rest_when_seams_lock_it(tmp_path):
+    from chimera3d import run
+    from chimera3d.scene import Scene
+    path, n = _seam_locked_ball(tmp_path)
+    ok, res = run("lowpoly ball 150", scene=path)
+    assert ok and "so the rest was clustered" in res[-1]["message"], res[-1]["message"]
+    m = Scene.load(path).objects["ball"].data
+    assert m.n_faces <= 153 and not m.smooth
