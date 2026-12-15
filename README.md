@@ -2,8 +2,6 @@
 
 <p align="center">
   <img src="docs/images/chimera3d-icon.png" width="160" alt="Chimera3D icon: three silver triangles, all selected in orange, around red, green and blue axes, on a dark tile">
-  &nbsp;&nbsp;&nbsp;
-  <img src="docs/images/chimera3d-studio-icon.png" width="160" alt="Chimera3D Studio icon: the same tile, with one triangle selected and move arrows on it">
 </p>
 
 <p align="center"><strong>A 3D workspace that small local AI models drive with short commands, and a Studio for people to fix up what the models made.</strong></p>
