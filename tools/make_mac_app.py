@@ -148,7 +148,9 @@ def studio_info_plist(ver: str) -> dict:
 
 # ---------------------------------------------------------------------------------------------------------------
 # The icon: Chimera's three-triangle mark as three solid blocks standing on a dotted floor, seen from above and in
-# front, on the dark rounded square of Chimera's own apps; a blue point at the floor's origin (ChimeraLink and
+# front, on the dark rounded square of Chimera's own apps. Chimera3D's has all three blocks selected (orange
+# outlines, as the Studio draws a selection) with x/y/z arrows at the floor's origin, where their tips meet. The
+# Studio's has the left block selected with the arrows on it, and a blue point at the origin (ChimeraLink and
 # Chimera Voice have a blue centre too).
 
 TRIANGLES = (                               # in Chimera's icon (1024 grid, y down): top, left, right
@@ -187,8 +189,10 @@ AXES = ((255, 64, 90), (139, 214, 30), (52, 148, 255))   # x, y, z as Blender dr
 
 
 def draw_icon(px: int = 1024, variant: str = "prompt"):
-    """The app icon as a px x px RGBA Pillow image (drawn 4x larger, then scaled down). variant 'studio' adds what
-    the Studio does: the left block selected (an orange outline) with a move gizmo on it."""
+    """The app icon as a px x px RGBA Pillow image (drawn 4x larger, then scaled down). variant 'prompt'
+    (Chimera3D.app): all three blocks selected, with the move gizmo at the origin between them. variant 'studio'
+    shows what the Studio does: the left block selected (an orange outline) with a move gizmo on it, and a blue
+    point at the origin."""
     from PIL import Image, ImageChops, ImageDraw, ImageFilter
     W = px * 4
     k = W / 1024.0                                   # icon-grid units -> pixels
@@ -250,15 +254,17 @@ def draw_icon(px: int = 1024, variant: str = "prompt"):
     floor.putalpha(Image.composite(floor.getchannel("A"), Image.new("L", (W, W), 0), body))
     canvas.alpha_composite(floor)
 
-    # the origin: a blue glow and point where the three tips meet
+    # the origin, where the three tips meet: the Studio's icon has a blue glow and point there
     gx, gy, _ = project(*MARK_CENTRE)
     gx, gy = gx + ox, gy + oy
-    glow = Image.new("L", (W, W), 0)
-    ImageDraw.Draw(glow).ellipse((gx - 70 * k, gy - 52 * k, gx + 70 * k, gy + 52 * k), fill=170)
-    canvas.alpha_composite(layer_of(BLUE, glow.filter(ImageFilter.GaussianBlur(30 * k)).point(lambda v: v * 3 // 5)))
-    dot = Image.new("L", (W, W), 0)
-    ImageDraw.Draw(dot).ellipse((gx - 11 * k, gy - 9 * k, gx + 11 * k, gy + 9 * k), fill=255)
-    canvas.alpha_composite(layer_of(BLUE, dot.filter(ImageFilter.GaussianBlur(1.5 * k))))
+    if variant == "studio":
+        glow = Image.new("L", (W, W), 0)
+        ImageDraw.Draw(glow).ellipse((gx - 70 * k, gy - 52 * k, gx + 70 * k, gy + 52 * k), fill=170)
+        glow = glow.filter(ImageFilter.GaussianBlur(30 * k)).point(lambda v: v * 3 // 5)
+        canvas.alpha_composite(layer_of(BLUE, glow))
+        dot = Image.new("L", (W, W), 0)
+        ImageDraw.Draw(dot).ellipse((gx - 11 * k, gy - 9 * k, gx + 11 * k, gy + 9 * k), fill=255)
+        canvas.alpha_composite(layer_of(BLUE, dot.filter(ImageFilter.GaussianBlur(1.5 * k))))
 
     # the blocks, far one first: a soft shadow, the sides (layers from the floor up), then the lit top
     for n, shape in sorted(enumerate(shapes), key=lambda e: -project(*e[1][0])[2]):
@@ -283,6 +289,10 @@ def draw_icon(px: int = 1024, variant: str = "prompt"):
 
     if variant == "studio":
         _studio_marks(canvas, shapes[1], height, screen, project, ox, oy, k, layer_of)
+    else:                                            # all three selected: the gizmo sits at their centre
+        for shape in shapes:
+            _outline(canvas, shape, height, screen, k, layer_of)
+        _gizmo(canvas, (gx, gy), k, layer_of, shadow=True)
 
     rim = Image.new("L", (W, W), 0)                  # a faint light edge, as on Chimera's icons
     ImageDraw.Draw(rim).rounded_rectangle(box, radius, outline=34, width=int(3 * k))
@@ -293,6 +303,15 @@ def draw_icon(px: int = 1024, variant: str = "prompt"):
 
 def _studio_marks(canvas, shape, height, screen, project, ox, oy, k, layer_of) -> None:
     """An orange outline round the block's silhouette, and x/y/z move arrows standing on its top."""
+    _outline(canvas, shape, height, screen, k, layer_of)
+    cx = sum(p[0] for p in shape) / len(shape)
+    cy = sum(p[1] for p in shape) / len(shape)
+    x0, y0, _ = project(cx, cy, height)
+    _gizmo(canvas, (x0 + ox, y0 + oy), k, layer_of)
+
+
+def _outline(canvas, shape, height, screen, k, layer_of) -> None:
+    """An orange outline round a block's silhouette: the Studio's selection."""
     from PIL import Image, ImageChops, ImageDraw
     W = canvas.size[0]
     inside = Image.new("L", (W, W), 0)
@@ -304,25 +323,36 @@ def _studio_marks(canvas, shape, height, screen, project, ox, oy, k, layer_of) -
         di.polygon(poly, fill=255)
         dr.line(poly + [poly[0]], fill=255, width=int(7 * k), joint="curve")
     canvas.alpha_composite(layer_of(SELECTED, ImageChops.subtract(ring, inside)))
-    cx = sum(p[0] for p in shape) / len(shape)
-    cy = sum(p[1] for p in shape) / len(shape)
-    x0, y0, _ = project(cx, cy, height)
-    o = (x0 + ox, y0 + oy)
+
+
+def _gizmo(canvas, o, k, layer_of, shadow: bool = False) -> None:
+    """x/y/z move arrows from the screen point o, with a white point there. shadow: a soft dark edge under them, which
+    keeps them apart from the silver blocks they cross."""
+    from PIL import Image, ImageDraw, ImageFilter
+    W = canvas.size[0]
     # drawn as a gizmo is drawn from a little to the side, so the three arrows stay apart at icon sizes
     dirs = ((0.98, 0.2, 112), (0.62, -0.78, 92), (-0.06, -1.0, 112))      # x, y, z: screen direction, length
     tips = [(o[0] + dx * n * k, o[1] + dy * n * k) for dx, dy, n in dirs]
-    d = ImageDraw.Draw(canvas)
-    for (tx, ty), col in zip(tips, AXES):
-        dx, dy = tx - o[0], ty - o[1]
-        n = math.hypot(dx, dy) or 1.0
-        ux, uy = dx / n, dy / n
-        head = 30 * k
-        base = (tx - ux * head, ty - uy * head)
-        d.line([o, base], fill=col + (255,), width=int(9 * k))
-        d.polygon([(tx, ty), (base[0] - uy * head * 0.55, base[1] + ux * head * 0.55),
-                   (base[0] + uy * head * 0.55, base[1] - ux * head * 0.55)], fill=col + (255,))
-    r = 13 * k
-    d.ellipse((o[0] - r, o[1] - r, o[0] + r, o[1] + r), fill=(245, 246, 248, 255))
+
+    def arrows(d, fill_of, grow=0.0):                # grow: how much wider all round (for the shadow)
+        for (tx, ty), col in zip(tips, AXES):
+            dx, dy = tx - o[0], ty - o[1]
+            n = math.hypot(dx, dy) or 1.0
+            ux, uy = dx / n, dy / n
+            head = 30 * k + grow
+            base = (tx - ux * head, ty - uy * head)
+            d.line([o, base], fill=fill_of(col), width=int(9 * k + 2 * grow))
+            d.polygon([(tx + ux * grow, ty + uy * grow), (base[0] - uy * head * 0.55, base[1] + ux * head * 0.55),
+                       (base[0] + uy * head * 0.55, base[1] - ux * head * 0.55)], fill=fill_of(col))
+        r = 13 * k + grow
+        d.ellipse((o[0] - r, o[1] - r, o[0] + r, o[1] + r), fill=fill_of((245, 246, 248)))
+
+    if shadow:
+        sh = Image.new("L", (W, W), 0)
+        arrows(ImageDraw.Draw(sh), lambda c: 255, grow=3 * k)
+        sh = sh.filter(ImageFilter.GaussianBlur(6 * k)).point(lambda v: v * 3 // 5)
+        canvas.alpha_composite(layer_of((0, 0, 0), sh))
+    arrows(ImageDraw.Draw(canvas), lambda c: c + (255,))
 
 
 def make_icns(dest: str, work: str, variant: str = "prompt") -> None:

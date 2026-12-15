@@ -226,3 +226,18 @@ def test_dry_run_names_both_apps(capsys):
 def test_studio_icon_draws():
     im = _mac_app().draw_icon(128, "studio")
     assert im.size == (128, 128) and im.getpixel((64, 64))[3] == 255
+
+
+def test_icon_selects_all_three_blocks_round_the_axes():
+    """Chimera3D's icon: all three blocks selected in the Studio's orange, with x/y/z arrows at their centre where
+    the Studio's icon (one block selected) keeps its blue point."""
+    M = _mac_app()
+
+    def near(im, colour, tol):                       # pixels within tol of colour on every channel
+        b = im.convert("RGB").tobytes()
+        return sum(1 for i in range(0, len(b), 3) if all(abs(b[i + j] - colour[j]) <= tol for j in range(3)))
+
+    icon, studio = M.draw_icon(256), M.draw_icon(256, "studio")
+    assert all(near(icon, c, 40) > 20 for c in M.AXES)
+    assert near(icon, M.SELECTED, 40) > 2 * near(studio, M.SELECTED, 40)        # three outlines, not one
+    assert near(icon, M.BLUE, 25) * 4 < near(studio, M.BLUE, 25)                # no blue point
