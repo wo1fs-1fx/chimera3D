@@ -30,10 +30,31 @@ Arg options beyond name/type/help/default/choices/flag/kinds:
 * ``unit``: "mm" for a float measured in millimetres (a lens): length units typed with the
   number ('5cm') are converted to that unit instead of metres.
 * ``accepts``: for a flag, a test ``f(word) -> bool`` for a bare word that is plainly its value
-  ('settings 1080p' -> --res 1080p); used only for words no positional takes.
+  ('settings 1080p' -> --res 1080p); used for words no positional takes, and first for words typed after a
+  value that names objects (up to three together: 'add cone --onto head front' / 'the front' -> --side, never
+  the name slot). An article typed as its value goes when the word after it is plainly one ('--side the front').
 * ``modifiers``: for a choice positional, words that only qualify a choice: next to an exact choice of
   the arg they are dropped with a note ('material ball shiny chrome' and '... chrome shiny' -> chrome);
   alone they are read as usual (a synonym, 'material ball shiny' -> glossy).
+* ``numbers``: for a str (or text) arg the command reads itself, like add's size, or an obj arg that also takes
+  a point (camera's --aim): up to this many numbers typed apart become one value, joined by single spaces
+  ('add cube post 0.1 1' -> '0.1 1', '--size 4 4 0.1', 'size=4 4 0.1', '--aim 0 0 0.3'). One x / by / *
+  between two numbers is skipped ('1.2 x 0.8'), brackets and a trailing comma are dropped ('(1.2, 0.8,
+  0.05)'), a length unit after two or more numbers goes on each ('120 80 5 cm' -> '120cm 80cm 5cm'); a number
+  with a comma inside ('0,5', a decimal) is never joined to another.
+* ``hidden``: a flag that is read like any other (--x 1, --x=1, x=1) but never listed: usage, help, tool
+  schemas and the cheat sheet leave it out, and a bare word naming it never sets it ('1.2 x 0.8', an object
+  named x). For the words models carry over from other tools (add's x, y, z, width, depth, length).
+* ``many``: for a flag that names objects and takes several (export's --obj, add's and move's --onto): a word
+  naming objects after a trailing comma joins it as a list ('--onto leg, leg_2' -> 'leg,leg_2'), and for an obj
+  flag so do the object names typed right after it ('--obj crate lantern' -> 'crate,lantern'); Scene.pick reads it.
+  Object names left over right after such a value get "a list takes commas: <the line>" in the error.
+* ``word_to``: for a bool flag, the arg a word typed right after it (or as its =value) goes to when the word is
+  plainly a value of that arg and that arg is not set, with a note: text's --glow takes a colour ('--glow hotpink',
+  '--glow=hot pink' -> --color hotpink); a word in capitals is display text, never taken.
+
+A flag that names objects (an obj flag, or one with ``many``) drops an article typed as its value: '--onto the
+table' -> table (unless an object is called 'the').
 
 Type ``rest`` (a wrapper's pass-through, like recipe's values): the last positional; it takes every
 token after the positionals before it exactly as typed (--flags and key=value are not read as the
@@ -42,6 +63,8 @@ the same tokens back (a quoted value stays one token). Tool schemas give it type
 
 A free-text arg (type ``text``) arrives as a TextWords: the words joined by spaces (a plain str to every
 other use) whose ``.parts`` are the tokens as typed ('text "BASS DROP" gold' -> parts ('BASS DROP', 'gold')).
+A float typed as a percent ('10%') arrives as a Percent: the same float (0.1) to every other use, so a command
+that reads a percent its own way can tell it apart ('cut rock bottom 10%': a tenth of its height).
 
 A command function receives the parsed args by name. Missing args get the Arg's default
 object itself (modules may compare it by identity); so do optional args typed as 'auto' or
@@ -57,12 +80,13 @@ from __future__ import annotations
 import difflib
 import inspect
 import math
+import os
 import re
 import shlex
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
-from .scene import NAMED_COLORS, C3DError, Scene, color_key, parse_color
+from .scene import MODEL_EXTS, NAMED_COLORS, C3DError, Group, Scene, color_key, group_parts, group_word, parse_color
 
 REQUIRED = object()
 
@@ -99,6 +123,10 @@ class Arg:
     unit: str = ""                # float lengths: '' = metres, 'mm' = millimetres
     accepts: Optional[Callable[[str], bool]] = None   # flags: a bare word that is plainly this flag's value
     modifiers: Optional[Sequence[str]] = None   # choice args: words that only qualify a choice ('shiny chrome')
+    numbers: int = 0              # str args: up to this many numbers typed apart are one value ('0.1 1')
+    hidden: bool = False          # flags: read, never listed (usage, help, tool schemas, cheat sheet)
+    many: bool = False            # object flags: names typed after the value join it as a list ('--obj a b')
+    word_to: str = ""             # bool flags: the arg a word typed right after it goes to ('--glow hotpink')
 
     @property
     def required(self) -> bool:
@@ -174,13 +202,27 @@ class Command:
     aliases: List[str] = field(default_factory=list)
     plugin: str = ""
     _wants: Optional[Tuple[bool, bool]] = field(default=None, repr=False, compare=False)
+    # the command's own error for a needed positional left out: missing(arg name, kwargs so far, given) -> the
+    # message, or None for the parser's ('rotate rock --about 0 0 0': give the turn too, with the point kept)
+    missing: Optional[Callable[[str, Dict[str, Any], Any], Optional[str]]] = field(default=None, repr=False,
+                                                                                   compare=False)
+    # the command's own words after 'unknown option --<key>' (after OPTION_HINTS, before a close name): unknown(key as
+    # typed, the line's tokens, scene) -> what to type instead, or None for the parser's ('size ball --thickness 0.1':
+    # its size now and the one side)
+    unknown: Optional[Callable[[str, Sequence[str], Any], Optional[str]]] = field(default=None, repr=False,
+                                                                                  compare=False)
+    # object_hint may offer 'for all of them: <cmd> all ...' for an unknown object word; False where 'all' would give
+    # every object the same absolute value (size: the same sides)
+    all_hint: bool = True
 
     def usage(self) -> str:
-        return " ".join([self.name] + [a.usage() for a in self.args])
+        return " ".join([self.name] + [a.usage() for a in self.args if not a.hidden])
 
     def help(self) -> str:
         lines = [f"{self.usage()}", f"  {self.summary}"]
         for a in self.args:
+            if a.hidden:
+                continue
             d = "" if a.required or a.default is None or _placeholder(a) else f" (default {a._default_str()})"
             ch = f"; one of: {', '.join(a.choices)}" if a.type == "choice" and a.choices else ""
             lines.append(f"  {a.name}: {a.help}{ch}{d}")
@@ -216,13 +258,16 @@ def _where(fn) -> str:
 
 
 def command(name: str, group: str, summary: str, args: Optional[List[Arg]] = None, mutates: bool = True,
-            needs_scene: bool = True, example: str = "", aliases: Optional[List[str]] = None, plugin: str = ""):
+            needs_scene: bool = True, example: str = "", aliases: Optional[List[str]] = None, plugin: str = "",
+            missing: Optional[Callable[[str, Dict[str, Any], Any], Optional[str]]] = None,
+            unknown: Optional[Callable[[str, Sequence[str], Any], Optional[str]]] = None, all_hint: bool = True):
     if len(summary) > 70:
         raise ValueError(f"summary for '{name}' is too long for small models ({len(summary)} > 70)")
 
     def deco(fn):
         cmd = Command(name=name, group=group, summary=summary, args=list(args or []), fn=fn, mutates=mutates,
-                      needs_scene=needs_scene, example=example, aliases=list(aliases or []), plugin=plugin)
+                      needs_scene=needs_scene, example=example, aliases=list(aliases or []), plugin=plugin,
+                      missing=missing, unknown=unknown, all_hint=all_hint)
         if name in COMMANDS or name in ALIASES:
             first = COMMANDS.get(name) or COMMANDS.get(ALIASES.get(name, ""))
             what = "command" if name in COMMANDS else f"an alias of {ALIASES[name]}"
@@ -240,6 +285,17 @@ def command(name: str, group: str, summary: str, args: Optional[List[Arg]] = Non
             if a.show.strip().startswith(("[", "<", "-")):
                 REGISTRY_WARNINGS.append(f"{name} {a.name}: show='{a.show}' is a whole option, which usage shows "
                                          f"twice: give only the value's label (show='WxH' -> [--res WxH])")
+            if a.hidden and not a.flag:
+                REGISTRY_WARNINGS.append(f"{name} {a.name}: hidden needs flag=True (a positional is always shown)")
+            if a.numbers and a.type not in ("str", "text", "obj"):
+                REGISTRY_WARNINGS.append(f"{name} {a.name}: numbers is for a str or text arg the command reads "
+                                         f"itself, or an obj arg that takes a point too (not {a.type})")
+            if a.many and (not a.flag or a.type not in ("obj", "str")):
+                REGISTRY_WARNINGS.append(f"{name} {a.name}: many is for a flag that names objects (obj or str)")
+            if a.word_to and (a.type != "bool" or not a.flag or a.word_to == a.name
+                              or not any(b.name == a.word_to for b in cmd.args)):
+                REGISTRY_WARNINGS.append(f"{name} {a.name}: word_to is for a bool flag and names another of its args "
+                                         f"(not '{a.word_to}')")
         COMMANDS[name] = cmd
         kept = []
         for al in cmd.aliases:
@@ -277,7 +333,7 @@ VERB_HINTS: Dict[str, str] = {
     "upscale": "scale", "lift": "up", "raise": "up", "elevate": "up", "lower": "down", "sink": "down",
     "place": "to", "put": "to", "position": "to", "shift": "by", "push": "by", "nudge": "by", "drag": "by",
     "offset": "by", "flip": "flip", "invert": "flip", "repair": "fix", "fix": "fix", "heal": "fix", "mend": "fix",
-    "size": "fit", "height": "fit", "tall": "fit", "make": "add", "build": "add", "smoothen": "smooth",
+    "height": "fit", "tall": "fit", "make": "add", "build": "add", "smoothen": "smooth",
     "soften": "smooth", "drop": "ground", "floor": "ground", "land": "ground", "upright": "upright",
     "stand": "upright", "gif": "turntable",
 }
@@ -444,15 +500,28 @@ def _num(tok: str, what: str) -> float:
         raise C3DError(f"{what}: '{tok}' is not a number. {FLOAT_HINT}")
 
 
+class Percent(float):
+    """A float arg typed as a percent ('10%', '10 percent' -> Percent(0.1)): the same number as ever (already a
+    share) to every command, and one that reads a percent its own way can tell it apart ('cut rock bottom 10%' is
+    a tenth of its height, not 10 cm)."""
+
+
+def _typed_percent(tok: Any) -> bool:
+    """tok is a number typed with a percent sign or word ('10%', '10pct'), read as number() reads it."""
+    m = _NUM_RE.match(re.sub(r"(?<=\d)_(?=\d)", "", str(tok).strip().lower()))
+    return bool(m) and UNIT_WORDS.get(m.group(2)) == "%"
+
+
 def _to_float(arg: Arg, value: Any) -> float:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if not math.isfinite(float(value)):
             raise C3DError(f"{arg.name}: '{value}' is not a number. {FLOAT_HINT}")
         return value
     try:
-        return number(value, "float", arg.unit)
+        v = number(value, "float", arg.unit)
     except (ValueError, OverflowError):
         raise C3DError(f"{arg.name}: '{value}' is not a number. {FLOAT_HINT}")
+    return Percent(v) if _typed_percent(value) else v
 
 
 def _to_int(arg: Arg, value: Any) -> int:
@@ -701,7 +770,91 @@ OPTION_SYNONYMS: Dict[str, Tuple[str, ...]] = {
     "brightness": ("power", "strength"), "energy": ("power",), "quality": ("detail", "samples"),
     "output": ("out", "file"), "type": ("format", "kind"), "count": ("points", "frames", "max"),
     "thickness": ("depth",), "thick": ("depth",), "extrude": ("depth",), "extrusion": ("depth",),
+    "base": ("slab",), "platform": ("slab",), "pedestal": ("slab",), "plinth": ("slab",), "floor": ("slab",),
 }
+
+# Option names that mean one option outright, whatever the command: read as it, with a note ("read --look-at as
+# --aim"), when exactly one of the targets is an arg of the command (never a hidden one), the key is no arg of
+# its own, the target is not typed in the line too, and the value converts for it (a bare key=value only when
+# the value plainly is one: 'text to=be' keeps its words). Otherwise the hint stays ("did you mean --at?").
+# A curated subset of OPTION_SYNONYMS (plus to, target, aim_at, point_at, pivot, around, and the glow words: text
+# --neon, --emissive -> --glow): never width, height, res, px or pixels for a size (pixels in render and photo,
+# metres in add, text and fit), never length (bars or seconds) or beats.
+OPTION_READS: Dict[str, Tuple[str, ...]] = {
+    "colour": ("color",), "col": ("color",),
+    "look": ("aim",), "lookat": ("aim",), "look_at": ("aim",), "aim_at": ("aim",), "point_at": ("aim",),
+    "target": ("aim",), "to": ("at",),
+    "position": ("at", "to"), "pos": ("at", "to"), "location": ("at", "to"), "loc": ("at", "to"),
+    "framerate": ("fps",), "frame_rate": ("fps",), "rate": ("fps",), "tempo": ("bpm",),
+    "thickness": ("depth",), "thick": ("depth",), "extrude": ("depth",), "extrusion": ("depth",),
+    "intensity": ("power", "strength"), "brightness": ("power", "strength"), "energy": ("power",),
+    "type": ("format", "kind"), "output": ("out", "file"), "resolution": ("res",),
+    "dims": ("size", "res"), "dimensions": ("size", "res"),
+    "duration": ("seconds",), "time": ("seconds",), "secs": ("seconds",), "sec": ("seconds",),
+    "count": ("points", "frames"), "pivot": ("about",), "around": ("about",),
+    "neon": ("glow",), "glowing": ("glow",), "glows": ("glow",), "emissive": ("glow",), "emission": ("glow",),
+    "luminous": ("glow",),
+}
+
+
+def _read_target(by_key: Dict[str, "Arg"], key: str) -> Optional["Arg"]:
+    """The arg an OPTION_READS key stands for among a command's args (by _key): exactly one of its targets is one
+    (a hidden arg is never a target), and the key is no arg (nor --no-<bool>) of its own; else None."""
+    k = _key(key)
+    if k in by_key or (k.startswith("no_") and k[3:] in by_key and by_key[k[3:]].type == "bool"):
+        return None
+    hits = [by_key[t] for t in OPTION_READS.get(k, ()) if t in by_key and not by_key[t].hidden]
+    return hits[0] if len(hits) == 1 else None
+
+
+_NUM_JOINERS = ("x", "by", "*", "×")      # '1.2 x 0.8': one of these between two numbers is skipped
+
+
+def _plain_num(tok: Any) -> Optional[str]:
+    """tok as a plain number that may be joined to others typed apart ('0.1', '25cm', '(1.2,', '0.05)'), with
+    brackets and one trailing comma dropped; None for anything else, a number with a comma inside too ('0,5'
+    is a decimal, '1,000' a thousand) and an option."""
+    s = str(tok).strip()
+    if s.startswith("--"):
+        return None
+    s = s.strip("()[]{}")
+    if s.endswith(","):
+        s = s[:-1].strip("()[]{}")
+    if not s or "," in s:
+        return None
+    return s if (_BARE_NUM_RE.match(s) or length_word(s)) else None
+
+
+def _gather_numbers(first: Any, after: Sequence[Any], n: int) -> Tuple[Optional[str], int]:
+    """Up to n numbers typed apart, from first on (an Arg.numbers value): '0.1' + ['1', 'box'] -> ('0.1 1', 1);
+    one x / by / * between two numbers is skipped, and a length unit after two or more bare numbers goes on each
+    ('120 80 5 cm' -> '120cm 80cm 5cm'). -> (the value joined by spaces, tokens of after used), or (None, 0)
+    when first is no plain number or no second number follows."""
+    p = _plain_num(first)
+    if p is None or n < 2:
+        return None, 0
+    got, used = [p], 0
+    while len(got) < n and used < len(after):
+        q = _plain_num(after[used])
+        if q is not None:
+            got.append(q)
+            used += 1
+            continue
+        if str(after[used]).strip().lower() in _NUM_JOINERS and used + 1 < len(after) \
+                and _plain_num(after[used + 1]) is not None:
+            got.append(_plain_num(after[used + 1]))
+            used += 2
+            continue
+        break
+    if len(got) < 2:
+        return None, 0
+    if used < len(after):
+        u = UNIT_WORDS.get(str(after[used]).strip().lower())
+        if u in _LENGTHS and all(_BARE_NUM_RE.match(g) for g in got):
+            got = [g + u for g in got]
+            used += 1
+    return " ".join(got), used
+
 
 # An unknown option with no counterpart: what to type instead, per (command, option).
 OPTION_HINTS: Dict[Tuple[str, str], str] = {
@@ -779,55 +932,251 @@ def _no_object(cmd: "Command", tok: str, scene: Scene, kinds, value: bool = Fals
     low = {n.lower(): n for n in scene.objects}
     close = [low[c] for c in difflib.get_close_matches(str(tok).lower(), list(low), n=3, cutoff=0.6)]
     hint = f" did you mean {' or '.join(close)}?" if close else ""
+    came = scene.from_file(tok)                  # 'robot_on_slab.glb': the file robot came from
+    if came:
+        return C3DError(f"{cmd.name}: no object named '{tok}': that is the file "
+                        f"{', '.join(o.name for o in came[:6])} came from. objects: {shown}. usage: {cmd.usage()}")
     return C3DError(f"{cmd.name}: no object named '{tok}'.{hint} objects: {shown}. usage: {cmd.usage()}")
+
+
+def _objects_named(scene: Scene, value: Any) -> Set[str]:
+    """The scene objects a typed value names, lower case: an object's name ('head'), or a list, range or wildcard
+    every part of which names objects ('post..post_6', 'leg*', 'a,b', 'a and b' or 'a b' in one word: Scene.is_group,
+    Scene.pick); empty for anything else (a number, a point, 'all', a word that names nothing, 'the box')."""
+    if not isinstance(value, str) or not value.strip():
+        return set()
+    w = value.strip()
+    low = {n.lower() for n in scene.objects}
+    if w.lower() in low:
+        return {w.lower()}
+    if not scene.is_group(w) or any(p.strip().lower() in ALL_WORDS for p in group_parts(w)):
+        return set()
+    try:
+        return {o.name.lower() for o in scene.pick(w)}
+    except C3DError:
+        return set()
+
+
+def _named_elsewhere(cmd: "Command", a: "Arg", kwargs: Dict[str, Any], names: Sequence[str],
+                     scene: Scene) -> Set[str]:
+    """The objects (lower case) another typed value of the line names, out of names: 'move --onto head' names head,
+    which can be no part of what the line moves."""
+    out: Set[str] = set()
+    for b in cmd.args:
+        if b is not a and b.name in kwargs:
+            out |= _objects_named(scene, kwargs[b.name])
+    return out & {n.lower() for n in names}
+
+
+def _missing_object(cmd: "Command", a: "Arg", kwargs: Dict[str, Any], given, scene: Scene) -> C3DError:
+    """The error for a needed object left out when the scene does not settle it (none fits, or several): it says
+    the scene is empty, what the command works on, or names the objects with the line to type, the first one put
+    in ('array --count 6 --offset 0.5,0,0' -> like: array post 6 0.5,0,0, and 'or all' when the arg takes it).
+    When another typed value names objects ('move --onto head --side front'), the line puts in the last other
+    object (the part added last: the nose), or <obj>, and offers no 'all', which would take the head too."""
+    head = f"{cmd.name}: missing <{a.name}> ({a.help})"
+    tail = f"usage: {cmd.usage()}" + (f"  example: {cmd.example}" if cmd.example else "")
+    objs = list(scene.objects.values())
+    if not objs:
+        return C3DError(f"{head}, and the scene is empty: add, text or import something first. {tail}")
+    names = [o.name for o in objs if not a.kinds or o.kind in a.kinds]
+    if not names:
+        have = ", ".join(f"{o.name} ({o.kind})" for o in objs[:10]) + (f" (+{len(objs) - 10} more)"
+                                                                     if len(objs) > 10 else "")
+        return C3DError(f"{head}. {cmd.name} works on {'/'.join(a.kinds)} and the scene has none: {have}. {tail}")
+    shown = ", ".join(names[:10]) + (f" (+{len(names) - 10} more)" if len(names) > 10 else "")
+    typed = {k: v for k, v in kwargs.items() if k in given}
+    named = _named_elsewhere(cmd, a, typed, names, scene)
+    if named:                                     # (never the object --onto or --aim names: none moves onto itself)
+        rest = [n for n in names if n.lower() not in named]
+        like = _filled_line(cmd, a, kwargs, given, fill=rest[-1] if rest else f"<{a.name}>")
+        return C3DError(f"{head}. objects: {shown}. like: {like}. {tail}")
+    like = _filled_line(cmd, a, kwargs, given, fill=names[0])
+    every = f" (or all: {_filled_line(cmd, a, kwargs, given, fill='all')})" if _takes_all(a) else ""
+    return C3DError(f"{head}. objects: {shown}. like: {like}{every}. {tail}")
+
+
+def _file_name_shared(scene: Scene, name: str, kinds) -> Optional[str]:
+    """For a word that is the name several objects had in their files ('asset' in crate.glb and lantern.glb): which
+    they are, to say which is meant -> "'asset' is what crate.glb and lantern.glb call their parts: say which:
+    crate, lantern"; None when fewer than two objects had that name."""
+    low = str(name).strip().lower()
+    shared = [o for o in scene.objects.values() if isinstance(o.meta, dict) and (not kinds or o.kind in kinds)
+              and str(o.meta.get("name_in_file") or "").strip().lower() == low]
+    if len(shared) < 2:
+        return None
+    files = list(dict.fromkeys(str(o.meta.get("file")) for o in shared if o.meta.get("file")))
+    who = " and ".join(files[:4]) if files else f"{len(shared)} files"
+    return f"'{name}' is what {who} call their parts: say which: {', '.join(o.name for o in shared[:10])}"
+
+
+_CAMERA_WORD = re.compile(r"(?:(?:the|my|main|front|new)[_ -]?)?(?:cam|camera)s?[_-]?\d*")
+_LIGHT_WORD = re.compile(r"(?:(?:the|my|main|key|fill|rim|back|top|warm|cool|soft|point|area|spot|sun)[_ -]?)?"
+                         r"(?P<w>light|lamp|spotlight|sunlight|spot|sun)s?[_-]?\d*")
+
+
+_ROLE_LIGHTS = ("key", "fill", "rim")             # a light's role, as light names it: a light word next to a light
+
+
+def _rig_word(name: str, scene: Optional[Scene] = None) -> Optional[str]:
+    """'camera' or 'light' when a word names one plainly (camera, cam, Camera1; light, lamp, sun, spot, key_light,
+    warm_light; key, fill or rim when the scene has a light: the light command's own names), else None."""
+    w = str(name or "").strip().lower()
+    if _CAMERA_WORD.fullmatch(w):
+        return "camera"
+    if _LIGHT_WORD.fullmatch(w) or (w in _ROLE_LIGHTS and scene is not None and
+                                    any(o.kind == "light" for o in scene.objects.values())):
+        return "light"
+    return None
+
+
+def _mesh_meant(scene: Scene, name: str, message: str) -> bool:
+    """The word may name a part, not a light or a camera: a part's name holds it (camera_body, lamp_post for lamps) or
+    it holds a part's name (suns: sun), or the error's 'did you mean' names a part close to it (never one that only
+    shares a few letters: ball for fill)."""
+    w = str(name or "").strip().lower()
+    stem = w[:-1] if w.endswith("s") and len(w) > 3 else w
+    geo = {o.name.lower() for o in scene.objects.values() if o.kind in ("mesh", "points", "splats")}
+    m = re.search(r"did you mean ([^?]+)\?", str(message))
+    said = {s.strip().lower() for s in re.split(r",|\bor\b", m.group(1))} if m else set()
+    return bool(stem) and any(stem in g or (len(g) >= 3 and g in w) or (
+        g in said and difflib.SequenceMatcher(None, w, g).ratio() >= 0.75) for g in geo)
+
+
+def _camera_or_light_hint(cmd: "Command", tokens: Sequence[str], kwargs: Dict[str, Any], scene: Scene,
+                          name: str, message: str = "") -> Optional[str]:
+    """A camera or light word that names no object ('move camera -4,0,0', 'move light 0,0,2', 'rotate cam z 90'): never
+    'all' (the meshes), but the camera or light there is ('the camera is Camera', and for move and rotate, which take
+    one, the line as typed with its name: 'move Camera -4,0,0'), or, for move and rotate, the line that adds one, at
+    the point a move gives ('camera --at -4,0,0 --aim ball', 'light point light --at 0,0,2 --aim ball': named by the
+    word, so the next line finds it). '' when it is such a word with nothing to offer, or when it may name a part
+    (_mesh_meant: 'move lamp ...' next to a lamp_post; the error's own words say which) or stands it on one (--onto);
+    None for other words."""
+    what = _rig_word(name, scene)
+    toks = [str(t) for t in tokens]
+    if what is None or not any(x.type == "obj" and not x.flag and kwargs.get(x.name) == name for x in cmd.args):
+        return None                                      # (the object the line acts on, never an --aim or --obj)
+    if _mesh_meant(scene, name, message) or kwargs.get("onto") is not None:
+        return ""
+    have = [o for o in scene.objects.values() if o.kind == what]
+    if have:
+        i = toks.index(name) if name in toks else -1
+        line = " ".join([cmd.name] + [shlex.quote(have[0].name) if j == i else shlex.quote(t)
+                                      for j, t in enumerate(toks)])
+        names = [o.name for o in have[:6]]
+        who = (f"the {what} is {names[0]}" if len(names) == 1 else
+               f"the {what}s are {', '.join(names[:-1])} and {names[-1]}")
+        return f"{who}: {line}" if i >= 0 and cmd.name in ("move", "rotate") else who
+    if cmd.name not in ("move", "rotate"):
+        return ""
+    at = None
+    if cmd.name == "move" and kwargs.get("onto") is None:
+        from .ops.transform import parse_offset, parse_point, split_target
+        try:
+            if kwargs.get("to") is not None:
+                at = [float(v) for v in kwargs["to"]]
+            elif kwargs.get("offset") is not None and str(kwargs["offset"]).strip():
+                rest, target = split_target(kwargs["offset"])
+                at = [float(v) for v in (parse_point(target, name) if target is not None else
+                                         parse_offset(rest, name))]
+        except (C3DError, ValueError, TypeError):
+            at = None
+        if at is not None and not all(math.isfinite(v) for v in at):
+            at = None
+    subjects = [o for o in scene.objects.values() if o.visible and o.kind in ("mesh", "points", "splats")
+                and scene.bounds(o) is not None]
+    solid = [o for o in subjects if float(min(scene.bounds(o)[1] - scene.bounds(o)[0])) > 1e-6]
+    aim = solid or subjects                              # (a ball on a floor plane: the ball)
+    words = ([] if at is None else ["--at", ",".join(f"{v + 0.0:.6g}" for v in at)]) + \
+        (["--aim", shlex.quote(aim[0].name)] if len(aim) == 1 else [])
+    if what == "camera":
+        line = " ".join(["camera"] + words)
+    else:
+        w = str(name).strip().lower()
+        kind = "sun" if "sun" in w else "spot" if "spot" in w else "area" if w.startswith("area") else "point"
+        line = " ".join(["light", kind] + ([] if w == kind else [shlex.quote(str(name).strip())]) + words)
+    return f"no {what} yet; to add one{' there' if at is not None else ''}: {line}"
 
 
 def object_hint(cmd: "Command", tokens: Sequence[str], kwargs: Dict[str, Any], scene: Optional[Scene],
                 message: str) -> Optional[str]:
     """The line with 'all' for a command's "no object named 'chair'" error (Scene.get) when that word was typed
     in an object slot that takes 'all', several objects fit and nothing is close to it: an imported file that
-    came in as parts ('scale chair 75%' with seat, back, leg1..) -> "for all of them: scale all 75%"."""
+    came in as parts ('scale chair 75%' with seat, back, leg1..) -> "for all of them: scale all 75%". Never when
+    another object value of the line names one of them ('move asset --onto crate': all would stand crate on
+    itself). A word that is the name several parts had in their files says so first, with their names."""
     m = re.match(r"no object named '([^']*)'", str(message))
-    if m is None or scene is None or "like:" in message or "did you mean" in message or " here: " in message:
+    if m is None or scene is None:
         return None
+    rig = _camera_or_light_hint(cmd, tokens, kwargs, scene, m.group(1), message)    # ('move camera ...': never all)
+    if rig is not None or "like:" in message or "did you mean" in message or " here: " in message:
+        return rig or None
     name = m.group(1)
     a = next((x for x in cmd.args if x.type == "obj" and not x.flag and kwargs.get(x.name) == name), None)
     toks = [str(t) for t in tokens]
-    if a is None or not _takes_all(a) or name not in toks:
+    if a is None or name not in toks:
         return None
-    if len([o for o in scene.objects.values() if not a.kinds or o.kind in a.kinds]) < 2:
-        return None
+    say = _file_name_shared(scene, name, a.kinds)
+    fits = [o for o in scene.objects.values() if not a.kinds or o.kind in a.kinds]
+    if not _takes_all(a) or len(fits) < 2 or not cmd.all_hint:      # (size all 2: every object the same sides)
+        return say
+    came = {id(o) for o in scene.from_file(name)}     # a file's name: all of them only when all came from it
+    if came and any(id(o) not in came for o in fits):
+        return say
+    if _named_elsewhere(cmd, a, {b.name: kwargs.get(b.name) for b in cmd.args if b.type == "obj" or b.many},
+                        [o.name for o in fits], scene):
+        return say
     i = toks.index(name)
-    return "for all of them: " + " ".join([cmd.name] + ["all" if j == i else shlex.quote(t)
+    line = "for all of them: " + " ".join([cmd.name] + ["all" if j == i else shlex.quote(t)
                                                         for j, t in enumerate(toks)])
+    return f"{say}; {line}" if say else line
+
+
+def _object_words(scene: Optional[Scene]) -> Set[str]:
+    """The words that name an object in a line, lower case: its name, and a name from its file that only it has
+    (Scene.file_names: 'scale asset 2' after crate.glb opened as crate)."""
+    if scene is None:
+        return set()
+    return {n.lower() for n in scene.objects} | set(scene.file_names())
 
 
 def _near_object(tok: str, scene: Scene) -> bool:
+    """tok is meant as an object: close to an object's name, or the name of the file objects came from
+    ('robot_on_slab.glb': never a value for the slot after it, even when one object fits)."""
     low = [n.lower() for n in scene.objects]
-    return bool(difflib.get_close_matches(str(tok).lower(), low, n=1, cutoff=0.6))
+    return bool(difflib.get_close_matches(str(tok).lower(), low, n=1, cutoff=0.6)) or bool(scene.from_file(tok))
 
 
-def _filled_line(cmd: "Command", missing: "Arg", kwargs: Dict[str, Any], given) -> str:
+def _filled_line(cmd: "Command", missing: "Arg", kwargs: Dict[str, Any], given, fill: Optional[str] = None) -> str:
     """The line a call missing one positional meant, from what it did type: 'add --name top --size
     1.2,0.8,0.05' -> 'add cube top 1.2,0.8,0.05' (a model that wrote every value as a flag sends the same
     call again when only the usage comes back). The missing value is the arg's first choice, else its
     help's first word when the help is a list of the values it takes. Empty when there is no such value, or
-    nothing else was typed."""
+    nothing else was typed. With fill (an object name for a missing object), the line is always made, with
+    <name> for any other needed positional not typed ('color' -> 'color ball <color>')."""
     others = [x for x in given if x != missing.name]
-    if not others or missing.type == "obj":
-        return ""
-    words = str(missing.help or "").split()
-    if missing.choices:
-        fill = str(list(missing.choices)[0])
-    elif len(words) >= 6 and all(w.isalpha() and w.islower() for w in words):     # a list of the values it takes
-        fill = words[0]
-    else:
-        return ""                              # (no value to put in: the usage says the rest)
+    every = fill is not None
+    if fill is None:
+        if not others or missing.type == "obj":
+            return ""
+        words = str(missing.help or "").split()
+        if missing.choices:
+            fill = str(list(missing.choices)[0])
+        elif len(words) >= 6 and all(w.isalpha() and w.islower() for w in words):  # a list of the values it takes
+            fill = words[0]
+        else:
+            return ""                              # (no value to put in: the usage says the rest)
 
-    def text(v) -> str:
+    def text(v, a: Optional[Arg] = None) -> str:
         if isinstance(v, (tuple, list)):
             return ",".join(f"{float(x):g}" if isinstance(x, (int, float)) else str(x) for x in v)
+        if isinstance(v, Percent):                   # typed as a percent: back as one ('cut table bottom 10%')
+            return f"{float(v) * 100:g}%"
+        if isinstance(v, float):
+            return f"{v:g}"
         t = str(v)
+        if a is not None and a.numbers and len(t.split()) > 1 and not _DEC_COMMA_RE.match(",".join(t.split())):
+            t = ",".join(t.split())                  # numbers typed apart: shown as one value ('0.1 1' -> 0.1,1)
         return shlex.quote(t) if (" " in t or not t) else t
 
     out = [cmd.name]
@@ -835,13 +1184,23 @@ def _filled_line(cmd: "Command", missing: "Arg", kwargs: Dict[str, Any], given) 
         if a.name == missing.name:
             out.append(fill)
         elif a.name in given:
-            out.append(text(kwargs.get(a.name)))
-        elif a.name not in given and any(b.name in given for b in cmd.args[cmd.args.index(a) + 1:] if not b.flag):
+            out.append(text(kwargs.get(a.name), a))
+        elif a.name not in given and (any(b.name in given for b in cmd.args[cmd.args.index(a) + 1:] if not b.flag)
+                                      or (every and a.required)):
             out.append(f"<{a.name}>")
     for a in [x for x in cmd.args if x.flag and x.name in given]:
         v = kwargs.get(a.name)
-        out.append(f"--{a.name}" if a.type == "bool" and v is True else f"--{a.name} {text(v)}")
+        out.append(f"--{a.name}" if a.type == "bool" and v is True else f"--{a.name} {text(v, a)}")
     return " ".join(out)
+
+
+def _word_of_another(cmd: "Command", a: "Arg", other: "Arg", tok: str, kwargs: Dict[str, Any], given,
+                     err: Exception) -> str:
+    """The error for another arg's own word typed in choice slot a ('cut rock bottom 0.5 x': x is an axis, not a
+    side to keep): whose word it is (and what that arg already says), and the line with a's first choice."""
+    have = f", given as {kwargs[other.name]}" if other.name in given and other.name in kwargs else ""
+    like = _filled_line(cmd, a, kwargs, given)
+    return f"{err} ('{tok}' is a word for {other.name}{have})" + (f". like: {like}" if like else "")
 
 
 def parse_ex(cmd: Command, tokens: List[str], scene: Optional[Scene]
@@ -864,20 +1223,49 @@ def parse_ex(cmd: Command, tokens: List[str], scene: Optional[Scene]
     'settings 1080p' -> --res), '2 m' / '90 degrees' join their number; when the whole line still
     fails, words that together name a colour ('dark grey'), a value next to its option's name
     ('turntable 36 frames', '30fps'), a size typed apart ('1920 x 1080'), a connector word before a
-    plain value ('export box to mixxer', 'gradient logo from orange to yellow') and an object word
-    before a file name ('export rock rock_mixxer mixxer' -> --obj rock) are read once more.
-    A 'rest' arg takes the tokens after the positionals before it as typed (see the module doc)."""
+    plain value ('export box to mixxer', 'gradient logo from orange to yellow') and object words where
+    export's file and target go ('export crate lantern', 'export rock rock_mixxer mixxer' -> --obj) are read
+    once more.
+    A 'rest' arg takes the tokens after the positionals before it as typed (see the module doc).
+    An OPTION_READS name is read as its option with a note ('camera --look-at ball' -> --aim ball; one that
+    filled a positional the line also types as a word is left out when the values agree, else it gets its
+    hint: _typed_twice); an Arg.numbers value takes numbers typed apart ('add cube post 0.1 1'); a hidden flag
+    is read, never shown. A needed object left out names the objects and the line to type ('like: array post
+    6 ...')."""
     tokens = [str(t) for t in tokens]
+    into: List[str] = []                         # (OPTION_READS keys that filled a positional arg)
     try:
-        return _parse_once(cmd, tokens, scene)
+        return _groups_marked(cmd, _parse_once(cmd, tokens, scene, into), scene)
     except C3DError as first:
+        got = _typed_twice(cmd, tokens, scene, into) if into else None    # 'light point key --type point'
+        if got is not None:
+            return _groups_marked(cmd, got, scene)
         alt = _reworded(cmd, tokens, scene)
         if alt is None:
             raise
         try:
-            return _parse_once(cmd, alt, scene)
+            return _groups_marked(cmd, _parse_once(cmd, alt, scene), scene)
         except C3DError:
             raise first from None
+
+
+def _groups_marked(cmd: Command, got: Tuple[Dict[str, Any], FrozenSet[str], List[str]], scene: Optional[Scene]
+                   ) -> Tuple[Dict[str, Any], FrozenSet[str], List[str]]:
+    """An object slot that takes 'all' given a list, range or wildcard whose every piece names objects ('post1..post6',
+    'post*', 'post1,post2', 'post1 and post2' from a tool call: Scene.pick reads it whole, and no object has that name)
+    gets it as a scene.Group, written as it runs in one word (scene.group_word: 'post1 and post2' -> post1,post2): the
+    command reads it as 'all' over those objects, and its answer names them so. A group with a piece that names
+    nothing stays as typed (the command's lookup says which piece)."""
+    kwargs = got[0]
+    if scene is not None:
+        for a in cmd.args:
+            v = kwargs.get(a.name)
+            if a.type == "obj" and not a.flag and _takes_all(a) and isinstance(v, str) and \
+                    not isinstance(v, Group) and scene.is_group(v) and _objects_named(scene, v):
+                own = {n.lower(): n for n in scene.objects}       # (a name in any case: as the scene has it)
+                w = ",".join(own.get(p.lower(), p) for p in group_parts(v))     # ('color post1, white': post1 alone)
+                kwargs[a.name] = own[w.lower()] if w.lower() in own else Group(group_word(w))
+    return got
 
 
 _WHOLE_RE = re.compile(r"^\d{1,6}$")
@@ -933,7 +1321,7 @@ def _positional_at(cmd: Command, tokens: List[str]) -> List[int]:
         t = tokens[i]
         if t.startswith("--") and len(t) > 2:
             body = t[2:]
-            a = by_key.get(_key(body.split("=", 1)[0]))
+            a = by_key.get(_key(body.split("=", 1)[0])) or _read_target(by_key, body.split("=", 1)[0])
             nxt = tokens[i + 1] if i + 1 < len(tokens) else None
             if "=" not in body and a is not None and nxt is not None and (
                     a.type != "bool" or nxt.strip().lower() in FLAG_WORDS):
@@ -941,12 +1329,83 @@ def _positional_at(cmd: Command, tokens: List[str]) -> List[int]:
                 continue
             i += 1
             continue
-        if "=" in t and not t.startswith("=") and _key(t.split("=", 1)[0]) in by_key:
+        if "=" in t and not t.startswith("=") and (_key(t.split("=", 1)[0]) in by_key
+                                                    or _read_target(by_key, t.split("=", 1)[0]) is not None):
             i += 1
             continue
         out.append(i)
         i += 1
     return out
+
+
+def _bool_words_last(cmd: Command, tokens: List[str], names_low: Set[str]) -> List[str]:
+    """A positional word naming one of the command's (shown) bool flags, not an object and not typed as an
+    option too, goes to the end as that flag: 'add torus ring upright 0.3' -> 'add torus ring 0.3 --upright'
+    (in the middle it took the size's slot; at the end nothing after it can be read as its yes/no)."""
+    flags = {_key(a.name): a for a in cmd.args if a.flag and a.type == "bool" and not a.hidden}
+    typed = {_key(t[2:].split("=", 1)[0]) for t in tokens if t.startswith("--")}
+    moved = [j for j in _positional_at(cmd, tokens) if _key(tokens[j]) in flags and _key(tokens[j]) not in typed
+             and tokens[j].strip().lower() not in names_low] if flags else []
+    if not moved:
+        return tokens
+    return [t for j, t in enumerate(tokens) if j not in moved] + [f"--{flags[_key(tokens[j])].name}" for j in moved]
+
+
+def _file_like(tok: Any) -> bool:
+    """tok is plainly a file name: it has a folder in it or a model file's extension ('crate_lantern.glb')."""
+    t = str(tok).strip()
+    return "/" in t or "\\" in t or os.path.splitext(t)[1].lower() in MODEL_EXTS
+
+
+def _objects_to_flag(cmd: Command, tokens: List[str], scene: Optional[Scene]) -> Optional[Tuple[List[str], str]]:
+    """Object words typed where export's file and target go, moved to --obj as one list (after what a typed --obj
+    gave): 'export crate lantern' -> --obj crate,lantern (lantern stands where the target goes; crate goes with it);
+    'export out.glb crate lantern', 'export out.glb crate..crate_5' -> out.glb --obj ...; 'export out.glb lantern
+    --obj crate' -> --obj crate,lantern; 'export crate out.glb' (a file name after it) and 'export rock rock_mixxer
+    mixxer' (more words than slots) -> --obj crate, --obj rock. A word names objects when it is an object's name or
+    a list, range or wildcard every part of which names objects (Scene.pick). For a command with an object flag
+    named obj and no object positional. -> (the tokens, the --obj value they give), or None when that is not it."""
+    if scene is None or any(a.type == "rest" for a in cmd.args):
+        return None
+    flag = next((a for a in cmd.args if a.name == "obj"), None)
+    if flag is None or not flag.flag or flag.type != "obj" or any(a.type == "obj" for a in cmd.args if not a.flag):
+        return None
+    names_low = _object_words(scene)
+
+    def objects(t: str) -> bool:
+        return t.strip().lower() in names_low or bool(_objects_named(scene, t))
+
+    def joiner(toks: List[str], j: int, drop: Sequence[str]) -> bool:      # 'the rock', 'crate and lantern'
+        w = toks[j].strip().lower()
+        return w in drop and w not in names_low and j + 1 < len(toks) and objects(toks[j + 1]) and \
+            (w in ARTICLES or (j > 0 and objects(toks[j - 1])))
+    for drop in (ARTICLES, ("and", "with", "&", "+")):       # (no word of its own: dropped, articles first)
+        tokens = [t for j, t in enumerate(tokens) if not joiner(tokens, j, drop)]
+    pos = _positional_at(cmd, tokens)
+    objw = [j for j in pos if objects(tokens[j])]
+    if not objw:
+        return None
+    later = any(j != pos[0] for j in objw)                    # where the target goes, or after it
+    filed = len(pos) == 2 and pos[0] in objw and _file_like(tokens[pos[1]])
+    if not (later or filed or len(pos) > sum(1 for a in cmd.args if not a.flag)):
+        return None
+    words = ",".join(tokens[j].strip().strip(",") for j in objw)
+    rest = [t for j, t in enumerate(tokens) if j not in objw]
+    for k, t in enumerate(rest):                              # --obj typed too: they join its value
+        body = t[2:] if t.startswith("--") else t
+        key, eq, val = body.partition("=")
+        if _key(key) != "obj" or not (eq or t.startswith("--")):
+            continue
+        if eq:
+            rest[k] = f"{t.rstrip(',')},{words}" if val.strip(" ,") else f"{t.rstrip(',')}{words}"
+            return rest, f"{val.strip(' ,')},{words}" if val.strip(" ,") else words
+        v = k + 1
+        if v >= len(rest) or rest[v].startswith("--"):
+            return None
+        joined = f"{rest[v].strip().rstrip(',')},{words}"
+        rest[v] = joined
+        return rest, joined
+    return rest + ["--obj", words], words
 
 
 def _reworded(cmd: Command, tokens: List[str], scene: Optional[Scene] = None) -> Optional[List[str]]:
@@ -956,17 +1415,23 @@ def _reworded(cmd: Command, tokens: List[str], scene: Optional[Scene] = None) ->
     fits), '30fps' / '8bars' -> --fps 30 / --bars 8, '1920 x 1080' -> 1920x1080, and for an option shown
     as WxH, '--res 1920 1080' -> --res 1920x1080; a CONNECTORS word right before a word that plainly fits
     a choice or colour is dropped ('export box to mixxer', 'gradient logo from orange to yellow': not a
-    word that is an option's name, a choice or an object); with more positional words than slots, a first
-    word naming an object goes to an untyped --obj flag ('export rock rock_mixxer mixxer' -> --obj rock).
-    Never for a command with a 'rest' arg (its words pass through as typed)."""
+    word that is an option's name, a choice or an object); words naming objects typed where export's file and
+    target go join --obj as one list when one stands where the target goes, a file name follows it, or more
+    words were typed than there are slots ('export crate lantern', 'export out.glb crate lantern' -> --obj
+    crate,lantern; 'export rock rock_mixxer mixxer' -> --obj rock: _objects_to_flag). For a command with an
+    Arg.numbers positional, 'A x B [x C]' (any numbers) -> AxBxC ('add cube 1.2 x 0.8
+    x 0.05', where 1.2 lands in the name slot); a word naming a bool flag goes last as that flag ('add torus
+    ring upright 0.3' -> ... 0.3 --upright). Never for a command with a 'rest' arg (its words pass through
+    as typed)."""
     if any(a.type == "rest" for a in cmd.args):
         return None
     typed = list(tokens)
     by_key = {_key(a.name): a for a in cmd.args}
     sizes = any(a.show.lower() == "wxh" for a in cmd.args)   # (only where a WxH size is asked for)
+    numbers = any(a.numbers > 1 and not a.flag for a in cmd.args)
     if any(a.type == "color" or "color" in a.name for a in cmd.args):     # (light's --color is a str)
         tokens = _joined_colors(tokens)
-    names_low = {n.lower() for n in scene.objects} if scene is not None else set()
+    names_low = _object_words(scene)
     kept: List[str] = []
     for j, t in enumerate(tokens):                           # 'export box to mixxer' -> 'export box mixxer'
         low = t.strip().lower()
@@ -977,16 +1442,10 @@ def _reworded(cmd: Command, tokens: List[str], scene: Optional[Scene] = None) ->
                 and _plain_value(cmd, tokens[j + 1]):
             continue
         kept.append(t)
-    tokens = kept
-    flag = by_key.get("obj")
-    pos = _positional_at(cmd, tokens)
-    if scene is not None and flag is not None and flag.flag and flag.type == "obj" and pos \
-            and not any(t.lower().startswith(("--obj", "obj=")) for t in tokens) \
-            and len(pos) > sum(1 for a in cmd.args if not a.flag) \
-            and not any(a.type == "obj" for a in cmd.args if not a.flag) \
-            and tokens[pos[0]].lower() in names_low:      # 'export rock rock_mixxer mixxer'
-        j = pos[0]
-        tokens = ["--obj", tokens[j]] + tokens[:j] + tokens[j + 1:]
+    tokens = _bool_words_last(cmd, kept, names_low)
+    moved = _objects_to_flag(cmd, tokens, scene)     # 'export crate lantern', 'export rock rock_mixxer mixxer'
+    if moved is not None:
+        tokens = moved[0]
     toks: List[str] = []
     i = 0
     while i < len(tokens):                                   # '1920 x 1080' -> '1920x1080'
@@ -994,6 +1453,15 @@ def _reworded(cmd: Command, tokens: List[str], scene: Optional[Scene] = None) ->
                 and tokens[i + 1].strip().lower() in ("x", "by", "×", "*"):
             toks.append(f"{tokens[i]}x{tokens[i + 2]}")
             i += 3
+            continue
+        if numbers and i + 2 < len(tokens) and _plain_num(tokens[i]) and _plain_num(tokens[i + 2]) \
+                and tokens[i + 1].strip().lower() in _NUM_JOINERS:     # '1.2 x 0.8 x 0.05' -> '1.2x0.8x0.05'
+            run, j = [_plain_num(tokens[i]), _plain_num(tokens[i + 2])], i + 3
+            if j + 1 < len(tokens) and tokens[j].strip().lower() in _NUM_JOINERS and _plain_num(tokens[j + 1]):
+                run.append(_plain_num(tokens[j + 1]))
+                j += 2
+            toks.append("x".join(run))
+            i = j
             continue
         toks.append(tokens[i])
         i += 1
@@ -1004,7 +1472,7 @@ def _reworded(cmd: Command, tokens: List[str], scene: Optional[Scene] = None) ->
         nxt = toks[i + 1] if i + 1 < len(toks) else None
         if t.startswith("--") and len(t) > 2:               # an option: it and its value stay as typed
             body = t[2:]
-            a = by_key.get(_key(body.split("=", 1)[0]))
+            a = by_key.get(_key(body.split("=", 1)[0])) or _read_target(by_key, body.split("=", 1)[0])
             out.append(t)
             i += 1
             if "=" in body or a is None or a.type == "bool" or nxt is None:
@@ -1021,13 +1489,13 @@ def _reworded(cmd: Command, tokens: List[str], scene: Optional[Scene] = None) ->
             i += n
             continue
         b = by_key.get(_key(nxt)) if nxt is not None and not nxt.startswith("--") else None
-        if b is not None and b.type not in ("bool", "text") and _fits_exactly(b, t):    # '36 frames'
+        if b is not None and not b.hidden and b.type not in ("bool", "text") and _fits_exactly(b, t):   # '36 frames'
             out += [f"--{b.name}", t]
             i += 2
             continue
         m = _GLUED_NAME_RE.match(t.strip().lower())
         b = by_key.get(_key(m.group(2))) if m else None
-        if b is not None and b.type in ("int", "float") and _fits_exactly(b, m.group(1)):  # '30fps'
+        if b is not None and not b.hidden and b.type in ("int", "float") and _fits_exactly(b, m.group(1)):  # '30fps'
             out += [f"--{b.name}", m.group(1)]
             i += 1
             continue
@@ -1036,31 +1504,100 @@ def _reworded(cmd: Command, tokens: List[str], scene: Optional[Scene] = None) ->
     return out if out != typed else None
 
 
-def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
-                ) -> Tuple[Dict[str, Any], FrozenSet[str], List[str]]:
-    """One strict-then-lenient reading of the tokens (see parse_ex)."""
+def _unknown_option(cmd: Command, key: str, tokens: Sequence[str] = (), scene: Optional[Scene] = None) -> C3DError:
+    """'unknown option --<key>', with what to type instead: a per-command hint, the command's own words
+    (Command.unknown, given the line's tokens and the scene), the option it may stand for (OPTION_SYNONYMS /
+    OPTION_READS) or a close name; a hidden option is never offered."""
+    k = _key(key)
+    if (cmd.name, k) in OPTION_HINTS:                 # 'text --lines 2': '|' starts a line
+        return C3DError(f"{cmd.name}: unknown option --{key}. {OPTION_HINTS[(cmd.name, k)]}")
+    own = None
+    if cmd.unknown is not None:
+        try:
+            own = cmd.unknown(key, [str(t) for t in tokens], scene)
+        except Exception:  # noqa: BLE001 - a hook written in a command module must never break the parser's error
+            own = None
+    if own:                                           # 'size ball --thickness 0.1': its size now, and the one side
+        return C3DError(f"{cmd.name}: unknown option --{key}. {own}")
+    shown = {_key(b.name): b for b in cmd.args if not b.hidden}
+    near = [shown[c].name for c in OPTION_SYNONYMS.get(k, ()) + OPTION_READS.get(k, ()) if c in shown and c != k]
+    if not near:
+        near = [shown[c].name for c in difflib.get_close_matches(k, list(shown), n=1, cutoff=0.5)]
+    hint = f" did you mean --{near[0]}?" if near else ""
+    return C3DError(f"{cmd.name}: unknown option --{key}.{hint} usage: {cmd.usage()}")
+
+
+def _typed_twice(cmd: Command, tokens: List[str], scene: Optional[Scene], into: List[str]
+                 ) -> Optional[Tuple[Dict[str, Any], FrozenSet[str], List[str]]]:
+    """A line that failed after an OPTION_READS key filled a positional arg ('light point key --type point': --type
+    took the kind, so 'point' and 'key' had no slot): read again with those keys left out. The same value typed
+    as the word too is that value; another one gives the key's own hint ('unknown option --type. did you mean
+    --kind?'). None when the line fails without them as well."""
+    skip: Dict[str, Any] = {_key(k): None for k in into}
+    try:
+        got = _parse_once(cmd, tokens, scene, skip=skip)
+    except C3DError:
+        return None
+    kwargs, given, _notes = got
+    for key in into:
+        hit = skip.get(_key(key))
+        if hit is None:
+            continue
+        b, val = hit
+        try:
+            same = b.name in given and str(_convert(b, val, scene, [])).strip().lower() == \
+                str(kwargs.get(b.name)).strip().lower()
+        except (C3DError, ValueError, TypeError):
+            same = False
+        if not same:
+            raise _unknown_option(cmd, key, tokens, scene)
+    return got
+
+
+def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene], into: Optional[List[str]] = None,
+                skip: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Any], FrozenSet[str], List[str]]:
+    """One strict-then-lenient reading of the tokens (see parse_ex). into: OPTION_READS keys read into a
+    positional arg are added to it; skip: such keys are left out, their (arg, value) kept in it (_typed_twice)."""
     by_key = {_key(a.name): a for a in cmd.args}
+    by_word = {k: a for k, a in by_key.items() if not a.hidden}     # args a bare word may name ('smooth')
     kwargs: Dict[str, Any] = {}
     given: Set[str] = set()
     notes: List[str] = []
     ptoks: List[Tuple[int, str]] = []          # (index in tokens, token) of the positionals
     nums: Dict[int, Tuple[Arg, str]] = {}      # token index -> (numeric arg, bare number) read from it
-    names_low = {n.lower() for n in scene.objects} if scene is not None else set()
+    names_low = _object_words(scene)
     rest_arg = next((a for a in cmd.args if a.type == "rest" and not a.flag), None)
     before_rest = [a for a in cmd.args[:cmd.args.index(rest_arg)] if not a.flag] if rest_arg else []
     own_flags = {_key(a.name) for a in cmd.args if a.flag}
 
     def unknown(key: str) -> C3DError:
-        k = _key(key)
-        if (cmd.name, k) in OPTION_HINTS:                 # 'text --lines 2': '|' starts a line
-            return C3DError(f"{cmd.name}: unknown option --{key}. {OPTION_HINTS[(cmd.name, k)]}")
-        near = [by_key[c].name for c in OPTION_SYNONYMS.get(k, ()) if c in by_key and c != k]
-        if not near:
-            near = [by_key[c].name for c in difflib.get_close_matches(k, list(by_key), n=1, cutoff=0.5)]
-        hint = f" did you mean --{near[0]}?" if near else ""
-        return C3DError(f"{cmd.name}: unknown option --{key}.{hint} usage: {cmd.usage()}")
+        return _unknown_option(cmd, key, tokens, scene)
 
-    def put(a: Arg, val: Any, idx: Optional[int] = None) -> None:
+    def read_as(key: str) -> Optional[Arg]:
+        """The arg an OPTION_READS key is read as in this line (_read_target), unless that arg is set already or
+        typed as itself anywhere in the line ('--at A --to B' gives one place twice: not read)."""
+        b = _read_target(by_key, key)
+        if b is None or b.name in kwargs:
+            return None
+        own = _key(b.name)
+        for t in tokens:
+            body = t[2:] if t.startswith("--") else (t if "=" in t else "")
+            if body and _key(body.split("=", 1)[0]) == own:
+                return None
+        return b
+
+    def plainly(b: Arg, val: str) -> bool:
+        """A bare key=value is read as b only when the value plainly is one (else the word stays a word: 'text
+        to=be'): an object, all or a point x,y,z for an object arg (camera aims at one), any word for a name,
+        text or file, else an exact fit."""
+        v = str(val).strip()
+        if not v:
+            return False
+        if b.type == "obj":
+            return v.lower() in names_low or v.lower() in ALL_WORDS or _fits_exactly(Arg("p", "vec3", ""), v)
+        return b.type in ("str", "text", "path") or _fits_exactly(b, v)
+
+    def put(a: Arg, val: Any, idx: Optional[int] = None, shown: str = "") -> None:
         if _is_auto(a, val, names_low):
             kwargs[a.name] = a.default
             given.discard(a.name)
@@ -1078,7 +1615,7 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
                 b = other[0]
                 kwargs[b.name] = _exact_choice(b, val)
                 given.add(b.name)
-                notes.append(f"read '--{a.name} {val}' as --{b.name} {kwargs[b.name]}")
+                notes.append(f"read '{shown or '--' + a.name} {val}' as --{b.name} {kwargs[b.name]}")
                 return
             raise
         given.add(a.name)
@@ -1092,7 +1629,87 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
         k = _key(body.split("=", 1)[0]) if body else ""
         return bool(k) and (k in own_flags or (k.startswith("no_") and k[3:] in own_flags))
 
+    def free(j: int) -> bool:
+        """tokens[j] is a plain word: no option, no key=value."""
+        return j < len(tokens) and not tokens[j].startswith("--") and not ("=" in tokens[j]
+                                                                            and not tokens[j].startswith("="))
+
+    def object_value(a: Arg, val: str, i: int) -> Tuple[str, int]:
+        """The value of a flag that names objects (tokens[i] is its last token): an article before the object is
+        dropped ('--onto the table'). One that takes several (Arg.many) joins what follows a trailing comma when it
+        names objects ('--onto leg, leg_2'; a range or wildcard too), and an obj flag also the object names typed
+        right after it ('--obj crate lantern' -> crate,lantern; never for --onto, where 'move hat --onto middle
+        top' means its top face in a snowman of bottom, middle and top). -> (the value, index of its last token)."""
+        if val.strip().lower() in ARTICLES and val.strip().lower() not in names_low and free(i + 1):
+            val, i = tokens[i + 1], i + 1
+        if not a.many:
+            return val, i
+        parts = [val]
+        while free(i + 1):
+            nxt = tokens[i + 1].strip()
+            names = nxt.rstrip(",").lower() in names_low
+            listed = names or any(s in nxt for s in ("*", "?", ".."))
+            if not ((parts[-1].rstrip().endswith(",") and listed) or (a.type == "obj" and names)):
+                break
+            parts.append(nxt)
+            i += 1
+        if len(parts) > 1:
+            val = ",".join(p.strip().strip(",") for p in parts if p.strip().strip(","))
+        return val, i
+
+    def typed_option(b: Arg) -> bool:
+        """b is typed as an option somewhere in the line (--color red, color=red)."""
+        own = _key(b.name)
+        for t in tokens:
+            body = t[2:] if t.startswith("--") else (t if "=" in t and not t.startswith("=") else "")
+            if body and _key(body.split("=", 1)[0]) == own:
+                return True
+        return False
+
+    def word_after(a: Arg, val: Any, i: int, shown: str = "") -> Tuple[Any, int]:
+        """Arg.word_to: the words right after a bool flag (or its =value) that plainly are a value of the arg it
+        names, when that arg is not set: set there, with a note ('--glow hotpink', '--glow hot pink',
+        '--glow=hotpink' -> --color hotpink); words in capitals are display text. -> (the flag's value, the index
+        of its last token)."""
+        b = by_key.get(_key(a.word_to))
+        if b is None or b.name in kwargs or typed_option(b):
+            return val, i
+
+        def fits(words: Sequence[str]) -> Optional[str]:
+            words = [str(w).strip() for w in words if str(w).strip()]
+            if not words or any(w.isupper() for w in words) or (len(words) == 1 and words[0].lower() in FLAG_WORDS):
+                return None
+            if len(words) == 1:
+                return words[0] if _fits_exactly(b, words[0]) else None
+            if (b.type == "color" or "color" in b.name) and all(w.isalpha() for w in words):
+                k = color_key("".join(words))           # ('hot pink': one colour)
+                return k if k in NAMED_COLORS else None
+            return None
+
+        def take(got: str, typed: str) -> None:
+            kwargs[b.name] = _convert(b, got, scene, notes)
+            given.add(b.name)
+            notes.append(f"read '{typed}' after {shown or '--' + a.name} as --{b.name} {got}")
+
+        if isinstance(val, str):                      # '--glow=hotpink'
+            got = fits(val.split())
+            if got is None:
+                return val, i
+            take(got, val.strip())
+            return True, i
+        if val is not True:
+            return val, i
+        for n in (3, 2, 1):                           # '--glow hot pink'
+            words = tokens[i + 1:i + 1 + n]
+            if len(words) == n and all(free(j) for j in range(i + 1, i + 1 + n)):
+                got = fits(words)
+                if got is not None:
+                    take(got, " ".join(words))
+                    return True, i + n
+        return val, i
+
     # ---- options (--k v, --k=v, k=v) and the positional tokens
+    objects_end: Optional[int] = None            # the last token of a value that names objects (--onto head)
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -1102,10 +1719,16 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
             break
         key = None
         val: Any = None
+        read: Optional[Arg] = None                    # the arg an OPTION_READS key is read as ('--look-at': aim)
+        lab = ""                                      # (that key as typed, for the note)
         if tok.startswith("--") and len(tok) > 2:
             body = tok[2:]
             if "=" in body:
                 key, val = body.split("=", 1)
+                if _key(key) not in by_key:
+                    read, lab = read_as(key), f"--{key}"
+                    if read is None:
+                        raise unknown(key)
             else:
                 key = body
                 a = by_key.get(_key(key))
@@ -1116,7 +1739,10 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
                         given.add(neg.name)
                         i += 1
                         continue
-                    raise unknown(key)
+                    a = read = read_as(key)
+                    lab = f"--{key}"
+                    if a is None:
+                        raise unknown(key)
                 nxt = tokens[i + 1] if i + 1 < len(tokens) else None
                 if a.type == "bool":
                     if nxt is not None and nxt.strip().lower() in FLAG_WORDS:   # --transparent yes
@@ -1135,16 +1761,53 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
                     raise C3DError(f"--{key} needs a value. usage: {cmd.usage()}")
         elif "=" in tok and not tok.startswith("=") and _key(tok.split("=", 1)[0]) in by_key:
             key, val = tok.split("=", 1)
+        elif "=" in tok and not tok.startswith("=") and read_as(tok.split("=", 1)[0]) is not None \
+                and plainly(read_as(tok.split("=", 1)[0]), tok.split("=", 1)[1]):     # 'look_at=ball'
+            key, val = tok.split("=", 1)
+            read, lab = read_as(key), key
         if key is not None:
-            a = by_key.get(_key(key))
+            a = read or by_key.get(_key(key))
             if a is None:
                 raise unknown(key)
+            if (a.type == "obj" or a.many) and isinstance(val, str):    # '--onto the table', '--obj crate lantern'
+                val, i = object_value(a, val, i)
+            if a.accepts is not None and isinstance(val, str) and val.strip().lower() in ARTICLES + ("its",) \
+                    and not _accepts(a, val) and free(i + 1) and _accepts(a, tokens[i + 1]):
+                val, i = tokens[i + 1], i + 1             # '--side the front': front
+            if a.accepts is not None and isinstance(val, str) and free(i + 1) and \
+                    tokens[i + 1].strip().lower() in ("side", "face") and _accepts(a, f"{val} {tokens[i + 1]}"):
+                val, i = f"{val} {tokens[i + 1]}", i + 1  # '--side front side', '--side front face': front
+            if a.type == "bool" and a.word_to:            # '--glow hotpink': the colour
+                val, i = word_after(a, val, i, lab)
+            if a.numbers > 1 and isinstance(val, str):    # '--size 4 4 0.1', 'size=4 4 0.1'
+                run: List[str] = []
+                for t in tokens[i + 1:]:
+                    if t.startswith("--") or ("=" in t and not t.startswith("=")):
+                        break
+                    run.append(t)
+                got, used = _gather_numbers(val, run, a.numbers)
+                if got is not None:
+                    val, i = got, i + used
             if i + 1 < len(tokens):                       # '--size 50 cm'
                 joined = _with_unit(a, val, tokens[i + 1])
                 if joined is not None:
                     val = joined
                     i += 1
-            put(a, val)
+            if a.flag and (a.type == "obj" or a.many):    # (words after it may be another flag's: to_flag)
+                objects_end = i if objects_end is None else max(objects_end, i)
+            if read is None:
+                put(a, val)
+            elif skip is not None and not a.flag and _key(key) in skip:     # (read again: left out, kept)
+                skip[_key(key)] = (a, val)
+            else:
+                try:
+                    put(a, val, shown=lab)
+                except C3DError:                          # a value it does not take: not read after all
+                    raise unknown(key) from None
+                if a.name in kwargs:                      # (not when put gave the word to another flag)
+                    notes.append(f"read {lab} as --{a.name}")
+                    if into is not None and not a.flag:   # (a positional: the line may type it as a word too)
+                        into.append(key)
         else:
             ptoks.append((i, tok))
         i += 1
@@ -1153,6 +1816,7 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
     pos_args = [a for a in cmd.args if not a.flag and a.name not in kwargs]
     filled: Set[str] = set()
     obj_miss: List[Tuple[Arg, str]] = []
+    near: Set[str] = set()                     # choice positionals read as a near word (a note), not typed exactly
 
     def unfilled(after: Optional[Arg] = None) -> Optional[Arg]:
         start = 0 if after is None else pos_args.index(after) + 1
@@ -1184,8 +1848,9 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
     def article_before(a: Arg, nxt: str) -> bool:
         """'the'/'a' in slot a is only a word before its value: the next word is an object (obj slot), an exact
         choice of the slot, or the word for a needed name or file (not a number: 'add cube a 1' names it 'a')."""
-        if a.type == "obj":
-            return nxt.lower() in names_low or nxt.lower() in ALL_WORDS
+        if a.type == "obj":                   # (or a list, range or wildcard of objects: 'color the post1, post2 red')
+            return nxt.lower() in names_low or nxt.lower() in ALL_WORDS or (
+                _takes_all(a) and scene is not None and bool(_objects_named(scene, nxt)))
         if a.type == "choice":
             return _exact_choice(a, nxt) is not None
         if a.type in ("str", "path"):         # (or an object's name: 'export the box for mixxer')
@@ -1203,9 +1868,9 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
         value follows ('size 2'), or is an exact choice of one choice option ('radial')."""
         tok = ptoks[pi][1]
         k = _key(tok)
-        b = by_key.get(k)
+        b = by_word.get(k)
         if b is None and k.startswith("no_"):
-            b = by_key.get(k[3:])
+            b = by_word.get(k[3:])
             if b is None or b.type != "bool":
                 b = None
         if b is not None and b.name not in kwargs:
@@ -1218,9 +1883,9 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
     def bool_word(tok: str) -> bool:
         """tok names a bool option not set yet ('keep-edges' -> on, 'no-merge' -> off): set it."""
         k = _key(tok)
-        b, value = by_key.get(k), True
+        b, value = by_word.get(k), True
         if b is None and k.startswith("no_"):
-            b, value = by_key.get(k[3:]), False
+            b, value = by_word.get(k[3:]), False
         if b is None or b.type != "bool" or b.name in kwargs:
             return False
         kwargs[b.name] = value
@@ -1244,10 +1909,10 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
     def route(pi: int, cur: Optional[Arg], to_flags: bool = True) -> int:
         """A token that does not fit where it stands: find where it does. -> tokens used (0 = none)."""
         idx, tok = ptoks[pi]
-        b = by_key.get(_key(tok))
+        b = by_word.get(_key(tok))
         if b is not None and b.type == "bool" and b.name not in kwargs:           # 'subdivide rock 2 smooth'
             return set_bool(b, True, pi, cur)
-        neg = by_key.get(_key(tok)[3:]) if b is None and _key(tok).startswith("no_") else None
+        neg = by_word.get(_key(tok)[3:]) if b is None and _key(tok).startswith("no_") else None
         if neg is not None and neg.type == "bool" and neg.name not in kwargs:     # 'mirror rock x no-merge'
             return set_bool(neg, False, pi, cur)
         if b is not None and b.type != "bool" and b.name not in kwargs and b.name not in filled \
@@ -1279,9 +1944,9 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
                     and _exact_choice(b2, tok) is not None and _exact_choice(b2, tok) == kwargs[b2.name]:
                 return 1
             if b2.type == "choice" and b2.name in filled and b2.name in kwargs and _modifier(b2, tok) \
-                    and kwargs[b2.name] is not None:                  # 'material ball chrome shiny'
-                notes.append(f"read '{kwargs[b2.name]} {tok}' as {kwargs[b2.name]}")
-                return 1
+                    and kwargs[b2.name] is not None and b2.name not in near:     # 'material ball chrome shiny'
+                notes.append(f"read '{kwargs[b2.name]} {tok}' as {kwargs[b2.name]}")    # (only a choice typed as one:
+                return 1                                                     # 'car' read as glass + paint is no look)
         return 0
 
     def glue_fits(a: Arg, tok: str) -> bool:
@@ -1303,9 +1968,50 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
         assign(nxt, right, idx)
         return 1
 
+    def listed_apart(pi: int) -> str:
+        """For a word left over: object names typed after the value of a flag that takes a list (Arg.many) without
+        commas ('add cube rail 2.6 --onto post post_6') -> "a list takes commas: <the line with post,post_6>. "."""
+        idx = ptoks[pi][0]
+        run = []
+        for j in range(pi, len(ptoks)):
+            if ptoks[j][0] != idx + (j - pi) or not (ptoks[j][1].lower() in names_low or (
+                    scene is not None and _objects_named(scene, ptoks[j][1]))):     # (a range too: post_2..post_6)
+                break
+            run.append(ptoks[j][1])
+        if not run or idx < 1:
+            return ""
+        before = tokens[idx - 1]
+        flag = next((b for b in cmd.args if b.many and b.flag and (
+            (idx >= 2 and _key(tokens[idx - 2]) == _key(f"--{b.name}") and not before.startswith("--"))
+            or ("=" in before and _key(before.split("=", 1)[0].lstrip("-")) == _key(b.name)))), None)
+        if flag is None:
+            return ""
+        line = [cmd.name] + [shlex.quote(t) for t in tokens[:idx - 1]] + \
+            [shlex.quote(",".join([before] + run))] + [shlex.quote(t) for t in tokens[idx + len(run):]]
+        return f"a list takes commas: {' '.join(line)}. "
+
+    def to_flag(pi: int) -> int:
+        """Words typed after a value that names objects (add's --onto head): up to three typed together that one flag
+        not set yet plainly takes (its accepts test: --side's 'front', 'the front', 'front side'; --color's 'dark
+        blue') go to it, never to a slot before it: 'add cone --onto head front' -> --side front, as move reads 'move
+        nose --onto head front'; a face word typed before --onto stays a name. -> tokens used (0 = none)."""
+        for n in (3, 2, 1):
+            run = ptoks[pi:pi + n]
+            if len(run) == n and all(run[j][0] == run[0][0] + j for j in range(n)):
+                hit = accepts_flag(" ".join(t for _, t in run))
+                if hit is not None:
+                    put(hit, " ".join(t for _, t in run))
+                    return n
+        return 0
+
     pi = 0
     while pi < len(ptoks):
         idx, tok = ptoks[pi]
+        if objects_end is not None and idx > objects_end:     # 'add cone --onto head front': --side front
+            used = to_flag(pi)
+            if used:
+                pi += used
+                continue
         a = unfilled()
         if a is None:                                                             # more words than positionals
             used = route(pi, None)
@@ -1313,12 +2019,24 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
                 pi += used
                 continue
             extra = " ".join(t for _, t in ptoks[pi:])
-            raise fail(f"{cmd.name}: unexpected '{extra}'. usage: {cmd.usage()}")
+            raise fail(f"{cmd.name}: unexpected '{extra}'. " + listed_apart(pi) + f"usage: {cmd.usage()}")
         if tok.strip().lower() in ARTICLES and pi + 1 < len(ptoks) and tok.strip().lower() not in names_low \
                 and _exact_choice(a, tok) is None and choice_flag(tok) is None \
                 and article_before(a, ptoks[pi + 1][1]):          # 'color the rock red', 'add a cube'
             del ptoks[pi]
             continue
+        if a.type == "obj" and scene is not None and _takes_all(a) and tok.rstrip().endswith(","):
+            # 'color post1, post2 white': a list typed with a space after each comma is one list, as --onto reads
+            # it ('--onto leg, leg_2'): the words right after a trailing comma that name objects join it
+            j = pi
+            while j + 1 < len(ptoks) and ptoks[j + 1][0] == ptoks[j][0] + 1 and ptoks[j][1].rstrip().endswith(","):
+                nxt = ptoks[j + 1][1].strip()
+                if not (nxt.rstrip(",").lower() in names_low or any(s in nxt for s in ("*", "?", ".."))):
+                    break
+                j += 1
+            if j > pi:
+                tok = ",".join(t.strip().strip(",") for _, t in ptoks[pi:j + 1] if t.strip().strip(","))
+                ptoks[pi:j + 1] = [(idx, tok)]
         if a.type == "obj" and scene is not None:
             low = tok.lower()
             if low in PRONOUNS and low not in names_low:          # 'color it red': the one object that fits
@@ -1335,7 +2053,9 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
                 shown = ", ".join(o.name for o in fitting[:10]) + (" ..." if len(fitting) > 10 else "")
                 raise C3DError(f"{cmd.name}: '{tok}' is not an object name. say which object: {shown}. "
                                f"like: {line}")
-            if low not in names_low and low not in ALL_WORDS:
+            if low not in names_low and low not in ALL_WORDS and not (_takes_all(a) and _objects_named(scene, tok)):
+                # (a list, range or wildcard of objects in a slot that takes 'all' is objects too: parse_ex hands
+                # it over as a Group)
                 fitting = [o for o in scene.objects.values() if not a.kinds or o.kind in a.kinds]
                 nxt = unfilled(after=a)
                 rest_pos = [b for b in pos_args[pos_args.index(a) + 1:] if b.name not in filled]
@@ -1407,6 +2127,13 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
             pi += 1
             continue
         if a.type == "choice":
+            if pi + 1 < len(ptoks) and ptoks[pi + 1][0] == idx + 1:          # two words typed together naming one
+                pair = next((w for w in (f"{tok} {ptoks[pi + 1][1]}", f"{tok}-{ptoks[pi + 1][1]}")   # choice:
+                             if _exact_choice(a, w) is not None), None)       # 'car paint', 'clear coat' (glossy)
+                if pair is not None:
+                    assign(a, pair, idx)
+                    pi += 2
+                    continue
             if _modifier(a, tok) and pi + 1 < len(ptoks) and not _modifier(a, ptoks[pi + 1][1]) \
                     and _exact_choice(a, ptoks[pi + 1][1]) is not None:     # 'shiny chrome': chrome
                 notes.append(f"read '{tok} {ptoks[pi + 1][1]}' as {_exact_choice(a, ptoks[pi + 1][1])}")
@@ -1424,15 +2151,48 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
             if later is not None:    # 'light key spot': this slot's word comes later; it goes first
                 ptoks.insert(pi, ptoks.pop(later))
                 continue
+            other = next((b for b in cmd.args if b is not a and _exact_choice(b, tok) is not None), None)
+            # a near word of this choice is never another arg's own word ('cut rock bottom 0.5 x' is no keep), an
+            # object's name, a list, range or wildcard of objects, a file name or the name of a file objects came
+            # from ('export x.glb --obj crate lantern' wrote the crate alone, for 'blender'; 'web.glb' is no 'web')
+            one = tok.strip().lower() in names_low
+            named = one or (scene is not None and bool(_objects_named(scene, tok)))
+            near_ok = other is None and not named and not _file_like(tok) and \
+                not (scene is not None and scene.from_file(tok))
             try:
-                val = _choice(a, tok, notes)
+                val = _choice(a, tok, notes, fuzzy=near_ok)
             except C3DError as e:
-                raise fail(str(e))
+                if other is not None:
+                    raise fail(_word_of_another(cmd, a, other, tok, kwargs, given, e))
+                # objects where export's target goes: the second reading takes them as --obj (_objects_to_flag); if
+                # it fails too, the line with every object word in --obj when that line reads, else where they go
+                moved = _objects_to_flag(cmd, tokens, scene) if named else None
+                if moved is None:
+                    raise fail(str(e))
+                try:
+                    _parse_once(cmd, moved[0], scene)
+                    say = " ".join([cmd.name] + [shlex.quote(t) for t in moved[0]])
+                except C3DError:
+                    say = f"objects go after --obj, like --obj {shlex.quote(moved[1])}"
+                raise fail(f"{e}. '{tok}' {'is an object' if one else 'names objects'}: {say}")
             filled.add(a.name)
             kwargs[a.name] = val
             given.add(a.name)
+            near.add(a.name)
             pi += 1
             continue
+        if a.numbers > 1:                    # 'add cube post 0.1 1': numbers typed apart, one value
+            apart = []
+            for j in range(pi + 1, len(ptoks)):
+                if ptoks[j][0] != ptoks[j - 1][0] + 1:      # (only words typed right after it)
+                    break
+                apart.append(ptoks[j][1])
+            got, used = _gather_numbers(tok, apart, a.numbers)
+            if got is not None:
+                filled.add(a.name)
+                put(a, got)
+                pi += 1 + used
+                continue
         try:
             assign(a, tok, idx)
         except C3DError as e:
@@ -1452,6 +2212,11 @@ def _parse_once(cmd: Command, tokens: List[str], scene: Optional[Scene]
                     if len(fitting) == 1:
                         kwargs[a.name] = fitting[0].name
                         continue
+                    if not obj_miss:         # none fits, or several: say so, with the line to type
+                        raise _missing_object(cmd, a, kwargs, given, scene)
+                own = cmd.missing(a.name, kwargs, frozenset(given)) if cmd.missing is not None else None
+                if own:                      # (the command's own words: rotate's 'give the turn too')
+                    raise fail(own)
                 like = _filled_line(cmd, a, kwargs, given)
                 raise fail(f"{cmd.name}: missing <{a.name}> ({a.help}). "
                            + (f"like: {like}. " if like else "") + f"usage: {cmd.usage()}"
@@ -1562,6 +2327,8 @@ def _json_type(a: Arg) -> Dict[str, Any]:
 def tool_schema(cmd: Command) -> Dict[str, Any]:
     props, req = {}, []
     for a in cmd.args:
+        if a.hidden:                                     # (read when typed, never offered)
+            continue
         p = _json_type(a)
         desc = a.help
         if not a.required and a.default is not None and not _placeholder(a):
@@ -1586,7 +2353,7 @@ def sheet_line(c: Command, max_width: int = 100) -> str:
     never cut inside a word: an over-long line first shows trailing optional positionals as '..', then
     loses the summary's example (after its last ': '), then summary words from the end."""
     pos = [a for a in c.args if not a.flag]
-    more = len(pos) < len(c.args)
+    more = any(a.flag and not a.hidden for a in c.args)
 
     def build(n_pos: int, summary: str) -> str:
         head = " " + " ".join([c.name] + [a.usage() for a in pos[:n_pos]])
@@ -1619,7 +2386,7 @@ def cheat_sheet(max_width: int = 100) -> str:
     for c in ordered_commands():
         if c.group == "help":
             setup.append(" ".join([c.name] + [a.usage() for a in c.args if not a.flag])
-                         + (" .." if any(a.flag for a in c.args) else ""))
+                         + (" .." if any(a.flag and not a.hidden for a in c.args) else ""))
             continue
         if c.group != group:
             group = c.group

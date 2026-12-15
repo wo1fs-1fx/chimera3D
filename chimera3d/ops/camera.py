@@ -1,6 +1,8 @@
 """Camera commands.
 
-    camera [name] [--at x,y,z] [--aim obj] [--lens 35]     add or edit a still camera (default: front-right, above)
+    camera [name] [--at x,y,z] [--aim obj|x,y,z] [--lens 35]   add or edit a still camera (default: front-right,
+                                                           above); --aim takes an object or a point (0,0,0.3 or
+                                                           0 0 0.3)
     cammove <preset> [--target all] [--bpm 120] [--bars 8] [--seconds auto] [--energy 1] [--mirror] [--seed 0]
             [--song file.wav] [--punch] [--offset 0] [--camera active]
             (near misses are read with a note: 'cammove slingshot rock 128 8', 'cammove half bar cuts')
@@ -28,7 +30,7 @@ from .. import __version__, config
 from ..cameras import presets as P
 from ..cameras import timing as TM
 from ..io import convert as cv
-from ..registry import Arg, C3DError, Result, command
+from ..registry import Arg, C3DError, Result, command, number
 from ..scene import Camera, Obj, Scene, fmt_num, look_at_matrix3, matrix3_to_euler, quat_to_matrix3
 
 RESERVED = ("MX_", "MX ", "L_", "CAM_", "FX_", "AUDIO_CTRL")       # Mixxer reuses datablocks with these names
@@ -51,12 +53,12 @@ SONG_UNSET, SECONDS_UNSET, CAMERA_UNSET = _Shown("file.wav"), _Shown("auto"), _S
 LENS_DEFAULT, BPM_DEFAULT, BARS_DEFAULT, OFFSET_DEFAULT = _Default(35), _Default(120), _Default(8), _Default(0)
 
 
-def _unset(v, shown, scene: Optional[Scene] = None) -> bool:
-    """Not given: the default itself, nothing, or its usage text typed back ('obj', 'x,y,z') when no object has
-    that name."""
+def _unset(v, shown, scene: Optional[Scene] = None, label: str = "") -> bool:
+    """Not given: the default itself, nothing, or its usage text typed back ('obj', 'x,y,z', label: 'obj|x,y,z')
+    when no object has that name."""
     if v is None or v is shown:
         return True
-    if isinstance(v, str) and v.strip().lower() in (str(shown), "", "none", "auto"):
+    if isinstance(v, str) and v.strip().lower() in (str(shown), label, "", "none", "auto"):
         return scene is None or _find(scene, v.strip()) is None
     return False
 
@@ -193,8 +195,40 @@ def _all_word(scene: Scene, text) -> bool:
     return t.lower() in ALL_WORDS and _find(scene, t) is None
 
 
+def _point(scene: Scene, text) -> Optional[np.ndarray]:
+    """--aim given as a point x,y,z ('0,0,0.3', '[0, 0, 0.3]'), when no object has that name: its 3 numbers."""
+    t = str(text or "").strip()
+    if _find(scene, t) is not None:
+        return None
+    parts = [p for p in re.split(r"[,;\s]+", t.strip("()[]{}")) if p]
+    if len(parts) != 3:
+        return None
+    try:
+        v = np.array([number(p, "float") for p in parts], dtype=np.float64)
+    except (ValueError, OverflowError):
+        return None
+    return v if np.isfinite(v).all() else None
+
+
 def _off_point(eye: np.ndarray) -> str:
     return _v3(eye + np.array([0.0, -5.0, 1.0]))
+
+
+def inside_note(scene: Scene, cam: Obj) -> Optional[str]:
+    """A camera whose point is inside a part's box: 'Camera is inside product (z 0..0.6). to frame it from outside:
+    camera --at 0.97,-1.38,0.82 --aim product' (the view a camera aimed at it gets; the line names the camera unless
+    it is the one renders use, which 'camera' edits, and then keeps the render camera as it is: --keep-active). None
+    when it is outside every box."""
+    from .light import box_around, z_span
+    hit = box_around(scene, scene.world_matrix(cam)[:3, 3])
+    if hit is None or cam.data is None:
+        return None
+    x, lo, hi = hit
+    eye, _aim, _box = P.default_view(scene, x.name, cam.data.lens_mm)
+    active = _active_camera(scene) is cam
+    return (f"{cam.name} is inside {x.name} ({z_span(lo, hi)}). to frame it from outside: camera"
+            f"{'' if active else ' ' + shlex.quote(cam.name)} --at {_v3(eye)} --aim {shlex.quote(x.name)}"
+            f"{'' if active else ' --keep-active'}")
 
 
 # ------------------------------------------------------------------------------------------------ camera
@@ -202,8 +236,8 @@ def _off_point(eye: np.ndarray) -> str:
          args=[Arg("name", "str", "camera to add or edit (an object's name: aim at it)", default=None),
                Arg("at", "vec3", "camera position in metres, or leave out to frame it", default=AT_UNSET,
                    flag=True),
-               Arg("aim", "obj", "object to point at, or all; leave out for everything", default=AIM_UNSET,
-                   flag=True),
+               Arg("aim", "obj", "object to point at, all, or a point x,y,z; leave out for everything",
+                   default=AIM_UNSET, flag=True, show="obj|x,y,z", numbers=3),     # ('--aim 0 0 0.3': a point)
                Arg("lens", "float", "focal length mm: 18 wide, 35 normal, 85 tele", default=LENS_DEFAULT, flag=True,
                    unit="mm"),
                Arg("keep-active", "bool", "change it without making it the camera renders use", default=False,
@@ -212,9 +246,10 @@ def _off_point(eye: np.ndarray) -> str:
 def camera_cmd(scene: Scene, name=None, at=AT_UNSET, aim=AIM_UNSET, lens=LENS_DEFAULT, **kw):
     keep_active = bool(kw.get("keep-active", kw.get("keep_active", False)))
     notes: List[str] = []
-    aim_given = not _unset(aim, AIM_UNSET, scene)
+    aim_given = not _unset(aim, AIM_UNSET, scene, "obj|x,y,z")
     aim_name = None                                   # (None with aim_given: aim at everything)
-    if aim_given and not _all_word(scene, aim):
+    spot = _point(scene, aim) if aim_given else None  # --aim 0,0,0.3 (or 0 0 0.3): a point, not an object
+    if aim_given and spot is None and not _all_word(scene, aim):
         aim_name = scene.get(str(aim).strip()).name
     cam: Optional[Obj] = None
     name = str(name).strip() or None if name is not None else None
@@ -239,13 +274,13 @@ def camera_cmd(scene: Scene, name=None, at=AT_UNSET, aim=AIM_UNSET, lens=LENS_DE
         eye = np.asarray(at, dtype=np.float64)
         if not np.isfinite(eye).all():
             raise C3DError("camera: --at needs 3 numbers like 0,-6,2")
-        aim_pt = _aim_point(scene, aim_name)
+        aim_pt = spot if spot is not None else _aim_point(scene, aim_name)
         if float(np.linalg.norm(aim_pt - eye)) < 1e-6:
             raise C3DError(f"camera: --at {_v3(eye)} is the point it would aim at. Give another --at, like "
                            f"{_off_point(eye)}")
     elif aim_given and not created:
         eye = np.asarray(scene.world_matrix(cam)[:3, 3], dtype=np.float64)
-        aim_pt = _aim_point(scene, aim_name)
+        aim_pt = spot if spot is not None else _aim_point(scene, aim_name)
         if float(np.linalg.norm(aim_pt - eye)) < 1e-6:
             raise C3DError(f"camera: {cam.name} sits on the point it would aim at. Move it first: camera --at "
                            f"{_off_point(eye)}")
@@ -264,12 +299,17 @@ def camera_cmd(scene: Scene, name=None, at=AT_UNSET, aim=AIM_UNSET, lens=LENS_DE
         _place(scene, cam, eye, aim_pt)
     elif created or not lens_given:
         eye, aim_pt, box = P.default_view(scene, aim_name, cam.data.lens_mm)
+        if spot is not None and float(np.linalg.norm(spot - eye)) > 1e-6:
+            aim_pt = spot                             # (framed as usual, turned to the point)
         _place(scene, cam, eye, aim_pt)
         if box.note:
             notes.append(box.note)
     else:
         eye = np.asarray(scene.world_matrix(cam)[:3, 3], dtype=np.float64)
         aim_pt = None
+    if aim_pt is not None:                            # (what it looks at, so a move keeps it aimed: move_cmd)
+        cam.meta["aim"] = aim_name if aim_name is not None and spot is None else [float(v) for v in aim_pt]
+        cam.meta["aim_at"] = [float(v) for v in aim_pt]
     if not keep_active:                               # (--keep-active: the camera renders use stays as it was)
         scene.active_camera = cam.name
     elif created and had_camera:                      # (adding it made it the render camera when none was set)
@@ -278,9 +318,13 @@ def camera_cmd(scene: Scene, name=None, at=AT_UNSET, aim=AIM_UNSET, lens=LENS_DE
     msg = f"camera {cam.name} {what}: at {_v3(eye)}, {fmt_num(cam.data.lens_mm, 1)}mm"
     if aim_pt is not None:
         dist = float(np.linalg.norm(np.asarray(aim_pt) - eye))
-        msg += f", aiming at {aim_name or 'the scene'} ({fmt_num(dist)} m away)"
+        what_at = _v3(spot) if spot is not None and aim_pt is spot else aim_name or "the scene"
+        msg += f", aiming at {what_at} ({fmt_num(dist)} m away)"
     if cam.data.anim is not None:
         notes.append(f"it still has the {cam.data.anim.preset or 'camera'} move; camclear removes it")
+    inside = inside_note(scene, cam)
+    if inside:
+        notes.append(inside)
     lines = [msg] + (["  " + "; ".join(notes)] if notes else [])
     return Result("\n".join(lines), data={"camera": cam.name, "location": [float(v) for v in eye],
                                           "lens": float(cam.data.lens_mm), "created": created})

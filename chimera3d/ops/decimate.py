@@ -2,7 +2,8 @@
 
 Backends live in chimera3d/simplify.py (QEM edge collapse, grid clustering). On a points or
 splats object, decimate keeps an evenly spread share of the points instead (accepting the
-near-miss rather than failing).
+near-miss rather than failing). A rigged mesh keeps its skeleton (its vertices keep their
+sources' bone rows: simplify keep_source), and the answer says so.
 """
 from __future__ import annotations
 
@@ -11,9 +12,11 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 
+from .. import rig
 from .. import simplify as S
 from ..registry import Arg, C3DError, Result, command
 from ..scene import Mesh, Obj, Scene
+from .transform import all_word
 from .points import (_big, _lines, _mesh_keep_faces, _n, _pct, amount_text, downsample_object, read_amount,
                      stratified_indices)
 
@@ -187,7 +190,7 @@ def decimate_cmd(scene: Scene, obj, amount, mode="collapse", each=False, given=f
     keep_edges = bool(kw.get("keep-edges", kw.get("keep_edges", False)))
     fallback = "mode" not in given           # a --mode typed out is kept to; the default reaches its target
     objs = scene.select(obj, ("mesh", "points", "splats"))
-    who = objs[0].name if len(objs) == 1 else "all"
+    who = objs[0].name if len(objs) == 1 else all_word(obj)
     amount = amount_text(scene, amount, "amount", f"decimate {who} 0.3",
                          ("mesh", "points", "splats"), _SHARE_HINT)
     val, share = read_share_or_count(amount, "amount", f"decimate {who}")   # checked before touching anything
@@ -221,8 +224,8 @@ def decimate_cmd(scene: Scene, obj, amount, mode="collapse", each=False, given=f
                 continue
             target = targets.get(o.name) or _amount_target(amount, n)
             info = _decimate_mesh(o, target, mode, keep_edges, fallback=fallback)
-            lines.append(_mesh_line(o, info, target, mode))
             b, a = int(info["before"]), int(info["after"])
+            lines.append(_mesh_line(o, info, target, mode) + (rig.kept_tail(scene, o) if a != b else ""))
             word_all.add("tris")
         else:
             n = o.data.n_points if o.kind == "points" else o.data.n_splats
@@ -268,7 +271,7 @@ def lowpoly_budget(longest_side_m: float, preset: str = "low") -> int:
          example="lowpoly rock --preset mid")
 def lowpoly_cmd(scene: Scene, obj, tris=None, preset="low"):
     objs = scene.select(obj, ("mesh",))
-    who = objs[0].name if len(objs) == 1 else "all"
+    who = objs[0].name if len(objs) == 1 else all_word(obj)
     word = str(tris).strip().lower() if tris is not None else None
     if word in AUTO_WORDS:
         tris = None                        # 'auto' is the budget from size and preset (recipe lowpoly's tris=auto)
@@ -309,6 +312,7 @@ def lowpoly_cmd(scene: Scene, obj, tris=None, preset="low"):
                          f"so the rest was clustered")
             elif a > budget * 1.02 + 2:
                 line += f". stopped above {budget:,} (locked parts); try: decimate {o.name} {budget} --mode cluster"
+            line += rig.kept_tail(scene, o)
         elif budget < n:
             line = (f"lowpoly {o.name}: {n:,} tris, could not reduce (loose, locked or non-manifold parts); "
                     f"flat shading on. Try: decimate {o.name} {budget} --mode cluster")

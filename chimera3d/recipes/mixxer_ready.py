@@ -5,6 +5,7 @@
 # param: out=auto  folder for the files (auto = the out folder)
 # param: draco=no|yes  yes: a Draco-compressed Mixxer mesh (smaller; Blender must be on this computer)
 # example: recipe mixxer-ready rock.glb
+# writes: Mixxer's own file names, like <name>__mesh.glb
 """mixxer-ready: what docs/research/mixxer-ingest.md asks of a "Your Object" model.
 
 clean, weld, normals (meshes) -> decimate under the vertex budget -> centre on x/y -> bottom on the
@@ -57,7 +58,7 @@ def run(r, p):
             raise C3DError(f"recipe mixxer-ready: {o} still has {obj.data.n_verts:,} verts after 3 decimate "
                            f"passes. try: decimate {o} 0.3, then recipe mixxer-ready {o}")
     r.run(f"center {q(o)} xy")
-    r.run(f"ground {q(o)}")
+    r.run(f"ground {q(o)} --force")             # on z=0 even when it rested on another object
     r.run(f"fit {q(o)} {q(p['size'])}")
     out = r.out_dir()
     r.run(f"export {q(out)} mixxer --obj {q(o)}" + (" --draco" if p.get("draco") == "yes" else ""))

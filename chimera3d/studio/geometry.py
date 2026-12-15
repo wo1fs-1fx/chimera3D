@@ -206,6 +206,9 @@ def summary(scene: Scene, prints: Dict[str, str]) -> Dict[str, Any]:
             item["camera"]["fov_deg"] = o.data.fov_deg()
             item["camera"]["frames"] = o.data.anim.n_frames if o.data.anim is not None else 0
             item["camera"]["preset"] = o.data.anim.preset if o.data.anim is not None else ""
+        in_file = o.meta.get("name_in_file") if isinstance(o.meta, dict) else None
+        if isinstance(in_file, str) and in_file:
+            item["name_in_file"] = in_file           # (a written glTF's name for it: a page may select by it)
         text = o.meta.get("text") if isinstance(o.meta, dict) else None
         if isinstance(text, dict):
             item["text"] = {k: _jsonable_small(text[k]) for k in ("words", "font", "font_label", "size", "depth",
@@ -296,7 +299,8 @@ def choices() -> Dict[str, Any]:
 
 
 def _own_color_presets() -> List[str]:
-    """The looks that bring their own colour (they turn a mesh's vertex colours off)."""
+    """The looks that bring their own colour (they replace a mesh's image texture and turn its vertex colours off;
+    the page asks first)."""
     try:
         from ..ops.material import PRESETS
     except ImportError:

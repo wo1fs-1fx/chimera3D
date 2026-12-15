@@ -1,8 +1,10 @@
 """Tests for chimera3d/words.py (plain words -> canonical command lines) and the ask command's dry run."""
 import json
 import os
+import re
 import shlex
 
+import numpy as np
 import pytest
 
 from chimera3d import run, words as W
@@ -759,3 +761,1785 @@ def test_splats_default_to_spz_in_head_runs_and_ply_when_asked(tmp_path):
     assert lines[-1] == f"export {out}/cat__splat.ply --obj cat"
     lines = dry(tmp_path, "", "gaussian splats", f"--image {shlex.quote(img)} --out {shlex.quote(out)}")
     assert lines[-1] == f"export {out}/cat__splat.spz --obj cat"
+
+
+# ---------------------------------------------------------------------------------------------- bench R5: textures
+# A colour replaces a model's image texture (color, material with a colour, gold, chrome). Words that keep the texture
+# give the lines --keep-texture (the colour tints it); words that take it off are 'texture <obj> none', never a delete.
+CRATE = "add cube crate 1"
+CRATES = "add cube crate 1; add cube barrel 1 --at 2,0,0"
+
+TEXTURE_PHRASES = [
+    (CRATE, "make the crate glossy red, keep its texture", ["material crate glossy red --keep-texture"]),
+    (CRATE, "make the crate red but keep its texture", ["color crate red --keep-texture"]),
+    (CRATE, "paint it blue and keep the texture", ["color crate blue --keep-texture"]),
+    (CRATE, "make it gold, keeping its size and its texture", ["color crate gold --keep-texture"]),
+    (CRATE, "make it shiny red, the texture stays", ["material crate glossy red --keep-texture"]),
+    (CRATE, "remove the texture from the crate", ["texture crate none"]),
+    (CRATE, "take the texture off", ["texture crate none"]),
+    (CRATE, "take off the crate's texture", ["texture crate none"]),
+    (CRATE, "make it glossy, no textures", ["material crate glossy", "texture crate none"]),   # a look keeps it
+    (CRATE, "make it red with no textures", ["color crate red"]),               # the colour takes it off already
+    (CRATE, "keep the size but remove the texture", ["texture crate none"]),
+    (CRATE, "make it red, don't keep the texture", ["color crate red"]),         # (not kept: the colour replaces it)
+    (CRATE, "make it glossy, don't keep the texture", ["material crate glossy", "texture crate none"]),
+    (CRATE, "glossy red car paint", ["material crate glossy red"]),
+    (CRATES, "remove the textures", ["texture all none"]),
+    (CRATES, "remove the barrel", ["delete barrel"]),                           # (an object is still deleted)
+    # a 'not' in front of taking it off keeps it (a look alone keeps it by itself: no flag on its line)
+    (CRATE, "decimate it to 500 triangles, don't lose the texture", ["decimate crate 500"]),
+    (CRATE, "make it glossy but don't remove the texture", ["material crate glossy"]),
+    (CRATE, "make it glossy, do not remove its texture", ["material crate glossy"]),
+    (CRATE, "make it glossy and never strip the texture", ["material crate glossy"]),
+    (CRATE, "make it red but don't remove the texture", ["color crate red --keep-texture"]),
+    (CRATE, "make it red without removing the texture", ["color crate red --keep-texture"]),
+    (CRATE, "make it red but don't touch the texture", ["color crate red --keep-texture"]),
+    (CRATE, "make it red so it doesn't lose its texture", ["color crate red --keep-texture"]),
+    (CRATE, "make it red, the texture shouldn't change", ["color crate red --keep-texture"]),
+    (CRATE, "the texture should stay, make it red", ["color crate red --keep-texture"]),
+    # 'texture' that names something else takes nothing off (and 'remove' is no delete)
+    (CRATE, "decimate it to 2000 triangles and lose no texture detail", ["decimate crate 2000"]),
+    (CRATE, "export it as crate.glb without texture compression", ["export crate.glb"]),
+    (CRATE, "drop the texture resolution to 1024 and export it as crate.glb", ["export crate.glb"]),
+    (CRATE, "decimate it to 500 and remove the texture seams from the crate", ["decimate crate 500"]),
+    (CRATE, "remove the texture's seams and make it red", ["color crate red"]),
+    (CRATE, "make it glossy, no texture changes", ["material crate glossy"]),
+    (CRATE, "make it glossy, no textures at all", ["material crate glossy", "texture crate none"]),
+    (CRATE, "export it as crate.glb without textures", ["texture crate none", "export crate.glb"]),
+    (CRATE, "rotate it 90 degrees, take the texture off", ["rotate crate z 90", "texture crate none"]),
+    (CRATE, "turn off the textures", ["texture crate none"]),                  # (no turn, no hide of the object)
+    (CRATE, "hide the texture on the crate", ["texture crate none"]),
+    (CRATE, "hide the texture seams on the crate and make it red", ["color crate red"]),
+    (CRATES, "hide the barrel", ["hide barrel"]),
+    # a keep that does something else to the texture, or has a 'not' further back, is no keep
+    (CRATE, "keep its shape and replace its textures with glossy red paint", ["material crate glossy red"]),
+    (CRATE, "make it red, keep its size and swap the texture for red paint", ["color crate red", "color crate red"]),
+    (CRATE, "make it red, keep the size and change its texture to plain red", ["color crate red", "color crate red"]),
+    (CRATE, "make it red, I don't want to keep the texture", ["color crate red"]),
+    (CRATE, "make it red, we won't keep the texture", ["color crate red"]),
+    (CRATE, "make it red; you shouldn't keep the texture", ["color crate red"]),
+    (CRATE, "make it glossy, I don't want to keep the texture", ["material crate glossy", "texture crate none"]),
+    # the keep goes to the object it was said about ('their textures': every one)
+    (CRATES, "make the crate red but keep its texture, and paint the barrel blue",
+     ["color crate red --keep-texture", "color barrel blue"]),
+    (CRATES, "paint the barrel blue, make the crate red, keep the texture",
+     ["color barrel blue", "color crate red --keep-texture"]),
+    (CRATES, "keep the crate's texture and make it red, then paint the barrel blue",
+     ["color crate red --keep-texture", "color barrel blue"]),
+    (CRATES, "make the crate red and the barrel blue, keep their textures",
+     ["color crate red --keep-texture", "color barrel blue --keep-texture"]),
+]
+
+
+@pytest.mark.parametrize("setup,words,want", TEXTURE_PHRASES, ids=[p[1][:40] for p in TEXTURE_PHRASES])
+def test_texture_phrasings(tmp_path, setup, words, want):
+    assert dry(tmp_path, setup, words) == want
+
+
+def test_texture_words_are_read_not_skipped():
+    """'keep its texture' was a clause nobody understood, and 'remove the texture from the crate' deleted the crate."""
+    objs = [("crate", "mesh", False), ("barrel", "mesh", False)]
+    req = W.parse("make the crate glossy red, keep its texture", objs)
+    assert req.unknown == [] and req.notes == [] and req.intents[0].args.get("keep_texture") is True
+    req = W.parse("remove the texture from the crate", objs)
+    assert [i.op for i in req.intents] == ["texture"] and not req.notes and req.intents[0].target == "crate"
+    req = W.parse("make the crate red, keep the barrel as it is", objs)          # no texture named: no flag
+    assert not any(i.args.get("keep_texture") for i in req.intents)
+    req = W.parse("make it red but don't remove the texture", objs)               # (no 'did not use: don't')
+    assert req.unknown == [] and req.notes == [] and req.intents[0].args.get("keep_texture") is True
+
+
+def test_texture_words_about_something_else_delete_nothing(tmp_path):
+    """'remove the texture seams from the crate' deleted the crate before: now it is an edit ask cannot make."""
+    path = _scene(tmp_path, CRATE)
+    ok, res = run(f"ask {shlex.quote('remove the texture seams from the crate')} --dry", scene=path)
+    assert not ok and "no 3D edit found" in res[-1]["message"] and "delete" not in res[-1]["message"]
+
+
+@pytest.mark.parametrize("words,want", [
+    ("make the crate red but keep its texture", True), ("make it red, keeping its size and its texture", True),
+    ("make it red but don't lose the texture", True), ("the texture stays", True),
+    ("make it red, I don't want to keep the texture", False), ("make it red, don't keep the texture", False),
+    ("keep its shape and replace its texture with plain red", False), ("keep the size but remove the texture", False),
+    ("decimate it to 2000 triangles and lose no texture detail", False), ("make it red", False)])
+def test_keeps_texture_reads_a_not(words, want):
+    """The agent's keep-texture note reads the words through keeps_texture (the pattern alone reads no 'not')."""
+    assert W.keeps_texture(words) is want
+
+
+def test_ask_takes_a_texture_off_and_keeps_the_crate(c3d, tmp_path):
+    from PIL import Image
+    p = tmp_path / "wood.png"
+    Image.new("RGB", (8, 8), (150, 90, 40)).save(p)
+    ok, res = c3d(f'add cube crate 1; texture crate "{p}"; ask "remove the texture from the crate"')
+    assert ok, res[-1]["message"]
+    assert res[-1]["data"]["lines"] == ["texture crate none"]
+    sc = c3d.load()
+    assert "crate" in sc.objects and sc.materials[sc.objects["crate"].materials[0]].texture is None
+
+
+# ---------------------------------------------------------------------------------------- bench R5: rigs, turns, sides
+# A rigged model made static is 'unrig <obj>' (chimera3d/rig.py: its skeleton and animations go). 'About the origin' is
+# rotate --about origin: the rifle's grip, at the origin and off its centre, stays there. A part put on another object's
+# side is add or move --onto <it> --side <side>, only with a placing word. Every line is run as written.
+
+RIFLE = "add cube rifle 0.24,0.9,0.18; move rifle 0.09,-0.17,-0.07; apply rifle"   # (origin = its grip, off its centre)
+HEAD = "add sphere head 0.5"
+NOSE = "add sphere head 0.5; add cone nose 0.1 --at 2,0,0"
+
+
+def _rigged(tmp_path):
+    import rigkit
+    return f"import {rigkit.rigged_glb(tmp_path / 'hero.glb')} character"
+
+
+def _ran(tmp_path, setup, lines):
+    """The scene after the lines ran as written (every line words.py writes must run)."""
+    from chimera3d.scene import Scene
+    path = _scene(tmp_path, setup, "ran.c3d")
+    ok, res = run("; ".join(lines), scene=path)
+    assert ok, res[-1]["message"]
+    return Scene.load(path)
+
+
+@pytest.mark.parametrize("words", [
+    "make it a static mesh", "no skeleton", "remove the rig", "without its bones",
+    "drop the animations and the skeleton", "remove the character's skeleton",
+    "turn it into one static mesh with no skeleton or animations", "unrig it", "remove the rig from the character",
+    "no skeleton, no rig"])
+def test_words_that_drop_a_skeleton_unrig_the_model(tmp_path, words):
+    setup = _rigged(tmp_path)
+    assert dry(tmp_path, setup, words) == ["unrig character"]
+    req = W.parse(words, [("character", "mesh", False)])
+    assert not req.unknown and not req.notes, (req.unknown, req.notes)
+    sc = _ran(tmp_path, setup, ["unrig character"])
+    assert sc.rig_of(sc.objects["character"]) is None
+
+
+def test_the_rig_static_job_reads_as_unrig_then_the_rest(tmp_path, _isolated_data):
+    setup = _rigged(tmp_path)
+    words = ("The character is a rigged game character. Turn it into one static mesh with no skeleton or animations, "
+             "standing on the floor (z=0), 1.8 m tall, with at most 15,000 triangles, and export it as "
+             "ranger_static.glb.")
+    lines = dry(tmp_path, setup, words)
+    assert lines == ["unrig character", "ground character", "fit character 1.8 height", "decimate character 15000",
+                     "export ranger_static.glb"]
+    sc = _ran(tmp_path, setup, lines)
+    o = sc.objects["character"]
+    lo, hi = sc.bounds(o)
+    assert sc.rig_of(o) is None and abs(lo[2]) < 1e-4 and abs(hi[2] - lo[2] - 1.8) < 1e-3
+    assert os.path.isfile(os.path.join(str(_isolated_data), "out", "ranger_static.glb"))
+
+
+def test_words_about_something_else_unrig_nothing(tmp_path):
+    objs = [("character", "mesh", False), ("bones", "mesh", False), ("Camera", "camera", False)]
+    for words in ("don't remove the rig", "make it 2 m tall without losing the skeleton", "keep the skeleton",
+                  "export it without the animations", "remove the light rig", "make the camera static",
+                  "add a studio light rig", "drop the animations"):
+        assert not any(i.op == "unrig" for i in W.parse(words, objs).intents), words
+    assert dry(tmp_path, "add cube bones 1; add cube rock 1 --at 2,0,0", "remove the bones") == ["delete bones"]
+    assert dry(tmp_path, "add cube crate 1; add cube barrel 1 --at 2,0,0", "remove the barrel") == ["delete barrel"]
+
+
+@pytest.mark.parametrize("words,want", [
+    ("turn it 180 about the origin", ["rotate rifle z 180 --about origin"]),
+    ("turn it 180 around its grip at the origin", ["rotate rifle z 180 --about origin"]),
+    ("rotate the rifle half a turn around its pivot", ["rotate rifle z 180 --about origin"]),
+    ("rotate it 90 degrees about its centre", ["rotate rifle z 90 --about center"]),
+    ("rotate it 45 degrees about the world origin", ["rotate rifle z 45 --about 0,0,0"]),
+    # the rifle job: 'faces the wrong way' is the face turn (about its origin, the grip, which lies on it); its grip at
+    # the origin is a fact, and 'so turn it about the origin' says where that turn goes, no second turn; 'faces' is
+    # no polygon count
+    ("The rifle faces the wrong way for the game: turn it half a turn (180 degrees) about the vertical axis so its "
+     "barrel points the other way. Its grip is at the origin and must stay there, so turn it about the origin; keep "
+     "its size, and export it as rifle_turned.glb.", ["face rifle y", "export rifle_turned.glb"]),
+])
+def test_a_turn_about_the_origin_keeps_the_grip_there(tmp_path, words, want):
+    lines = dry(tmp_path, RIFLE, words)
+    assert lines == want
+    sc = _ran(tmp_path, RIFLE, lines)
+    lo, hi = sc.bounds(sc.objects["rifle"])
+    grip = sc.world_matrix(sc.objects["rifle"])[:3, 3]
+    if want[0].endswith("--about center"):          # (in place: its box's centre stays, the grip goes round it)
+        assert np.allclose((lo + hi) / 2, [0.09, -0.17, 0.02], atol=1e-6) and not np.allclose(grip, 0, atol=1e-3)
+    else:                                           # (the grip, at the origin, stays there)
+        assert np.allclose(grip, 0, atol=1e-6)
+    if "180" in want[0] or want[0].startswith("face"):     # half a turn about the grip: the box turned round it
+        assert np.allclose(lo, [-0.21, -0.28, -0.07], atol=1e-6) and np.allclose(hi, [0.03, 0.62, 0.11], atol=1e-6)
+
+
+@pytest.mark.parametrize("setup,words,want", [
+    (HEAD, "put a cone on the front of the head", ["add cone --onto head --side front"]),
+    (HEAD, "a nose sticking out of the front of the head", ["add cone nose --onto head --side front"]),
+    (HEAD, "put an orange cone for a nose sticking out of the front of the head",
+     ["add cone nose --onto head --side front --color orange"]),
+    (NOSE, "put the nose on the front of the head", ["move nose --onto head --side front"]),
+    (NOSE, "stick the nose onto the front of the head", ["move nose --onto head --side front"]),
+    (RIFLE, "put a cone on the front of the rifle", ["add cone --onto rifle --side front"]),
+    (HEAD, "put a cone on top of the head", ["add cone --onto head"]),
+    (HEAD, "add a small sphere on the left of the head", ["add sphere --onto head --side left"]),
+])
+def test_a_part_put_on_the_side_of_another(tmp_path, setup, words, want):
+    lines = dry(tmp_path, setup, words)
+    assert lines == want
+    sc = _ran(tmp_path, setup, lines)
+    part = next(n for n in sc.objects if n not in ("head", "rifle") and (n != "nose" or "nose" in lines[0]))
+    plo, phi = sc.bounds(sc.objects[part])
+    blo, bhi = sc.bounds(sc.objects["rifle" if "rifle" in words else "head"])
+    if "front" in lines[0]:                         # on its front face (-y), pointing out of it
+        assert phi[1] <= blo[1] + 1e-3 and phi[1] >= blo[1] - 0.05, (plo, phi, blo, bhi)
+    elif "left" in lines[0]:
+        assert phi[0] <= blo[0] + 1e-3
+    else:                                           # on top
+        assert plo[2] >= bhi[2] - 1e-3
+
+
+@pytest.mark.parametrize("setup,words,want", [
+    (HEAD, "turn it so the front faces the camera", ["face head"]),
+    (HEAD, "the front of the head is red", ["color head red"]),
+    (ROCK, "it is lying on its front", ["upaxis rock -y"]),
+    (ROCK, "the front faces +x", ["face rock x"]),
+    (ROCK, "spin it around", ["rotate rock z 180"]),
+    (ROCK, "center it at the origin", ["center rock"]),
+])
+def test_face_and_turn_readings_stay(tmp_path, setup, words, want):
+    assert dry(tmp_path, setup, words) == want
+
+
+# ------------------------------------------------------------------------------------- review fixes: close variants
+# Close variants of the bench R5 readings: plural parts are added (never the snowman's body moved onto its head), 'it'
+# after a new shape is that shape, 'to the left of' / 'from the top of' are no place on a face, 'faces down to 5k' is a
+# count, a centring verb before 'its middle is at the origin' asks for a centre, lighting words drop no skeleton, one
+# unrig reading cut at 'and' is about the object it names, and the scene's centre is the world's.
+
+SNOW = "add sphere body 0.5; add sphere head 0.3 --onto body"
+TABLE = "add cube table 1.2,0.8,0.75; add cube lamp 0.2,0.2,0.4 --at 2,0,0"
+STACK = ("add sphere bottom --radius 0.5; add sphere middle --radius 0.35 --onto bottom; "
+         "add sphere top --radius 0.25 --onto middle")
+
+
+def _made(tmp_path, setup):
+    from chimera3d.scene import Scene
+    return Scene.load(_scene(tmp_path, setup, "made.c3d"))
+
+
+def _bounds(sc, name):
+    lo, hi = sc.bounds(sc.objects[name])
+    return np.asarray(lo), np.asarray(hi)
+
+
+def _on_face(sc, part, base, side):
+    """part sits on base's side face, pointing out of it (what add/move --onto --side do)."""
+    plo, phi = _bounds(sc, part)
+    blo, bhi = _bounds(sc, base)
+    k, sign = {"front": (1, -1), "back": (1, 1), "left": (0, -1), "right": (0, 1), "top": (2, 1),
+               "bottom": (2, -1)}[side]
+    if sign > 0:
+        return abs(plo[k] - bhi[k]) < 0.05
+    return abs(phi[k] - blo[k]) < 0.05
+
+
+@pytest.mark.parametrize("setup,words,want", [
+    (SNOW, "put two horns on top of the head", ["add cone horn --onto head"]),
+    (SNOW, "add horns on top of the head", ["add cone horn --onto head"]),
+    (SNOW, "put two noses on the front of the head", ["add cone nose --onto head --side front"]),
+    (SNOW, "put spikes on the back of the body", ["add cone spike --onto body --side back"]),
+    (SNOW, "add an orange cone and put it on the front of the head",
+     ["add cone --onto head --side front --color orange"]),
+    (SNOW, "add a cone, then put it on top of the head", ["add cone --onto head"]),
+    (SNOW, "add a cone, make it red and put it on top of the head", ["add cone --onto head", "color cone red"]),
+    (SNOW, "add a cone called nose and put it on the front of the head", ["add cone nose --onto head --side front"]),
+    (TABLE, "add a sphere and put it on top of the table", ["add sphere --onto table"]),
+    (STACK, "add a cone and put it on the front of the top sphere", ["add cone --onto top --side front"]),
+    (SNOW, "add a nose to the front of the head", ["add cone nose --onto head --side front"]),
+    (TABLE, "hang a sphere from the bottom of the table", ["add sphere --onto table --side bottom"]),
+])
+def test_a_new_part_goes_on_the_other_object_and_nothing_else_moves(tmp_path, setup, words, want):
+    """'two horns' once moved the snowman's body onto its head (no horn was added: the part was singular only), and
+    'add a cone and put it on ...' moved the only other object: 'it' is the new cone."""
+    lines = dry(tmp_path, setup, words)
+    assert lines == want
+    before = _made(tmp_path, setup)
+    sc = _ran(tmp_path, setup, lines)
+    for n in before.objects:                       # (what was there stays where it was)
+        assert np.allclose(_bounds(sc, n)[0], _bounds(before, n)[0]), n
+    new = next(n for n in sc.objects if n not in before.objects)
+    side = re.search(r"--side (\w+)", lines[0])
+    assert _on_face(sc, new, re.search(r"--onto (\w+)", lines[0]).group(1), side.group(1) if side else "top")
+
+
+@pytest.mark.parametrize("setup,words", [
+    (SNOW, "put the beaks on the front of the head"),
+    (TABLE, "move the lamp to the left of the table"),
+    (TABLE, "put the lamp to the right of the table"),
+    (TABLE, "move the lamp away from the front of the table"),
+    (TABLE, "place the lamp at the back of the table"),
+    ("add cube stage 4,2,0.5; add sphere ball 0.3 --at 3,3,0", "put the ball at the front of the stage"),
+])
+def test_beside_and_away_are_no_place_on_a_face(tmp_path, setup, words):
+    """'to the left of the table' is beside it (the move command says where: both stand on the floor), 'away from the
+    front of' no place at all: none of them hangs the lamp on the table's face, moves another object or makes a
+    light of the lamp."""
+    objs = [(n, k, False) for n, k, _ in W.View.of_scene(_made(tmp_path, setup)).objects]
+    req = W.parse(words, objs)
+    assert not [i for i in req.intents if i.op in ("move", "light") or i.args.get("onto")], req.intents
+
+
+def test_from_the_top_of_the_table_is_where_it_comes_from(tmp_path):
+    """It once read 'move lamp --onto table' (and the table was the clause's object before that): the lamp comes off
+    the table, onto the floor (ground leaves a part resting on another without --force)."""
+    setup = "add cube table 1.2,0.8,0.75; add cube lamp 0.2,0.2,0.4 --onto table"
+    lines = dry(tmp_path, setup, "move the lamp from the top of the table to the floor")
+    assert lines == ["ground lamp --force"]
+    sc = _ran(tmp_path, setup, lines)
+    assert abs(_bounds(sc, "lamp")[0][2]) < 1e-6 and abs(_bounds(sc, "table")[0][2]) < 1e-6
+    assert dry(tmp_path, "new; " + TABLE, "move the lamp 1 m up from the top of the table") == ["move lamp 0,0,1"]
+    assert dry(tmp_path, "new; " + TABLE, "put the lamp at the top of the table") == ["move lamp --onto table"]
+
+
+@pytest.mark.parametrize("words,want", [
+    ("bring the faces down to 5k", ["decimate rock 5000"]),
+    ("cut the faces down to 1000", ["decimate rock 1000"]),
+    ("take the faces down to 2000", ["decimate rock 2000"]),
+    ("faces down to 500", ["decimate rock 500"]),
+    ("keep the faces up to 5000", ["decimate rock 5000"]),
+    ("faces up to 3000", ["decimate rock 3000"]),
+    ("it faces down", ["face rock -z"]),
+    ("it faces up", ["face rock z"]),
+    ("the rock faces the wrong way", ["face rock y"]),
+])
+def test_faces_down_to_a_count_is_a_decimate(tmp_path, words, want):
+    """'faces' is the verb in 'it faces down', a count in 'bring the faces down to 5k' (that once tipped the rock)."""
+    assert dry(tmp_path, "add cube rock 2,1,0.5", words) == want
+
+
+@pytest.mark.parametrize("words", [
+    "center it so its middle is at the origin", "move it so its centre is at the origin",
+    "move it so its centre is on the origin", "make sure its base is at the origin",
+    "put it so its pivot is at the origin", "move it until its bottom is at the origin",
+    "make it so its middle sits at the origin", "center it at the origin so its middle is at the origin"])
+def test_a_centring_verb_before_its_middle_at_the_origin_centres_it(tmp_path, words):
+    """'its grip is at the origin' alone is a fact (the rifle job); with a verb that moves it, a centre is asked."""
+    setup = "add cube rock 1 --at 3,2,1"
+    assert dry(tmp_path, setup, words) == ["center rock"]
+    sc = _ran(tmp_path, setup, ["center rock"])
+    lo, hi = _bounds(sc, "rock")
+    assert np.allclose((lo + hi) / 2, 0, atol=1e-6)
+
+
+def test_lighting_and_shot_words_keep_the_skeleton(tmp_path):
+    objs = [("character", "mesh", False), ("key", "light", False), ("fill", "light", False), ("rim", "light", False),
+            ("Camera", "camera", False)]
+    for words in ("make the lighting static", "remove the rig lights", "delete the rig's lights",
+                  "make the shot static", "make the background static", "make the world static", "make the sky static",
+                  "make the view static", "make the animation static", "remove the rigging lights"):
+        assert not any(i.op == "unrig" for i in W.parse(words, objs).intents), words
+    setup = "new; " + _rigged(tmp_path) + "; lights studio"        # (new: dry runs the setup on one scene file)
+    for words in ("make the character static", "make the model static", "make them static", "make it static"):
+        assert dry(tmp_path, setup, words) == ["unrig character"], words
+    assert dry(tmp_path, setup, "remove the rig lights and make it red") == ["color character red"]
+
+
+@pytest.mark.parametrize("words", ["drop the animations and the skeleton of the hero",
+                                   "remove the skeleton and the animations of the hero"])
+def test_one_unrig_cut_at_and_is_about_the_object_it_names(tmp_path, words):
+    """The piece with no object name once became 'unrig all': the villain lost its skeleton too."""
+    import rigkit
+    glb = rigkit.rigged_glb(tmp_path / "hero.glb")
+    setup = f"import {glb} hero; import {glb} villain; move villain 2,0,0"
+    lines = dry(tmp_path, setup, words)
+    assert lines == ["unrig hero"]
+    sc = _ran(tmp_path, setup, lines)
+    assert sc.rig_of(sc.objects["hero"]) is None and sc.rig_of(sc.objects["villain"]) is not None
+    one = "new; " + _rigged(tmp_path)
+    assert dry(tmp_path, one, "drop the animations and the skeleton of the character") == ["unrig character"]
+
+
+@pytest.mark.parametrize("words,want", [
+    ("rotate it 90 degrees around the centre of the scene", ["rotate rock z 90 --about 0,0,0"]),
+    ("spin it around the center of the world", ["rotate rock z 180 --about 0,0,0"]),
+    ("rotate it 90 degrees around the origin of the world", ["rotate rock z 90 --about 0,0,0"]),
+    ("rotate it 90 degrees around the middle of the scene", ["rotate rock z 90 --about 0,0,0"]),
+])
+def test_the_centre_of_the_scene_is_the_world_origin(tmp_path, words, want):
+    """'the centre of the scene' was read as the rock's own centre: it spun in place instead of going round 0,0,0."""
+    setup = "add cube rock 1 --at 3,0,0"
+    lines = dry(tmp_path, setup, words)
+    assert lines == want
+    sc = _ran(tmp_path, setup, lines)
+    lo, hi = _bounds(sc, "rock")
+    c = (lo + hi) / 2
+    assert np.allclose(c[:2], [0, 3] if "90" in want[0] else [-3, 0], atol=1e-6), c
+
+
+def test_a_turn_around_the_centre_of_another_object(tmp_path):
+    lines = dry(tmp_path, TABLE, "rotate the lamp 90 degrees around the center of the table")
+    assert lines == ["rotate lamp z 90 --about table"]
+    sc = _ran(tmp_path, TABLE, lines)
+    lo, hi = _bounds(sc, "lamp")
+    assert np.allclose(((lo + hi) / 2)[:2], [0, 2], atol=1e-6)
+    assert dry(tmp_path, "new; " + TABLE, "rotate it around the centre of the table") == [
+        "rotate lamp z 180 --about table"]
+
+
+# ------------------------------------------------------------------------------- final review: words that edit
+# A keep reads only its own words, a picture's size takes no texture off, more ways to keep one, a static mesh only for
+# a rig, turns about the point named, sides named together, a height cut off and a base slab, parts and rings, and no
+# glow. Each line ask prints is run as written (_ran) on the same scene.
+
+TEXCRATE = "add cube crate 1; texture crate {img} --project box"
+
+
+def _poster(tmp_path):
+    from PIL import Image
+    p = tmp_path / "poster.png"
+    Image.new("RGB", (8, 4), (200, 120, 40)).save(p)
+    return shlex.quote(str(p))
+
+
+def _textured(crate):
+    return crate.materials[crate.objects["crate"].materials[0]].texture is not None
+
+
+KEEP_PHRASES = [
+    # C1: 'keep ... with its texture' takes the keep and the texture only: the words between are the edit
+    ("keep it under 5000 triangles with its textures", ["decimate crate 5000"], True),
+    ("make it red and keep it 2 m tall with its texture", ["color crate red --keep-texture", "fit crate 2 height"],
+     True),
+    ("keep the model under 5k tris with the texture", ["decimate crate 5000"], True),
+    ("keep the crate at 2 m wide with its texture", ["fit crate 2 width"], True),
+    ("keep it lowpoly with the texture", ["lowpoly crate"], True),
+    ("keep it red with the texture", ["color crate red --keep-texture"], True),
+    ("make it glossy but keep the red texture", ["material crate glossy"], True),
+    ("make it red, keep its blue texture", ["color crate red --keep-texture"], True),
+    # C2: a size for the picture takes no texture off (and its number is no size, scale or triangle count)
+    ("export it for the web, no textures over 1024 px", ["export crate web"], True),
+    ("make it lowpoly, no texture over 1k", ["lowpoly crate"], True),
+    ("make it lowpoly with 2k textures", ["lowpoly crate"], True),
+    ("resize the textures to 512 and make it glossy", ["material crate glossy"], True),
+    ("remove the texture and make it 2 m tall", ["texture crate none", "fit crate 2 height"], False),
+    ("remove the textures so it is 2 m tall", ["texture crate none", "fit crate 2 height"], False),
+    ("make it glossy, no textures at all", ["material crate glossy", "texture crate none"], False),
+    # C4: more ways to keep it; a colour line typed as it is gets the keep too; 'texture intact' is no picture
+    ("make it glossy red but keep it textured", ["material crate glossy red --keep-texture"], True),
+    ("make it glossy red, preserve the texture", ["material crate glossy red --keep-texture"], True),
+    ("make it glossy red and retain the texture", ["material crate glossy red --keep-texture"], True),
+    ("make it glossy red, maintain the texture", ["material crate glossy red --keep-texture"], True),
+    ("make it red but leave the texture", ["color crate red --keep-texture"], True),
+    ("tint the texture red", ["color crate red --keep-texture"], True),
+    ("make it glossy red, texture intact", ["material crate glossy red --keep-texture"], True),
+    ("make it glossy red, texture kept", ["material crate glossy red --keep-texture"], True),
+    ("make it red, texture stays", ["color crate red --keep-texture"], True),
+    ("material crate glossy red, keep the texture", ["material crate glossy red --keep-texture"], True),
+    ("color crate red, keep the texture", ["color crate red --keep-texture"], True),
+    ("keep the crate textured and make it red", ["color crate red --keep-texture"], True),
+    ("tint it red", ["color crate red"], False),
+    ("make it red and leave the texture off", ["color crate red"], False),
+    # re-review W1: taking a texture off that names its size takes it off (never a delete of the crate, or no edit)
+    ("remove the crate's 4k textures", ["texture crate none"], False),
+    ("remove the 2k texture from the crate", ["texture crate none"], False),
+    ("remove the crate's textures over 1024 px", ["texture crate none"], False),
+    ("take the 2k texture off", ["texture crate none"], False),
+    ("get rid of the 4k textures", ["texture crate none"], False),
+    ("strip off the 2k textures", ["texture crate none"], False),
+    # W2: a picture's size with the object named, with no relation word or with no number: no decimate, scale or fit
+    ("reduce the crate's textures to 512 px and make it glossy", ["material crate glossy"], True),
+    ("shrink the crate's textures to 1k, make it glossy", ["material crate glossy"], True),
+    ("texture size 1024, make it glossy", ["material crate glossy"], True),
+    ("make the texture smaller and make it glossy", ["material crate glossy"], True),
+    ("drop the textures of the crate to 1024, make it glossy", ["material crate glossy"], True),
+    ("scale the textures down by half, make it glossy", ["material crate glossy"], True),       # (was scale crate 0.5)
+    # W3: a 'not' in front of 'stay textured' takes it off
+    ("make it red, it should not stay textured", ["color crate red"], False),
+    ("make it glossy red, it shouldn't remain textured", ["material crate glossy red"], False),
+]
+
+
+@pytest.mark.parametrize("words,want,kept", KEEP_PHRASES, ids=[p[0][:40] for p in KEEP_PHRASES])
+def test_keep_and_picture_size_words_on_a_textured_crate(tmp_path, words, want, kept):
+    """C1: 'keep it under 5000 triangles with its textures' found no edit (the keep took every word up to 'texture');
+    C2: 'no textures over 1024 px' took the texture off; C4: 'keep it textured', 'preserve the texture' and 'material
+    crate glossy red, keep the texture' lost it, and 'texture intact' stopped the ask as a picture called intact."""
+    setup = TEXCRATE.format(img=_poster(tmp_path))
+    assert dry(tmp_path, setup, words) == want
+    assert _textured(_ran(tmp_path, setup, want)) is kept
+
+
+def test_a_picture_size_is_said_not_understood_and_keeps_the_texture_in_a_head(tmp_path, _isolated_data):
+    """C2 on the mesh-tweaks Head's route (open; ask --out): the file keeps its picture, and the size limit is in the
+    clauses no rule understood (the Head's reply says so), as at 795de6a."""
+    from chimera3d.io.gltf import parse_glb
+    crate = tmp_path / "crate.glb"
+    ok, res = run(TEXCRATE.format(img=_poster(tmp_path)) + f"; export {crate}", scene=str(tmp_path / "make.c3d"))
+    assert ok, res[-1]["message"]
+    for i, (words, unknown, images) in enumerate((
+            ("export it for the web, no textures over 1024 px", ["no textures over 1024 px"], 1),
+            ("make it glossy red but keep it textured", [], 1),
+            # re-review W2: 'scale crate 1024' (a 1000 m crate) and 'decimate crate 0.5' were written
+            ("export it for the web, texture size 1024 px", ["texture size 1024 px"], 1),
+            ("reduce the crate's textures to 512 px, make it glossy", ["reduce the crate's textures to 512 px"], 1),
+            # W1: 'delete crate' left nothing to export
+            ("remove the crate's 4k textures", [], 0))):
+        out = tmp_path / ("out" + str(i))
+        ok, res = run(f"open {crate}; ask {shlex.quote(words)} --out {out}", scene=str(tmp_path / "head.c3d"))
+        assert ok and res[-1]["data"]["unknown"] == unknown, res[-1]
+        assert not any(ln.split()[0] in ("scale", "decimate", "fit", "delete") for ln in res[-1]["data"]["lines"])
+        glb = [f for f in os.listdir(out) if f.endswith(".glb")]
+        doc, _ = parse_glb((out / glb[0]).read_bytes(), glb[0])
+        assert len(doc.get("images", [])) == images, words
+        mn, mx = doc["accessors"][doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"]]["min"], \
+            doc["accessors"][doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"]]["max"]
+        assert np.allclose(np.subtract(mx, mn), 1.0, atol=1e-4), words      # (the crate, its size kept)
+
+
+def test_the_agent_texture_notes_read_the_same_words(tmp_path):
+    """The agent's note told models 'texture crate none' for 'no textures over 1024 px', and gave nothing for 'keep it
+    textured' (agent.request_notes reads words.keeps_texture and texture_says)."""
+    from chimera3d import agent
+    from chimera3d.cli import Session
+    ses = Session(_scene(tmp_path, TEXCRATE.format(img=_poster(tmp_path))))
+    notes = agent.request_notes("Export the crate for the web as crate_web.glb, no textures over 1024 px.", ses)
+    assert not any("texture crate none" in n for n in notes), notes
+    for words in ("Make the crate glossy red but keep it textured, and export it as crate_red.glb.",
+                  "Make the crate glossy red, preserve the texture, and export it as crate_red.glb."):
+        assert W.keeps_texture(words)
+        assert any("--keep-texture" in n for n in agent.request_notes(words, ses)), words
+    assert not W.keeps_texture("make it red and leave the texture off") and not W.keeps_texture("tint it red")
+    # re-review W3: a 'not' in front of 'stay textured' (the agent was told to type --keep-texture)
+    for words in ("Make the crate red; it should not stay textured. Export it as crate_red.glb.",
+                  "nothing should stay textured", "it should never stay textured"):
+        assert not W.keeps_texture(words), words
+    assert not any("--keep-texture" in n for n in agent.request_notes(
+        "Make the crate red; it should not stay textured. Export it as crate_red.glb.", ses))
+    assert W.keeps_texture("make it red, it stays textured") and W.keeps_texture("I don't mind if it stays textured")
+
+
+def test_a_rigged_model_made_static_in_a_head_writes_no_skeleton(tmp_path, _isolated_data):
+    """C3: through the Head's route (open <rigged glb>; ask --out) the written file has no skin and no animations."""
+    import rigkit
+    from chimera3d.io.gltf import parse_glb
+    glb = rigkit.rigged_glb(tmp_path / "ranger.glb")
+    out = tmp_path / "out"
+    words = "turn it into one static mesh with no skeleton or animations, 1.8 m tall"
+    ok, res = run(f"open {glb}; ask {shlex.quote(words)} --out {out}", scene=str(tmp_path / "head.c3d"))
+    assert ok, res[-1]["message"]
+    lines = res[-1]["data"]["lines"]
+    assert lines[0].startswith("unrig ") and lines[1].startswith("fit ") and not res[-1]["data"]["unknown"]
+    glb = [f for f in os.listdir(out) if f.endswith(".glb")]
+    doc, _ = parse_glb((out / glb[0]).read_bytes(), glb[0])
+    assert len(glb) == 1 and not doc.get("skins") and not doc.get("animations")
+
+
+def test_unrig_only_for_a_rig_runs_first_and_reads_bake(tmp_path):
+    """C3: 'unrig crate' on a crate with no skeleton said nothing to do; it is no line now, with a note. An unrig runs
+    before the other edits; 'bake it to a static mesh' leaves no word unread."""
+    path = _scene(tmp_path, ROCK)
+    ok, res = run("ask 'make it a static mesh, 2 m tall' --dry", scene=path)
+    assert ok and res[-1]["data"]["lines"] == ["fit rock 2 height"]
+    assert "static already: no mesh here has a skeleton" in res[-1]["data"]["notes"]
+    setup = "new; " + _rigged(tmp_path)
+    assert dry(tmp_path, setup, "make it 1.8 m tall and remove the skeleton") == ["unrig character",
+                                                                                  "fit character 1.8 height"]
+    path = _scene(tmp_path, setup)
+    ok, res = run("ask 'bake it to a static mesh' --dry", scene=path)
+    assert ok and res[-1]["data"]["lines"] == ["unrig character"] and not res[-1]["data"]["notes"], res[-1]
+
+
+FIG = "add cone fig 0.4,0.3,1.8"           # (its origin at its feet)
+
+
+@pytest.mark.parametrize("setup,words,want", [
+    (RIFLE, "rotate it 90 degrees in place", ["rotate rifle z 90 --about center"]),
+    (RIFLE, "turn it half a turn, in place", ["rotate rifle z 180 --about center"]),
+    (RIFLE, "spin it 45 degrees around itself", ["rotate rifle z 45 --about center"]),
+    (FIG, "rotate it 90 degrees about x in place", ["rotate fig x 90 --about center"]),
+    (RIFLE, "rotate it 90 degrees about the point 1,2,0", ["rotate rifle z 90 --about 1,2,0"]),
+    (RIFLE, "rotate it 90 degrees around 1, 2, 0", ["rotate rifle z 90 --about 1,2,0"]),
+    (RIFLE, "rotate it about (1,2,0) by 90 degrees", ["rotate rifle z 90 --about 1,2,0"]),
+    (RIFLE, "rotate it 90 degrees about zero", ["rotate rifle z 90 --about 0,0,0"]),
+    (RIFLE, "rotate it 90 degrees around the world", ["rotate rifle z 90 --about 0,0,0"]),
+])
+def test_a_turn_goes_about_the_point_the_words_name(tmp_path, setup, words, want):
+    """C5: 'in place' and a point were left out ('did not use: place'), so the turn went about the model's origin."""
+    lines = dry(tmp_path, setup, words)
+    assert lines == want
+    name = lines[0].split()[1]
+    lo, hi = _bounds(_made(tmp_path, setup), name)
+    c0 = (lo + hi) / 2
+    lo, hi = _bounds(_ran(tmp_path, setup, lines), name)
+    c1 = (lo + hi) / 2
+    about = lines[0].rsplit(" ", 1)[1]
+    if about == "center":                           # (its box's centre stays where it was; kept on the ground)
+        assert np.allclose(c1[:2], c0[:2], atol=1e-6), (c0, c1)
+    else:                                           # (its centre went round the point, 90 about z)
+        p = np.array([float(v) for v in about.split(",")])
+        want_c = p + np.array([-(c0[1] - p[1]), c0[0] - p[0], c0[2] - p[2]])
+        assert np.allclose(c1, want_c, atol=1e-6), (c1, want_c)
+
+
+def test_a_unit_vector_after_around_is_the_axis_and_other_numbers_a_point(tmp_path):
+    """'around 1,0,0' with no axis named is the x axis (as a direction is written); 'the point 1,0,0', a point with
+    other numbers, or an axis named too are where the turn goes (--about)."""
+    for words, want in (("rotate it 90 degrees around 1,0,0", ["rotate rifle x 90"]),
+                        ("rotate it 90 degrees around 0, 0, -1", ["rotate rifle z -90"]),
+                        ("rotate it 45 degrees around the axis 0,1,0", ["rotate rifle y 45"]),
+                        ("rotate it 90 degrees about the point 1,0,0", ["rotate rifle z 90 --about 1,0,0"]),
+                        ("rotate it 90 degrees about x around 1,0,0", ["rotate rifle x 90 --about 1,0,0"])):
+        lines = dry(tmp_path, "new; " + RIFLE, words)
+        assert lines == want, words
+        _ran(tmp_path, "new; " + RIFLE, lines)
+
+
+BOX = "add cube box 1"
+
+
+@pytest.mark.parametrize("setup,words,want,size", [
+    (BOX, "make it 2 m wide, 1 m deep and 0.5 m tall", ["size box 2,1,0.5"], (2, 1, 0.5)),
+    (BOX, "size it 2,1,0.5", ["size box 2,1,0.5"], (2, 1, 0.5)),
+    (BOX, "make it 2 by 1 by 0.5 m", ["size box 2,1,0.5"], (2, 1, 0.5)),
+    (BOX, "make it 2x1x0.5 m", ["size box 2,1,0.5"], (2, 1, 0.5)),
+    (BOX, "resize it to 2 x 1 x 0.5 m", ["size box 2,1,0.5"], (2, 1, 0.5)),
+    (BOX, "make it 200 x 100 x 50 cm", ["size box 2,1,0.5"], (2, 1, 0.5)),
+    (BOX, "make it 2 m wide and 0.5 m tall", ["size box 2,-,0.5"], (2, 1, 0.5)),
+    (BOX, "2m wide 1m deep", ["size box 2,1,-"], (2, 1, 1)),
+    (BOX, "width 2 m, height 0.5 m", ["size box 2,-,0.5"], (2, 1, 0.5)),
+    (BOX, "make it 2 m wide, red, and 1 m tall", ["size box 2,-,1", "color box red"], (2, 1, 1)),
+    (BOX, "make it 2 m long and 30 cm wide", ["size box length 2 width 0.3"], (2, 0.3, 1)),
+    (BOX, "scale it 2,1,0.5", ["scale box 2,1,0.5"], (2, 1, 0.5)),
+    (BOX, "scale it 2x", ["scale box 2"], (2, 2, 2)),                       # (one number: still a scale)
+    (BOX, "make it 2 m wide", ["fit box 2 width"], (2, 2, 2)),               # (one side: still a fit)
+    ("add cube table 1.2,0.8,0.75", "make the table 2 by 1 m", ["size table 2,1,-"], (2, 1, 0.75)),
+    ("add cube sign 1,0.05,0.5", "make the sign 2 by 1 m", ["size sign 2,-,1"], (2, 0.05, 1)),
+    ("", "a cube 2 by 1 by 0.5 m", ["add cube --size 2,1,0.5"], (2, 1, 0.5)),
+    # re-review W13: a decimal comma before a length is one number; two numbers by a comma before a side are no list
+    (BOX, "make it 2,5 m tall", ["fit box 2.5 height"], (2.5, 2.5, 2.5)),
+    (BOX, "make it 2, 1 m tall", ["fit box 1 height"], (1, 1, 1)),
+    (BOX, "make it 1,75 m wide and 0,5 m deep", ["size box 1.75,0.5,-"], (1.75, 0.5, 1)),
+    ("", "add a cube 2,5 m wide", ["add cube --size 2.5"], (2.5, 2.5, 2.5)),
+])
+def test_sides_named_together_are_one_size_line(tmp_path, setup, words, want, size):
+    """C7: three sides were three fits (each in proportion: only the last held), and '2,1,0.5' or '2 by 1 by 0.5 m'
+    dropped numbers ('scale box 2', 'fit box 0.5')."""
+    lines = dry(tmp_path, setup, words)
+    assert lines == want
+    sc = _ran(tmp_path, setup, lines)
+    name = next(n for n in sc.objects)
+    lo, hi = _bounds(sc, name)
+    assert np.allclose(hi - lo, size, atol=1e-6), (hi - lo)
+
+
+def _robot_on_slab(path):
+    """A 0.4x0.3x0.5 robot standing on a 2x2 m, 3 cm slab, all one mesh (what a 3D generator gives)."""
+    from chimera3d import mesh_utils as mu
+    from chimera3d.ops.edit import subdivide_once
+    from chimera3d.scene import Mesh, Obj, Scene
+
+    def box(sx, sy, sz, c):
+        p = np.array([[x, y, z] for x in (-.5, .5) for y in (-.5, .5) for z in (-.5, .5)]) * [sx, sy, sz] + c
+        f = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6],
+                      [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+        return Mesh(positions=p, faces=f)
+    slab = box(2, 2, 0.03, (0, 0, -0.265))
+    for _ in range(3):
+        slab = subdivide_once(slab, False)
+    sc = Scene()
+    sc.add(Obj("robot", "mesh", mu.concat_meshes([slab, box(0.4, 0.3, 0.5, (0, 0, 0))])))
+    sc.save(path)
+    return path
+
+
+@pytest.mark.parametrize("words,want", [
+    ("cut off the bottom 3 cm", ["cut robot bottom 0.03"]),
+    ("remove the bottom 3 cm", ["cut robot bottom 0.03"]),
+    ("cut 3 cm off the bottom", ["cut robot bottom 0.03"]),
+    ("trim 3 cm from the bottom", ["cut robot bottom 0.03"]),
+    ("cut off the top 10 cm", ["cut robot top 0.1"]),
+    ("cut off the bottom 10%", ["cut robot bottom 10%"]),
+    ("remove the slab", ["clean robot --slab"]),
+    ("cut the base off", ["clean robot --slab"]),
+    ("get rid of the base plate", ["clean robot --slab"]),
+    ("remove the slab so only the robot is left", ["clean robot --slab"]),
+    # re-review W5: a second height after 'and' or 'then' (no verb of its own) is a cut too, never a fit to its length
+    ("remove the bottom 3 cm and the top 5 cm", ["cut robot bottom 0.03", "cut robot top 0.05"]),
+    ("cut 3 cm off the bottom and 5 cm off the top", ["cut robot bottom 0.03", "cut robot top 0.05"]),
+    ("cut off the bottom 3 cm, then the top 5 cm", ["cut robot bottom 0.03", "cut robot top 0.05"]),
+    ("remove 3 cm from the bottom and 5 cm from the top", ["cut robot bottom 0.03", "cut robot top 0.05"]),
+    ("remove the slab and the bottom 1 cm", ["clean robot --slab", "cut robot bottom 0.01"]),
+    ("remove the big flat floor slab", ["clean robot --slab"]),
+])
+def test_a_height_cut_off_and_a_base_slab_are_cut_and_clean(tmp_path, words, want):
+    """C8: 'cut off the bottom 3 cm' was 'fit robot 0.03' (the model shrunk to 3 cm) and 'remove the slab so only the
+    robot is left' deleted the robot."""
+    path = _robot_on_slab(str(tmp_path / "slab.c3d"))
+    ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+    assert ok and res[-1]["data"]["lines"] == want, res[-1]
+    ok, res = run("; ".join(want), scene=path)
+    assert ok, res[-1]["message"]
+    from chimera3d.scene import Scene
+    lo, hi = _bounds(Scene.load(path), "robot")
+    assert hi[2] - lo[2] > 0.4 and hi[0] - lo[0] > 0.3          # (the robot is there, never 3 cm)
+    if "slab" in want[0] or "bottom 0.03" in want[0]:
+        assert hi[0] - lo[0] < 0.5                                # (and the slab is gone)
+
+
+def test_slab_words_only_for_a_mesh_on_one_and_the_robot_is_never_deleted(tmp_path):
+    for words in ("remove the slab", "remove the slab so only the box is left"):
+        path = _scene(tmp_path, BOX)
+        ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+        assert not ok and "no 3D edit found" in res[-1]["message"] and "delete" not in res[-1]["message"]
+    assert dry(tmp_path, "new; " + BOX + "; add cube slab 2,2,0.1 --at 3,0,0", "remove the slab") == ["delete slab"]
+    assert dry(tmp_path, "new; " + TWO, "remove the tree so only the rock is left") == ["delete tree"]
+
+
+@pytest.mark.parametrize("setup,words,want", [
+    (NOSE, "move the nose onto the head", ["move nose --onto head"]),
+    (NOSE, "put the nose onto the head", ["move nose --onto head"]),
+    ("", "a gold torus 0.3 m across, standing upright with its hole facing the front",
+     ["add torus --size 0.3 --upright --color gold"]),
+    ("", "add a torus standing upright", ["add torus --upright"]),
+    ("", "add a disc standing upright", ["add disc --upright"]),
+    ("", "add a torus, make it stand upright", ["add torus --upright"]),
+    ("add torus ring 0.3", "make the ring stand up with its hole facing the front", ["face ring z"]),
+    ("add torus ring 0.3", "turn the ring so its hole faces the front", ["face ring z"]),
+])
+def test_parts_go_onto_another_and_rings_stand_up(tmp_path, setup, words, want):
+    """C9: 'move the nose onto the head' found no edit; a torus 'standing upright with its hole facing the front' was
+    made flat (face only said how to stand it up)."""
+    lines = dry(tmp_path, setup, words)
+    assert lines == want
+    sc = _ran(tmp_path, setup, lines)
+    if "nose" in words:
+        assert _on_face(sc, "nose", "head", "top")
+    else:                                           # (standing: its hole faces the front, -y, so y is its thin side)
+        name = next(n for n in sc.objects)
+        lo, hi = _bounds(sc, name)
+        d = hi - lo
+        assert d[1] < d[0] - 1e-6 and d[1] < d[2] - 1e-6, d
+
+
+GLOWING = "text HELLO --glow --color pink"
+NEON = "add cube crate 1; material crate neon"
+
+
+@pytest.mark.parametrize("setup,words,want", [
+    (GLOWING, "turn off the glow", ["text --name hello --no-glow"]),
+    (GLOWING, "no glow", ["text --name hello --no-glow"]),
+    (GLOWING, "make it not glow", ["text --name hello --no-glow"]),
+    (GLOWING, "it shouldn't glow", ["text --name hello --no-glow"]),
+    (GLOWING, "stop the glow", ["text --name hello --no-glow"]),
+    (GLOWING, "remove the glow", ["text --name hello --no-glow"]),
+    (GLOWING, "don't make it glow", ["text --name hello --no-glow"]),
+    (GLOWING, "make it red, not glowing", ["color hello red", "text --name hello --no-glow"]),
+    (NEON, "turn off the glow", ["material crate matte"]),
+    (NEON, "make it matte, no glow", ["material crate matte"]),
+    (NEON, "make it glossy and stop it glowing", ["material crate glossy"]),
+    (NEON, "without the neon", ["material crate matte"]),
+    ("", "make 3d text that says HELLO in pink, no glow", ["text HELLO --color pink"]),
+    # re-review W6: a glow taken off beside a neon look (either way round): the look keeps its colour and glows not
+    ("add cube crate 1", "make it neon pink but not glowing", ["material crate matte pink"]),
+    (NEON, "make it neon green but not glowing", ["material crate matte green"]),
+    ("text HELLO", "make it neon pink but not glowing", ["material hello matte pink"]),
+    ("text HELLO", "no glow, make it neon pink", ["material hello matte pink"]),
+    (GLOWING, "make it neon blue, no glow", ["material hello matte blue"]),
+])
+def test_glow_said_with_a_not_takes_the_glow_off(tmp_path, setup, words, want):
+    """C12: 'turn off the glow', 'no glow' and 'make it not glow' were 'material <obj> emissive': it glowed. W6: 'make it
+    neon pink but not glowing' still glowed ('nothing here glows' said the note)."""
+    path = _scene(tmp_path, setup)
+    ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+    assert ok and not any("glows" in n for n in res[-1]["data"]["notes"]), res[-1]
+    lines = res[-1]["data"]["lines"]
+    assert lines == want
+    sc = _ran(tmp_path, setup, lines)
+    assert all(float(m.emission_strength) == 0 for m in sc.materials.values()), [
+        (m.name, m.preset, m.emission_strength) for m in sc.materials.values()]
+
+
+def test_glow_off_reads_a_not_and_nothing_glowing_gets_a_note(tmp_path):
+    for words, want in (("no glow", True), ("turn the glow off", True), ("make it glow", False),
+                        ("glow in the dark paint", False), ("Make 3D text HELLO in pink, no glow.", True),
+                        ("make it glowing red", False), ("it doesn't glow", True)):
+        assert W.glow_off(words) is want, words
+    assert dry(tmp_path, "text HELLO", "make it glow") == ["material hello emissive"]     # (a glow asked: still one)
+    path = _scene(tmp_path, "new; " + ROCK)
+    ok, res = run("ask 'no glow' --dry", scene=path)
+    assert ok and res[-1]["data"]["lines"] == []
+    assert "nothing here glows: no glow to turn off" in res[-1]["data"]["notes"]
+
+
+# ------------------------------------------------------------------- re-review: the final-review fixes, made whole
+# A texture taken off that names its size, a light or a pole beside a new plane, a cut said twice, a neon look said with
+# no glow, a light's glow, a side after 'onto', what a delete keeps, a colour or a size after a turn, a slab described,
+# a decimal comma and 'all of its textures'. Every line ask prints runs as written (_ran).
+
+def test_a_texture_taken_off_from_two_crates_names_no_picture_size(tmp_path):
+    """W1: 'of the 2 crates' and 'in 2 places' were read as a picture's size: no edit found (the texture stayed)."""
+    img = _poster(tmp_path)
+    setup = TEXCRATE.format(img=img) + f"; add cube crate2 1 --at 3,0,0; texture crate2 {img} --project box"
+    for words in ("remove the texture of the 2 crates", "remove the texture in 2 places"):
+        lines = dry(tmp_path, "new; " + setup, words)
+        assert lines == ["texture all none"], words
+        sc = _ran(tmp_path, "new; " + setup, lines)
+        assert sorted(sc.objects) == ["crate", "crate2"] and not _textured(sc)
+        assert sc.materials[sc.objects["crate2"].materials[0]].texture is None
+
+
+@pytest.mark.parametrize("words,want,unknown", [
+    ("add a plane and a light shining vertically down on it", ["add plane", "light point"], []),
+    ("add a plane, then a sun pointing vertically down", ["add plane", "light sun"], []),
+    ("add a plane and a vertical pole", ["add plane"], ["a vertical pole"]),
+    ("add a floor plane, and a camera looking at it vertically", ["add plane"], ["a camera looking at it vertically"]),
+])
+def test_an_upright_word_about_something_else_leaves_the_plane_flat(tmp_path, words, want, unknown):
+    """W4: the plane added before stood up ('add plane --upright') for any later upright word: a floor became a wall."""
+    path = _scene(tmp_path, "")
+    ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+    assert ok and res[-1]["data"]["lines"] == want and res[-1]["data"]["unknown"] == unknown, res[-1]
+    lo, hi = _bounds(_ran(tmp_path, "", want), "plane")
+    assert hi[2] - lo[2] < 1e-6 and hi[0] - lo[0] > 0.5          # (flat on the floor)
+
+
+def test_a_ring_said_upright_on_the_floor_still_stands(tmp_path):
+    """W4's check reads the words after the upright ones: the floor, the front and -Y say where the ring stands."""
+    words = ("Make a gold ring: a torus about 0.3 m across, standing upright on the floor with its hole facing the "
+             "front (-Y), with a shiny gold metal material.")
+    lines = dry(tmp_path, "", words)
+    assert lines[0] == "add torus --size 0.3 --upright --color gold", lines
+    lo, hi = _bounds(_ran(tmp_path, "", lines), "torus")
+    d = hi - lo
+    assert d[1] < d[0] and d[1] < d[2], d
+
+
+def test_a_light_or_a_camera_has_no_glow_to_turn_off(tmp_path):
+    """W8: 'turn off the glow of the lamp' wrote 'material lamp matte', which stopped the ask (a light is no mesh)."""
+    for setup, words, who in (("light point lamp --at 0,0,3", "turn off the glow of the lamp", "lamp is a light"),
+                              ("add cube crate 1; light point lamp --at 0,0,3", "the lamp shouldn't glow",
+                               "lamp is a light"),
+                              ("camera; add cube crate 1", "the camera shouldn't glow", "Camera is a camera")):
+        path = _scene(tmp_path, "new; " + setup)
+        ok, res = run(f"ask {shlex.quote(words)}", scene=path)
+        assert ok and res[-1]["data"]["lines"] == [], res[-1]
+        assert any(n.startswith(who) for n in res[-1]["data"]["notes"]), res[-1]["data"]["notes"]
+    path = _scene(tmp_path, "new; add cube crate 1; add cube barrel 1 --at 3,0,0")     # (the crate is made to glow)
+    ok, res = run("ask 'make the crate neon pink. the barrel should not glow' --dry", scene=path)
+    assert ok and res[-1]["data"]["lines"] == ["material crate neon pink"]
+    assert res[-1]["data"]["notes"] == ["barrel does not glow: no glow to turn off"]
+
+
+@pytest.mark.parametrize("words,want,side", [
+    ("stick the nose onto the head's front", ["move nose --onto head --side front"], "front"),
+    ("move the nose onto the head at the front", ["move nose --onto head --side front"], "front"),
+    ("put the nose onto the head's left side", ["move nose --onto head --side left"], "left"),
+    ("put the nose on the head's back", ["move nose --onto head --side back"], "back"),
+])
+def test_a_side_said_after_onto_its_object_is_that_side(tmp_path, words, want, side):
+    """W9: "onto the head's front" put the nose on top ('did not use: front')."""
+    assert dry(tmp_path, NOSE, words) == want
+    assert _on_face(_ran(tmp_path, NOSE, want), "nose", "head", side)
+
+
+THREE = "add cube rock 1; add cone tree 1 --at 2,0,0; add sphere bush 1 --at 4,0,0"
+
+
+@pytest.mark.parametrize("words,want,left", [
+    ("remove the bush so only the rock and the tree are left", ["delete bush"], {"rock", "tree"}),
+    ("remove everything except the rock", ["delete tree", "delete bush"], {"rock"}),
+    ("remove the bush but keep the rock", ["delete bush"], {"rock", "tree"}),
+    ("remove the tree and the bush so only the rock is left", ["delete tree", "delete bush"], {"rock"}),
+    ("delete all except the bush", ["delete rock", "delete tree"], {"bush"}),
+    ("remove everything but the rock", ["delete tree", "delete bush"], {"rock"}),
+    ("remove the tree and the bush", ["delete tree", "delete bush"], {"rock"}),
+    ("remove the bush from the tree", ["delete bush"], {"rock", "tree"}),
+    ("don't remove the rock, make it red", ["color rock red"], {"rock", "tree", "bush"}),
+    ("remove the rock and the tree is fine", ["delete rock"], {"tree", "bush"}),
+    ("delete the rock, all done", ["delete rock"], {"tree", "bush"}),             # ('all' after no verb: no delete all)
+    ("make the rock red and delete everything else", ["color rock red", "delete tree", "delete bush"], {"rock"}),
+    ("keep the rock, remove the rest", ["delete tree", "delete bush"], {"rock"}),
+    ("only the rock should stay, delete the others", ["delete tree", "delete bush"], {"rock"}),
+])
+def test_a_delete_never_takes_what_the_words_keep(tmp_path, words, want, left):
+    """W10: 'remove the bush but keep the rock' deleted the rock, 'remove everything except the rock' too, and 'the bush'
+    after 'and' was dropped: the kept object is read over the whole request, every other object named goes."""
+    assert dry(tmp_path, THREE, words) == want
+    assert set(_ran(tmp_path, THREE, want).objects) == left
+
+
+def test_slab_words_on_a_mesh_with_no_slab_delete_nothing(tmp_path):
+    """W10: 'remove the slab from the box' deleted the box (no slab under it): the words are taken, with a note."""
+    path = _scene(tmp_path, BOX)
+    ok, res = run("ask 'remove the slab from the box' --dry", scene=path)
+    msg = res[-1]["message"]
+    assert not ok and "no 3D edit found" in msg and "delete" not in msg and "no base slab found on box" in msg, msg
+    ok, res = run("ask 'remove the base from the box, make it red' --dry", scene=path)
+    assert ok and res[-1]["data"]["lines"] == ["color box red"]
+    assert res[-1]["data"]["notes"] == ["no base slab found on box: nothing to cut off"]
+
+
+@pytest.mark.parametrize("words,want,size", [
+    ("rotate it 180 degrees, red", ["rotate box z 180", "color box red"], (1, 1, 1)),
+    ("rotate it 90 degrees, 2 m tall", ["rotate box z 90", "fit box 2 height"], (2, 2, 2)),
+    ("turn it 90 degrees, 50% smaller", ["rotate box z 90", "scale box 0.5"], (0.5, 0.5, 0.5)),
+    ("make it 2 m wide, rotate it 90 degrees, 1 m deep", ["fit box 2 width", "rotate box z 90", "fit box 1 depth"],
+     (1, 1, 1)),
+    ("rotate it 90 degrees, 2 m wide and 1 m deep", ["rotate box z 90", "size box 2,1,-"], (2, 1, 1)),
+    ("rotate it 90 degrees, then 2 m to the left", ["rotate box z 90", "move box -2,0,0"], (1, 1, 1)),   # (a move)
+    # (a clause that turns on its own still carries the turn)
+    ("rotate 90 on z and 45 on x", ["rotate box z 90", "rotate box x 45"], None),
+    ("rotate it 90 degrees, then 45", ["rotate box z 90", "rotate box z 45"], None),
+])
+def test_a_colour_or_a_size_after_a_turn_is_no_turn(tmp_path, words, want, size):
+    """W11: a clause with no verb after a turn got 'rotate' put in front: 'red' and '2 m tall' became more turns."""
+    assert dry(tmp_path, BOX, words) == want
+    sc = _ran(tmp_path, BOX, want)
+    if size is not None:
+        lo, hi = _bounds(sc, "box")
+        assert np.allclose(hi - lo, size, atol=1e-6), hi - lo
+
+
+def test_the_bench_slab_request_keeps_the_robot_and_drops_the_slab(tmp_path, _isolated_data):
+    """W12: the slab described ('a big flat floor slab about 3 cm thick ..., much wider than the robot') was read as
+    'add plane --size 0.03' and 'scale robot 1.5,1,1', and robot_only.glb held the plane alone."""
+    from chimera3d.io.gltf import parse_glb
+    glb = tmp_path / "robot.glb"
+    ok, res = run(f"open {_robot_on_slab(str(tmp_path / 'slab.c3d'))}; export {glb}", scene=str(tmp_path / "x.c3d"))
+    assert ok, res[-1]["message"]
+    words = ("The robot (object robot) came from a 3D generator, which put it on a big flat floor slab about 3 cm thick "
+             "at the very bottom, much wider than the robot. Remove the slab so only the robot is left, put the robot on "
+             "the floor (z=0) in the middle, and export it as robot_only.glb.")
+    out = tmp_path / "out"
+    ok, res = run(f"open {glb}; ask {shlex.quote(words)} --out {out}", scene=str(tmp_path / "head.c3d"))
+    assert ok, res[-1]["message"]
+    assert res[-1]["data"]["lines"][:3] == ["clean robot --slab", "center robot xy", "ground robot"]
+    doc, _ = parse_glb((out / "robot_only.glb").read_bytes(), "robot_only.glb")
+    assert len(doc["meshes"]) == 1
+    acc = doc["accessors"][doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"]]
+    size = np.subtract(acc["max"], acc["min"])                         # (glTF is Y-up: x, height, depth)
+    assert np.allclose(size, (0.4, 0.5, 0.3), atol=0.02), (acc["min"], acc["max"])
+    path = _robot_on_slab(str(tmp_path / "slab2.c3d"))
+    for words in ("it stands on a slab about 3 cm thick", "much wider than the robot"):
+        ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+        assert not ok and "no 3D edit found" in res[-1]["message"], res[-1]
+
+
+def test_all_of_its_textures_is_no_target(tmp_path):
+    """W14: 'keep it 2 m tall with all of its textures' read 'all' as every object: the barrel was resized too."""
+    setup = TEXCRATE.format(img=_poster(tmp_path)) + "; add cube barrel 1 --at 3,0,0"
+    for words, want in (("make the crate red and keep it 2 m tall with all of its textures",
+                         ["color crate red --keep-texture", "fit crate 2 height"]),
+                        ("make the crate red and keep it under 5000 triangles with all of its textures",
+                         ["color crate red --keep-texture", "decimate crate 5000"]),
+                        ("make the crate red and keep it 2 m tall with all the textures",
+                         ["color crate red --keep-texture", "fit crate 2 height"])):
+        lines = dry(tmp_path, "new; " + setup, words)
+        assert lines == want, words
+        sc = _ran(tmp_path, "new; " + setup, lines)
+        lo, hi = _bounds(sc, "barrel")
+        assert np.allclose(hi - lo, 1.0) and _textured(sc), words
+    assert dry(tmp_path, "new; " + setup, "remove all the textures") == ["texture all none"]     # ('all' still all)
+
+
+# ---------------------------------------------------------------------------------------------- several objects
+LIST2 = "add cube crate 1; add cylinder barrel 0.5 1 --at 2,0,0"
+LIST3 = LIST2 + "; add sphere ball 0.5 --at -2,0,0"
+
+
+def _colour(sc, name):
+    mats = sc.objects[name].materials
+    return tuple(sc.materials[mats[0]].color[:3]) if mats else None
+
+
+@pytest.mark.parametrize("words,want", [
+    ("make the crate and the barrel red", ["color crate red", "color barrel red"]),
+    ("paint the crate and barrel blue", ["color crate blue", "color barrel blue"]),
+    ("scale the crate and the barrel by 2", ["scale crate 2", "scale barrel 2"]),
+    ("rotate the crate and the barrel 45 degrees", ["rotate crate z 45", "rotate barrel z 45"]),
+    ("the crate and the barrel should be red", ["color crate red", "color barrel red"]),
+    ("make the crate and the barrel red, 2 m tall",
+     ["color crate red", "color barrel red", "fit crate 2 height", "fit barrel 2 height"]),
+    ("make the crate and the barrel red, then rotate them 90 degrees",
+     ["color crate red", "color barrel red", "rotate crate z 90", "rotate barrel z 90"]),
+    ("the crate and the barrel, make them red", ["color crate red", "color barrel red"]),
+    ("turn the crate and the barrel half a turn, clockwise", ["rotate crate z -180", "rotate barrel z -180"]),
+    ("smooth the crate, the barrel and the ball", ["smooth crate", "smooth barrel", "smooth ball"]),
+    ("move the crate and the barrel 1 m to the left", ["move crate -1,0,0", "move barrel -1,0,0"]),
+    # (as before: each its own edit, a delete names both, one verb each)
+    ("make the crate red and the barrel blue", ["color crate red", "color barrel blue"]),
+    ("delete the crate and the barrel", ["delete crate", "delete barrel"]),
+    ("rotate the crate and make the barrel red", ["rotate crate z 90", "color barrel red"]),
+    ("Rotate the crate. The barrel should be red.", ["rotate crate z 90", "color barrel red"]),    # (two sentences)
+    # (F2: an amount said for each object is that object's; an object named after the edit gets the same)
+    ("scale the crate by 2 and the barrel by 3", ["scale crate 2", "scale barrel 3"]),
+    ("rotate the crate 90 and the barrel 45", ["rotate crate z 90", "rotate barrel z 45"]),
+    ("decimate the crate to 50% and the barrel to 25%", ["decimate crate 0.5", "decimate barrel 0.25"]),
+    ("resize the crate to 2 and the barrel to 3", ["scale crate 2", "scale barrel 3"]),
+    ("scale the crate by 2 and the barrel", ["scale crate 2", "scale barrel 2"]),
+    ("scale the crate by 2, the barrel by 3 and the ball by 4", ["scale crate 2", "scale barrel 3", "scale ball 4"]),
+])
+def test_cm1_every_object_named_gets_the_edit(tmp_path, words, want):
+    """CM1: 'make the crate and the barrel red' coloured only the barrel and 'scale the crate and the barrel by 2' found
+    no edit: the list was cut at 'and' and the edit went to the last object alone. Each one named gets it now, one line
+    each (color, scale and rotate take one object), in the order named, and the lines run as written."""
+    lines = dry(tmp_path, LIST3, words)
+    assert lines == want
+    sc = _ran(tmp_path, LIST3, lines)
+    if "color crate red" in lines and "color barrel red" in lines:
+        assert _colour(sc, "crate") == _colour(sc, "barrel") != _colour(sc, "ball")    # (the ball, not named: its own)
+
+
+def test_cm1_three_objects_listed_and_a_missing_one(tmp_path):
+    """CM1: a list of three gets one line each; an object that is not in the scene never gets another's edit: its
+    clause is left out and the note says it is not there."""
+    lines = dry(tmp_path, LIST3, "make the crate, the barrel and the ball red")
+    assert lines == ["color crate red", "color barrel red", "color ball red"]
+    sc = _ran(tmp_path, LIST3, lines)
+    assert _colour(sc, "crate") == _colour(sc, "barrel") == _colour(sc, "ball")
+    path = _scene(tmp_path, "add cube crate 1", "one.c3d")
+    for words, want, note in (
+            ("make the crate red and the barrel blue", ["color crate red"],
+             "left out 'the barrel blue': no barrel in the scene (objects: crate)"),
+            ("make the crate and the barrel red", ["color crate red"], "no barrel in the scene (objects: crate)")):
+        ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+        assert ok and res[-1]["data"]["lines"] == want and res[-1]["data"]["notes"] == [note], res[-1]
+    ok, res = run("ask 'make the crate red and the barrel blue'", scene=path)
+    from chimera3d.scene import Scene
+    r, g, b = _colour(Scene.load(path), "crate")
+    assert ok and r > 0.5 and b < 0.1, (r, g, b)                    # (red, never the barrel's blue)
+
+
+@pytest.mark.parametrize("words,want,note", [
+    ("make the robot red, the arms blue", ["color robot red"],
+     "left out 'the arms blue': no arms in the scene (objects: robot)"),
+    ("make the robot red and the cactus 2 m tall", ["color robot red"],
+     "left out 'the cactus 2 m tall': no cactus in the scene (objects: robot)"),
+    # (a part that says where it goes or which way it faces, or a word for its own surface: still the robot's)
+    ("make the robot red, the bottom on the floor", ["color robot red", "ground robot"], None),
+    ("rotate the robot 90 degrees, the front facing the camera", ["rotate robot z 90", "face robot"], None),
+    ("make the robot red and the edges smooth", ["color robot red", "smooth robot"], None),
+])
+def test_cm1_a_clause_about_something_not_in_the_scene_is_left_out(tmp_path, words, want, note):
+    """CM1: 'make the robot red, the arms blue' coloured the whole robot blue (its arms are no object): a clause whose
+    object is not in the scene is left out with a note; a part that places or turns it is still about it."""
+    path = _scene(tmp_path, "add cube robot 0.4,0.3,0.5")
+    ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+    assert ok and res[-1]["data"]["lines"] == want, res[-1]
+    assert (note in res[-1]["data"]["notes"]) if note else not any("left out" in n for n in res[-1]["data"]["notes"])
+    _ran(tmp_path, "add cube robot 0.4,0.3,0.5", want)
+
+
+@pytest.mark.parametrize("words", ["remove both", "delete both of them", "remove both of them"])
+def test_cm2_both_with_two_objects_deletes_both(tmp_path, words):
+    """CM2: 'remove both' found no edit. With two objects it deletes both, each by name (never 'delete all', which
+    takes the lights and cameras too)."""
+    lines = dry(tmp_path, LIST2 + "; light point lamp", words)
+    assert lines == ["delete crate", "delete barrel"]
+    sc = _ran(tmp_path, LIST2 + "; light point lamp", lines)
+    assert set(sc.objects) == {"lamp"}
+
+
+def test_cm2_both_with_three_objects_names_none(tmp_path):
+    """CM2: with three or more objects 'both' names none of them for sure: no line, a note naming the objects. Right
+    after a list of two, 'both' is those two."""
+    assert dry(tmp_path, "new; " + LIST2, "make both red") == ["color all red"]
+    assert dry(tmp_path, "new; " + LIST2, "make them both red") == ["color all red"]
+    path = _scene(tmp_path, LIST3, "three.c3d")
+    for words in ("make both red", "make them both red", "remove both", "delete both of them"):
+        ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+        msg = res[-1]["message"]
+        assert not ok and "no 3D edit found" in msg and \
+            "'both' is two objects, and the scene has 3: crate, barrel, ball. say which two" in msg, msg
+    assert dry(tmp_path, "new; " + LIST3, "make the crate and the barrel red, then make both blue") == [
+        "color crate red", "color barrel red", "color crate blue", "color barrel blue"]
+    assert dry(tmp_path, "new; " + LIST3, "fill both holes") == ["fill-holes all"]      # ('both holes': as before)
+
+
+@pytest.mark.parametrize("words,want,rot", [
+    ("turn it half a turn, clockwise", ["rotate box z -180"], (0, 0, 180)),
+    ("rotate it 90 degrees, around the x axis", ["rotate box x 90"], (90, 0, 0)),
+    ("turn it around the y axis, half a turn", ["rotate box y 180"], (0, 180, 0)),
+    ("turn it to the left, 45 degrees", ["rotate box z 45"], (0, 0, 45)),
+    ("turn it clockwise, 45 degrees", ["rotate box z -45"], (0, 0, -45)),
+    ("rotate it 90 degrees, clockwise, in place", ["rotate box z -90 --about center"], (0, 0, -90)),
+    ("turn it to the left", ["rotate box z 90"], (0, 0, 90)),        # (as 'rotate it to the left'; right was a turn)
+    # (a clause that says again what the turn said is a turn of its own)
+    ("rotate 90 on z and 45 on x", ["rotate box z 90", "rotate box x 45"], None),
+    ("rotate it 90 degrees, then 45", ["rotate box z 90", "rotate box z 45"], None),
+    ("rotate it 90 degrees around z, and around x", ["rotate box z 90", "rotate box x 90"], None),
+])
+def test_cm3_one_turn_is_one_rotate(tmp_path, words, want, rot):
+    """CM3: 'turn it half a turn, clockwise' gave two turns (z 180, then z -90) and 'rotate it 90 degrees, around the x
+    axis' two more (z 90, x 90): a clause with no verb that only adds the direction, axis, pivot or angle the turn
+    before it left open is that turn."""
+    setup = "add cube box 2,1,0.5"
+    lines = dry(tmp_path, setup, words)
+    assert lines == want
+    sc = _ran(tmp_path, setup, lines)
+    if rot is not None:                                 # (the turn it made, as a matrix: Euler angles are not unique)
+        from chimera3d.scene import compose_matrix
+        got = sc.objects["box"].local_matrix()[:3, :3]
+        assert np.allclose(got, compose_matrix((0, 0, 0), rot, (1, 1, 1))[:3, :3], atol=1e-6), \
+            sc.objects["box"].rotation
+
+
+def test_cm3_a_turn_carried_on_stays_on_its_object(tmp_path):
+    """'rotate the crate 90 degrees, then 45' turned every object the second time (rotate all z 45): a bare number
+    after a turn is that object's turn."""
+    lines = dry(tmp_path, LIST2, "rotate the crate 90 degrees, then 45")
+    assert lines == ["rotate crate z 90", "rotate crate z 45"]
+    sc = _ran(tmp_path, LIST2, lines)
+    assert np.allclose(sc.objects["barrel"].rotation, 0) and np.isclose(sc.objects["crate"].rotation[2], 135)
+    assert dry(tmp_path, "new; " + LIST2, "turn the crate left, 45") == ["rotate crate z 45"]
+
+
+@pytest.mark.parametrize("words,want", [
+    ("make it a light shade of blue", ["color crate lightblue"]),
+    ("make it a light tint of green", ["color crate lightgreen"]),
+    ("make it a dark shade of green", ["color crate darkgreen"]),
+    ("give it a light red colour", ["color crate red"]),
+    ("add a light wood floor", ["add plane"]),
+    # (a lamp is still a lamp)
+    ("add a light", ["light point"]),
+    ("put a light above it", ["light point --side above"]),
+    ("add a light blue light", ["light point --color lightblue"]),
+])
+def test_cm4_light_before_a_colour_or_a_shade_is_no_lamp(tmp_path, words, want):
+    """CM4: 'a light shade of blue', 'a light red colour' and 'a light wood floor' added a point light: 'light' before a
+    colour or a shade noun (wood, shade, tint, colour, finish ...) is a colour word there, never a lamp (as the agent
+    reads it). 'A light wood colour' names no colour the core knows, so it is still no edit, but never a lamp."""
+    lines = dry(tmp_path, CRATE, words)
+    assert lines == want
+    _ran(tmp_path, CRATE, lines)
+
+
+@pytest.mark.parametrize("words", ["give the crate a light wood colour", "give it a light finish",
+                                   "make it a light colour"])
+def test_cm4_a_light_wood_colour_adds_no_lamp(tmp_path, words):
+    """CM4: with no colour the core knows for it, the words stay no edit (never a point light)."""
+    ok, res = run(f"ask {shlex.quote(words)} --dry", scene=_scene(tmp_path, CRATE))
+    assert not ok and "no 3D edit found" in res[-1]["message"], res[-1]
+
+
+# ---------------------------------------------------------------------------------------------- review of CM1-CM4
+@pytest.mark.parametrize("words,want", [
+    ("hide the crate, the barrel blue", ["hide crate", "color barrel blue"]),
+    ("rotate the crate, the barrel red", ["rotate crate z 90", "color barrel red"]),
+    ("smooth the crate, the barrel 2 m tall", ["smooth crate", "fit barrel 2 height"]),
+    ("decimate the crate, the barrel red", ["decimate crate 0.5", "color barrel red"]),
+    ("smooth the crate and the barrel twice as big", ["smooth crate", "scale barrel 2"]),
+    ("ground the crate, and the barrel 2 m tall", ["ground crate", "fit barrel 2 height"]),
+    # (a verb alone still waits on the words of its own kind after the next object: the list's)
+    ("rotate the crate and the barrel 45 degrees", ["rotate crate z 45", "rotate barrel z 45"]),
+    ("smooth the crate and the barrel twice", ["smooth crate 2", "smooth barrel 2"]),
+    ("hide the crate and the barrel", ["hide crate", "hide barrel"]),
+])
+def test_f1_a_verb_alone_keeps_its_edit_when_the_next_object_has_its_own(tmp_path, words, want):
+    """Review F1: 'hide the crate, the barrel blue' hid both and coloured both blue: a clause that is a verb and its
+    object waited for the next object as a list, whatever the next one said. It waits only when the next clause's own
+    words make no edit, or one of the same kind (a turn's angle); 'the barrel blue' is the barrel's own edit."""
+    lines = dry(tmp_path, LIST3, words)
+    assert lines == want
+    sc = _ran(tmp_path, LIST3, lines)
+    if words.startswith("hide the crate, the barrel blue"):
+        assert not sc.objects["crate"].visible and sc.objects["barrel"].visible
+        assert _colour(sc, "crate") != _colour(sc, "barrel")
+    if words.startswith("rotate the crate, the barrel red"):
+        assert np.allclose(sc.objects["barrel"].rotation, 0) and _colour(sc, "crate") != _colour(sc, "barrel")
+
+
+def test_f2_each_object_keeps_the_amount_said_for_it(tmp_path):
+    """Review F2: 'scale the crate by 2 and the barrel by 3' made the crate 3x3x3: a clause with its own amount was
+    read as a verb alone. Each object keeps its own amount, and one named after the edit gets the same."""
+    sc = _ran(tmp_path, LIST3, dry(tmp_path, LIST3, "scale the crate by 2 and the barrel by 3"))
+    lo, hi = _bounds(sc, "crate")
+    assert np.allclose(hi - lo, [2, 2, 2])
+    lo, hi = _bounds(sc, "barrel")
+    assert np.allclose(hi - lo, [1.5, 1.5, 3])
+    sc = _ran(tmp_path, "new; " + LIST3, dry(tmp_path, "new; " + LIST3, "rotate the crate 90 and the barrel 45"))
+    assert np.isclose(sc.objects["crate"].rotation[2], 90) and np.isclose(sc.objects["barrel"].rotation[2], 45)
+
+
+@pytest.mark.parametrize("words,want", [
+    ("add a light red above it", ["light point --color red --side above"]),
+    ("put a light white above the crate", ["light point --color white --side above --aim crate"]),
+    ("place a light red behind it", ["light point --color red --side back"]),
+    ("add a light white", ["light point --color white"]),
+    ("add a light gold", ["light point --color gold"]),
+    # (a colour still: no add, put or place before it, or a colour word after it)
+    ("give it a light red colour", ["color crate red"]),
+    ("make it a light red", ["color crate red"]),
+    ("give it a light sea green colour", ["color crate lightseagreen"]),
+])
+def test_f3_a_lamp_asked_for_with_its_colour_is_a_lamp(tmp_path, words, want):
+    """Review F3: 'add a light red above it' recoloured the crate red ('did not use: add light above'): 'light' before a
+    colour was always read as a shade. A lamp added, put or placed with its colour is a lamp again; 'a light red colour'
+    and 'make it a light red' stay a colour on the model."""
+    lines = dry(tmp_path, CRATE, words)
+    assert lines == want
+    sc = _ran(tmp_path, CRATE, lines)
+    lamps = [o for o in sc.objects.values() if o.kind == "light"]
+    assert (len(lamps) == 1 and _colour(sc, "crate") is None) if want[0].startswith("light") else not lamps
+
+
+@pytest.mark.parametrize("words", ["turn the camera to the left", "turn the camera to the right",
+                                   "rotate the camera 90 degrees", "turn off the light on the left",
+                                   "turn the light on the left off", "turn the view to the left"])
+def test_f4_turning_a_camera_light_or_view_turns_no_model(tmp_path, words):
+    """Review F4: 'turn the camera to the left' (a camera called cam) and 'turn off the light on the left' turned the
+    crate 90 degrees: a turn of a camera, a light or the view, or a light switched, is no turn of the model."""
+    path = _scene(tmp_path, "add cube crate 1; camera cam --at 0,-5,1; light point lamp --at -2,0,3; "
+                            "light point lamp2 --at 2,0,3")
+    ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+    assert not ok and "no 3D edit found" in res[-1]["message"], res[-1]
+
+
+def test_f4_turn_its_front_to_a_side_faces_that_side(tmp_path):
+    """Review F4: 'turn its front to the left' turned +90 (its front to +x, the right as the camera sees it), unlike
+    'turn it to face left': both face it left now. A turn of the model to a side, or of a camera named as the object,
+    still turns."""
+    for words in ("turn its front to the left", "turn it to face left"):
+        lines = dry(tmp_path, "new; " + CRATE, words)
+        assert lines == ["rotate crate z -90"], words
+    sc = _ran(tmp_path, CRATE, ["rotate crate z -90"])
+    front = sc.objects["crate"].local_matrix()[:3, :3] @ np.array([0.0, -1.0, 0.0])
+    assert np.allclose(front, [-1, 0, 0], atol=1e-9)                     # (-x: the left as the camera sees it)
+    assert dry(tmp_path, "new; " + CRATE, "turn it to the left") == ["rotate crate z 90"]
+    assert dry(tmp_path, "new; " + CRATE + "; camera cam --at 0,-5,1", "turn cam to the left") == ["rotate cam z 90"]
+
+
+def test_f5_both_and_them_in_a_command_line_are_read_by_the_words(tmp_path):
+    """Review F5: 'color both red', 'hide both' and 'move them up 1 m' passed as command lines with 'both' or 'them' as
+    the object and failed as written; with three objects the failure offered 'color all red'. The words read them:
+    the two there are, the objects just named, or a note."""
+    for words, want in (("color both red", ["color all red"]), ("hide both", ["hide all"]),
+                        ("ground both", ["ground all"]), ("move both up 1 m", ["move all 0,0,1"])):
+        lines = dry(tmp_path, "new; " + LIST2 + "; light point lamp --at 0,0,3", words)
+        assert lines == want, words
+        sc = _ran(tmp_path, "new; " + LIST2 + "; light point lamp --at 0,0,3", lines)
+        assert np.allclose(sc.objects["lamp"].location, [0, 0, 3]) and sc.objects["lamp"].visible
+    ok, res = run("ask 'color both red' --dry", scene=_scene(tmp_path, LIST3, "three.c3d"))
+    assert not ok and "'both' is two objects, and the scene has 3: crate, barrel, ball. say which two" in \
+        res[-1]["message"] and "color all" not in res[-1]["message"], res[-1]["message"]
+    lines = dry(tmp_path, "new; " + LIST3, "make the crate and the barrel red, then move them up 1 m")
+    assert lines == ["color crate red", "color barrel red", "move crate 0,0,1", "move barrel 0,0,1"]
+    sc = _ran(tmp_path, "new; " + LIST3, lines)
+    assert np.isclose(_bounds(sc, "barrel")[0][2], 1) and np.isclose(_bounds(sc, "ball")[0][2], 0)
+    lines = dry(tmp_path, "new; " + LIST3, "make the crate and the barrel red, then join them")
+    assert lines == ["color crate red", "color barrel red", "join crate,barrel"]      # (never 'join them' or all)
+    assert set(_ran(tmp_path, "new; " + LIST3, lines).objects) == {"crate", "ball"}
+
+
+@pytest.mark.parametrize("words,left", [
+    ("make it red and the barrel blue", "the barrel blue"),
+    ("make the crate red, then make the barrel blue", "make the barrel blue"),
+    ("make the crate red. Make the barrel blue.", "make the barrel blue"),
+    ("make the crate red and barrel blue", "barrel blue"),
+])
+def test_f6_an_edit_for_an_object_not_there_never_goes_to_another(tmp_path, words, left):
+    """Review F6: with only a crate, 'make it red and the barrel blue' (or 'then make the barrel blue', or 'and barrel
+    blue') left the crate blue: only a clause starting with 'the <noun>' after an object named by name was checked. The
+    barrel's clause is left out now, with a note, after 'it' too, after a verb, and with no 'the'."""
+    path = _scene(tmp_path, CRATE)
+    ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+    assert ok and res[-1]["data"]["lines"] == ["color crate red"], res[-1]
+    assert res[-1]["data"]["notes"] == [f"left out '{left}': no barrel in the scene (objects: crate)"]
+    r, g, b = _colour(_ran(tmp_path, CRATE, res[-1]["data"]["lines"]), "crate")
+    assert r > 0.5 and b < 0.1
+
+
+@pytest.mark.parametrize("words,want", [
+    ("make the crate red and the floor grey", ["color crate red"]),               # (the floor's, never a ground)
+    # (still the crate's, or its first word: a part that places it, its own look, a noun said for it before)
+    ("make the crate red, then put it on the floor", ["color crate red", "ground crate"]),
+    ("make the crate red and the bottom on the floor", ["color crate red", "ground crate"]),
+    ("make the crate red and the edges smooth", ["color crate red", "smooth crate"]),
+    ("make the crate red, then cut the bottom 3 cm off", ["color crate red", "cut crate bottom 0.03"]),
+    ("make the car red, the car 2 m tall", ["color crate red", "fit crate 2 height"]),
+    ("make the background navy and the car blue", ["world navy", "color crate blue"]),
+    ("make it red and the cube shiny", ["color crate red", "material crate glossy"]),
+])
+def test_f6_what_is_left_out_and_what_stays(tmp_path, words, want):
+    """Review F6: 'make the crate red and the floor grey' coloured the crate grey and grounded it. A clause about a
+    floor (or another object) that is not there is left out; one about the crate's own parts or look, or a noun the
+    request already used for it, or the first word for a model after the background, is not."""
+    assert dry(tmp_path, CRATE, words) == want
+    _ran(tmp_path, CRATE, want)
+
+
+@pytest.mark.parametrize("words,want", [
+    ("clean the crate and the barrel", ["clean crate", "clean barrel"]),
+    ("fix the crate and the barrel", ["clean crate", "merge crate", "fill-holes crate", "normals crate recalc",
+                                      "clean barrel", "merge barrel", "fill-holes barrel", "normals barrel recalc"]),
+    ("fill the holes in the crate and the barrel", ["fill-holes crate", "fill-holes barrel"]),
+    ("remove the texture from the crate and the barrel", ["texture crate none", "texture barrel none"]),
+    ("make the crate and the barrel stand on the floor", ["ground crate", "ground barrel"]),
+    ("have the crate and the barrel face the front", ["face crate", "face barrel"]),
+    ("make the crate red; the barrel too", ["color crate red", "color barrel red"]),
+    ("make the crate red, the barrel as well", ["color crate red", "color barrel red"]),
+    ("rotate the crate 90 degrees and the barrel", ["rotate crate z 90", "rotate barrel z 90"]),
+    ("join the crate and the barrel", ["join crate,barrel"]),
+    ("join the crate, the barrel and the ball", ["join crate,barrel,ball"]),
+])
+def test_f7_objects_named_around_an_edit_each_get_it(tmp_path, words, want):
+    """Review F7: 'clean the crate and the barrel' cleaned the crate alone, 'make the crate and the barrel stand on the
+    floor' grounded the barrel alone, 'join the crate and the barrel' joined all three: an object named after the edit
+    gets it too (and ', the barrel too'), a list waits on a verb after its last object, and join joins those named."""
+    path = _scene(tmp_path, LIST3)
+    ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+    assert ok and res[-1]["data"]["lines"] == want and res[-1]["data"]["notes"] == [], res[-1]
+    sc = _ran(tmp_path, LIST3, want)
+    if words == "join the crate and the barrel":
+        assert set(sc.objects) == {"crate", "ball"}
+    if words.startswith("make the crate red"):
+        assert _colour(sc, "crate") == _colour(sc, "barrel") != _colour(sc, "ball")
+
+
+def test_f7_an_object_said_alone_after_a_new_sentence_is_named_in_a_note(tmp_path):
+    """Review F7: 'make the crate red. The barrel.' dropped the barrel without a word."""
+    ok, res = run("ask 'make the crate red. The barrel.' --dry", scene=_scene(tmp_path, LIST3))
+    assert ok and res[-1]["data"]["lines"] == ["color crate red"] and \
+        res[-1]["data"]["notes"] == ["did not use: barrel"], res[-1]
+
+
+@pytest.mark.parametrize("words,want", [
+    ("rotate it around the origin, 45 degrees", ["rotate crate z 45 --about origin"]),
+    ("turn it around the origin, a quarter turn", ["rotate crate z 90 --about origin"]),
+    ("rotate it around its centre, 90 degrees", ["rotate crate z 90 --about center"]),
+    ("rotate it 45 degrees, around its centre", ["rotate crate z 45 --about center"]),
+    ("turn it around the origin, clockwise", ["rotate crate z -180 --about origin"]),     # ('around': half a turn)
+    ("rotate it around the origin", ["rotate crate z 180 --about origin"]),
+])
+def test_f8_a_pivot_before_or_after_the_angle_is_one_turn(tmp_path, words, want):
+    """Review F8: 'rotate it around the origin, 45 degrees' turned 180 and then 45 more, and 'rotate it 45 degrees,
+    around its centre' moved the crate to the middle of the world (center crate): a pivot said before the angle or
+    after it is one turn about that pivot."""
+    setup = "add cube crate 1 --at 2,1,0"
+    lines = dry(tmp_path, setup, words)
+    assert lines == want
+    sc = _ran(tmp_path, setup, lines)
+    lo, hi = _bounds(sc, "crate")
+    if "center" in want[0]:
+        assert np.allclose((lo + hi) / 2, [2, 1, 0.5])                    # (turned in place, never moved)
+
+
+@pytest.mark.parametrize("words,want", [
+    ("move it up 1 m, then half a turn", ["move crate 0,0,1", "rotate crate z 180"]),
+    ("move it 2 m to the left, a quarter turn", ["move crate -2,0,0", "rotate crate z 90"]),
+    ("raise it 1 m, a quarter turn clockwise", ["move crate 0,0,1", "rotate crate z -90"]),
+    ("move it up 1 m, then 45 degrees", ["move crate 0,0,1", "rotate crate z 45"]),
+])
+def test_f9_a_turn_after_a_move_is_a_turn(tmp_path, words, want):
+    """Review F9: after a move, 'then half a turn' was read as one more move ('did not use: move' in the answer, a word
+    never typed there): words only a turn says, with no distance, are a turn."""
+    path = _scene(tmp_path, CRATE)
+    ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+    assert ok and res[-1]["data"]["lines"] == want and res[-1]["data"]["notes"] == [], res[-1]
+    _ran(tmp_path, CRATE, want)
+
+
+def test_f10_both_about_axes_or_its_parts_is_no_two_objects(tmp_path):
+    """Review F10: with three objects 'rotate it 90 degrees on both x and y' and 'make both of its sides red' found no
+    edit ("'both' is two objects ..."): 'both' before an axis or 'of its' is no two objects. 'Delete both objects' and
+    'remove both models' found no edit with two: they are both."""
+    path = _scene(tmp_path, LIST3, "three.c3d")
+    for words, want in (("rotate it 90 degrees on both x and y", ["rotate all x 90", "rotate all y 90"]),
+                        ("make both of its sides red", ["color all red"])):
+        ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+        assert ok and res[-1]["data"]["lines"] == want and not any("'both'" in n for n in res[-1]["data"]["notes"]), \
+            res[-1]
+    for words in ("delete both objects", "remove both models", "delete both of the objects"):
+        lines = dry(tmp_path, "new; " + LIST2 + "; light point lamp --at 0,0,3", words)
+        assert lines == ["delete crate", "delete barrel"], words
+        assert set(_ran(tmp_path, "new; " + LIST2 + "; light point lamp --at 0,0,3", lines).objects) == {"lamp"}
+
+
+# ---------------------------------------------------------------- R6 real runs: one reading of 'no glow' (CR6)
+
+@pytest.mark.parametrize("words,off,span", [
+    ("don't forget to make it glow", False, None),          # a glow asked for: the not is said of forgetting
+    ("do not forget to make it glow", False, None),
+    ("never forget to make it glow", False, None),
+    ("don't forget the glow", False, None),
+    ("make it non-glowing red", True, "non-glowing"),
+    ("a non glowing sign", True, "non glowing"),
+    ("make it non-emissive", True, "non-emissive"),
+    ("switch off the neon glow", True, "switch off the neon glow"),     # (the span ended at 'neon')
+    ("turn the neon glow off", True, "turn the neon glow off"),
+    ("remove the neon glow", True, "remove the neon glow"),
+    ("no neon glow", True, "no neon glow"),
+    ("do not forget to turn off the glow", True, "turn off the glow"),
+    ("glow in the dark", False, None),                       # (paint: neither, as before)
+    ("make it glow in the dark", False, None),
+])
+def test_cr6_one_reading_of_no_glow(words, off, span):
+    """The last round's notes: "don't forget to make it glow" read as no glow, 'non-glowing' as a glow, and the span
+    of 'switch off the neon glow' ended at 'neon'. The agent loop shares glow_off and glow_off_says."""
+    assert W.glow_off(words) is off, words
+    low = words.lower()
+    got = [low[a:b] for a, b in W.glow_off_says(low)]
+    assert got == ([span] if span else []), (words, got)
+
+
+def test_cr6_ask_reads_the_glow_the_same_way(tmp_path):
+    """With a sign in the scene: "don't forget to make it glow" said 'nothing here glows: no glow to turn off', and
+    'make it non-glowing red' wrote 'material sign emissive red'. Each line runs as written."""
+    for setup, words, want in (("add cube sign 1", "don't forget to make it glow", ["material sign emissive"]),
+                               ("add cube sign 1", "do not forget to make it glow", ["material sign emissive"]),
+                               ("add cube sign 1", "make it non-glowing red", ["color sign red"]),
+                               ("add cube sign 1; material sign neon pink", "make it non-glowing red",
+                                ["material sign matte", "color sign red"]),
+                               ("add cube sign 1; material sign neon pink", "switch off the neon glow",
+                                ["material sign matte"])):
+        lines = dry(tmp_path, "new; " + setup, words)
+        assert lines == want, (words, lines)
+        sc = _ran(tmp_path, "new; " + setup, lines)
+        glows = any(float(m.emission_strength) > 0 for m in sc.materials.values())
+        assert glows is ("forget" in words), words
+
+
+# ---------------------------------------------------------------- R6 real runs: an export that names objects (CR10)
+
+@pytest.mark.parametrize("words,want", [
+    ("export the crate and the barrel", ["export crate,barrel"]),
+    ("export the crate", ["export crate"]),
+    ("export crate and barrel as props.glb", ["export props.glb --obj crate,barrel"]),
+    ("export the crate and the barrel for mixxer", ["export crate,barrel mixxer"]),
+    ("save the barrel as barrel.obj", ["export barrel.obj --obj barrel"]),
+    ("export the crate, the barrel and the rock", ["export all"]),          # (every object: all says it)
+    ("export everything", ["export all"]),
+    ("export it", ["export all"]),
+])
+def test_cr10_an_export_writes_the_objects_it_names(tmp_path, words, want):
+    """With a crate, a barrel and a rock, 'export the crate and the barrel' wrote 'export all' (and 'save the barrel as
+    barrel.obj' every object into it): the export takes the objects named after its verb, as export's own list."""
+    setup = "add cube crate 1; add cylinder barrel 0.6 --at 2,0,0; add sphere rock 0.5 --at -2,0,0"
+    lines = dry(tmp_path, setup, words)
+    assert lines == want, (words, lines)
+    path = _scene(tmp_path, setup, "ran.c3d")
+    ok, res = run("; ".join(lines), scene=path)
+    assert ok, res[-1]["message"]
+    n = {"crate,barrel": 2, "crate": 1, "barrel": 1, "all": 3}
+    key = next(k for k in n if f" {k}" in lines[0] or lines[0].endswith(k))
+    assert f"exported {n[key]} objects" in res[-1]["message"] or (n[key] == 1 and "exported " in res[-1]["message"])
+
+
+# ---------------------------------------------------------------- R6 review: each export its own objects (F1)
+
+CRATES = "add cube crate 1; add cylinder barrel 0.6 --at 2,0,0; add sphere rock 0.5 --at -2,0,0"
+
+
+def _glb_nodes(path):
+    """The node names a GLB file holds."""
+    import struct
+    with open(path, "rb") as f:
+        b = f.read()
+    n = struct.unpack("<I", b[12:16])[0]
+    return sorted(x.get("name") for x in json.loads(b[20:20 + n]).get("nodes", []))
+
+
+@pytest.mark.parametrize("words,want", [
+    ("save the crate as crate.glb and the barrel as barrel.glb",
+     ["export crate.glb --obj crate", "export barrel.glb --obj barrel"]),
+    ("export the crate as crate.glb; export the barrel as barrel.glb",
+     ["export crate.glb --obj crate", "export barrel.glb --obj barrel"]),
+    ("make the crate red, export it as crate.glb, then export the barrel as barrel.glb",
+     ["color crate red", "export crate.glb", "export barrel.glb --obj barrel"]),    # ('it': every object, as before)
+    ("export the crate for mixxer and the barrel for blender", ["export crate mixxer", "export barrel blender"]),
+    ("export the crate as crate.obj and everything as all.glb", ["export crate.obj --obj crate", "export all.glb"]),
+    ("export the rock as rock.glb and the crate and barrel as props.glb",
+     ["export rock.glb --obj rock", "export props.glb --obj crate,barrel"]),
+    ("export the crate and the barrel as props.glb", ["export props.glb --obj crate,barrel"]),
+    # a send, a download or 'save the barrel's color' names nothing for the export; everything says every object
+    ("send the crate to the left of the barrel and export everything", ["export all"]),
+    ("move the crate up 1 m, save the barrel's color, and export all of it", ["move crate 0,0,1", "export all"]),
+    ("download the crate and then export everything", ["export all"]),
+    ("save the barrel's color and export the crate", ["export crate"]),
+    ("export only the crate", ["export crate"]),
+    ("export the crate and the box", ["export all"]),          # (a box the scene has not: every object, as before)
+])
+def test_cr10_f1_each_export_writes_the_objects_its_own_clause_names(tmp_path, words, want):
+    """The last round read the names once, from the first export verb anywhere in the request, and put them on every
+    export line: 'save the crate as crate.glb and the barrel as barrel.glb' wrote the crate into barrel.glb, and a
+    'send the crate' elsewhere turned 'export everything' into 'export crate'. Each export line now takes the objects
+    named in its own clause; every line runs, and each file holds what its line names."""
+    lines = dry(tmp_path, CRATES, words)
+    assert lines == want, (words, lines)
+    path = _scene(tmp_path, CRATES, "ran.c3d")
+    ok, res = run("; ".join(lines), scene=path)
+    assert ok, res[-1]["message"]
+    out = os.path.join(os.environ["CHIMERA3D_DATA"], "out")
+    for line in lines:
+        m = re.fullmatch(r"export (\w+)\.glb(?: --obj ([\w,]+))?", line)
+        if m:
+            got = _glb_nodes(os.path.join(out, m.group(1) + ".glb"))
+            assert got == sorted((m.group(2) or "crate,barrel,rock").split(",")), (line, got)
+
+
+@pytest.mark.parametrize("words,want,has", [
+    ("export the crate and the barrel for blender with the lights and the camera",
+     ["export crate,barrel,Camera,key blender"], ("1 camera", "1 light")),
+    ("export the crate with the lights", ["export crate,key"], ("1 light",)),
+    ("export the crate and the camera", ["export crate,Camera"], ("1 camera",)),
+    ("export the crate, the key light and the camera", ["export crate,key,Camera"], ("1 camera", "1 light")),
+    ("export the crate for mixxer with the lights", ["export crate mixxer"], ()),    # (Mixxer: the mesh alone)
+    ("export the camera", ["export all"], ("1 camera", "1 light")),                 # (no part named: every object)
+])
+def test_cr10_f1_a_named_export_keeps_the_lights_and_camera_it_names(tmp_path, words, want, has):
+    """'export the crate and the barrel for blender with the lights and the camera' wrote 'export crate,barrel
+    blender', a file with no light or camera (before the names, 'export all blender' kept both). A light or camera the
+    words name, by its name, as 'the lights' or 'the camera', or with 'with', goes in the list too."""
+    setup = CRATES + "; light spot key; camera"
+    lines = dry(tmp_path, setup, words)
+    assert lines == want, (words, lines)
+    path = _scene(tmp_path, setup, "ran.c3d")
+    ok, res = run("; ".join(lines), scene=path)
+    msg = res[-1]["message"]
+    assert ok and all(h in msg for h in has), msg
+    assert ("light" in msg) == ("1 light" in has) and ("camera" in msg) == ("1 camera" in has), msg
+
+
+# ---------------------------------------------------------------- R6: a height above the floor is a place (CN4)
+
+_ROCKS = "add sphere rock 1 --at 2,0,0.2; add cube box 1"
+
+
+@pytest.mark.parametrize("words,height", [
+    ("put the rock 1 m above the floor", 1.0),
+    ("lift the rock 1 m off the floor", 1.0),
+    ("put the rock with its bottom at 1 m", 1.0),
+    ("move the rock up, the bottom at 1 m", 1.0),
+    ("the rock should float 50 cm above the ground", 0.5),
+    ("put the rock bottom at z=1", 1.0),
+    ("set the rock's base to 2 m", 2.0),
+    ("put the rock at a height of 1 m", 1.0),
+    ("put the rock at height 1 m", 1.0),                    # (CN4-6: close variants read 'fit rock 1 height')
+    ("put the rock at 1 m height", 1.0),
+    ("put the bottom of the rock at 1 m", 1.0),             # (and 'fit rock 1')
+    ("set the bottom of the rock at 1 m", 1.0),
+    ("the bottom of the rock should be 2 m above the floor", 2.0),
+])
+def test_cn4_a_height_above_the_floor_is_a_place_never_a_size(tmp_path, words, height):
+    """'put the rock 1 m above the floor' read 'fit rock 1; ground rock', 'lift the rock 1 m off the floor' 'ground rock',
+    'put the rock with its bottom at 1 m' 'fit rock 1': a height above the floor is where its bottom goes. Its bottom
+    on the floor, then up by it: the lines run, and the rock keeps its size with its bottom at that height."""
+    lines = dry(tmp_path, _ROCKS, words)
+    assert lines == ["ground rock", f"move rock 0,0,{height:g}"], lines
+    sc = _ran(tmp_path, _ROCKS, lines)
+    lo, hi = _bounds(sc, "rock")
+    assert abs(lo[2] - height) < 1e-6 and np.allclose(hi - lo, 1.0, atol=1e-6), (lo, hi)
+
+
+@pytest.mark.parametrize("words", [
+    "put the rock 1 m above the floor", "lift the rock 1 m off the floor", "put the rock with its bottom at 1 m",
+    "move the rock up, the bottom at 1 m", "hang the lamp 2 m above the floor"])
+def test_cn4_a_height_for_a_part_the_scene_does_not_have_makes_no_edit(tmp_path, words):
+    """With no rock, 'move the rock up, the bottom at 1 m' gave 'fit all 1': a height for a part the scene does not
+    have is no edit (ask's 'no 3D edit found' answer, which says which part is not there)."""
+    path = _scene(tmp_path, "add cube box 1; add sphere ball 1 --at 2,0,0")
+    ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+    msg = res[-1]["message"]
+    assert not ok and "no 3D edit found" in msg and re.search(r"no (?:rock|lamp) in the scene", msg), msg
+
+
+def test_cn4_on_another_part_over_a_part_and_with_a_floor_plane(tmp_path):
+    """A part resting on another gets 'ground <obj> --force' (ground alone leaves it there); '2 m above the table' is
+    on the table's top, then up; a plane called floor is the floor, never a part to fit; a new shape goes up after it
+    is made; a light, a lamp or a camera said there is never a fit of a part."""
+    setup = "new; add cube table 1,1,0.75; add sphere rock 0.4 --onto table"    # (new: dry runs on one file)
+    lines = dry(tmp_path, setup, "put the rock 1 m above the floor")
+    assert lines == ["ground rock --force", "move rock 0,0,1"], lines
+    lo, _hi = _bounds(_ran(tmp_path, setup, lines), "rock")
+    assert abs(lo[2] - 1.0) < 1e-6, lo
+    setup = "new; add cube table 1,1,0.75; add sphere rock 0.4 --at 3,0,0"
+    lines = dry(tmp_path, setup, "put the rock 2 m above the table")
+    assert lines == ["move rock --onto table", "move rock 0,0,2"], lines
+    lo, _hi = _bounds(_ran(tmp_path, setup, lines), "rock")
+    assert abs(lo[2] - 2.75) < 1e-6, lo
+    setup = "new; add plane floor 6; add sphere rock 0.4 --at 1,0,0"
+    assert dry(tmp_path, setup, "put the rock 1 m above the floor") == ["ground rock", "move rock 0,0,1"]
+    assert dry(tmp_path, "new; add cube box 1", "add a ball 1 m above the floor") == \
+        ["add sphere", "ground sphere", "move sphere 0,0,1"]
+    for words in ("put a light 2 m above the floor", "add a spot light 3 m above the rock",
+                  "put the camera 1.5 m above the floor"):
+        assert not any(ln.startswith("fit ") for ln in dry(tmp_path, setup, words)), words
+
+
+@pytest.mark.parametrize("words", ["the rock's top should be 1 m above the floor", "put the rock with its top at 1 m",
+                                   "put the rock with its upper surface 1 m above the floor"])
+def test_cn4_a_top_height_puts_its_top_there(tmp_path, words):
+    """A height said of its top ('whose upper surface is 0.75 m above the floor') is a place too, never its bottom's:
+    on the floor, then up by the height less its own (the 0.4 m rock: 0.6)."""
+    setup = "new; add sphere rock 0.4 --at 2,0,0.3; add cube box 1"
+    lines = dry(tmp_path, setup, words)
+    assert lines == ["ground rock", "move rock 0,0,0.6"], lines
+    _lo, hi = _bounds(_ran(tmp_path, setup, lines), "rock")
+    assert abs(hi[2] - 1.0) < 1e-6, hi
+
+
+def _ask_dry(tmp_path, setup, words):
+    """ask --dry on a fresh scene: (ok, its message, its lines)."""
+    path = _scene(tmp_path, "new; " + setup, "dry.c3d")
+    ok, res = run(f"ask {shlex.quote(words)} --dry", scene=path)
+    return ok, res[-1]["message"], (res[-1].get("data") or {}).get("lines", [])
+
+
+def _boxes(sc):
+    return {n: tuple(np.round(np.concatenate(sc.bounds(o)), 4)) for n, o in sc.objects.items() if o.kind == "mesh"}
+
+
+_STAGE = "add plane floor 4; add sphere product 0.6 --onto floor"
+
+
+@pytest.mark.parametrize("setup,words,want", [
+    (_STAGE, "add a lamp 2 m above the product", ["light point --side above --aim product"]),
+    (_ROCKS, "put a lamp 2 m above the rock", ["light point --side above --aim rock"]),
+    (_ROCKS, "hang a lamp 2 m above the floor", ["light point --side above"]),
+    (_ROCKS, "place the bulb 2 m above the floor", ["light point --side above"]),
+    (_ROCKS, "put a light 2 m above the floor", ["light point --side above"]),
+    (_ROCKS, "add a spot light 3 m above the rock", ["light spot --side above --aim rock"]),
+    ("add sphere rock 1", "put a softbox 3 m above the rock", ["light area --side above --aim rock"]),
+])
+def test_cn4_1_a_lamp_said_at_a_height_is_a_light_and_moves_no_part(tmp_path, setup, words, want):
+    """'add a lamp 2 m above the product' ran 'move floor --onto product; move floor 0,0,2; light point' (the floor
+    plane lifted onto the product), 'hang a lamp 2 m above the floor' 'ground all; move all 0,0,2; light point': a
+    lamp, bulb or softbox said at a height is a light, as the light rule reads it, never a part to move; the light
+    keeps its '--side above --aim <part>'. Every part stays where it was."""
+    ok, msg, lines = _ask_dry(tmp_path, setup, words)
+    assert ok and lines == want, msg
+    before = _boxes(_ran(tmp_path, "new; " + setup, []))
+    assert _boxes(_ran(tmp_path, "new; " + setup, lines)) == before
+
+
+def test_cn4_1_a_part_named_like_a_light_is_lifted_and_a_cut_height_moves_nothing(tmp_path):
+    """A mesh called lamp (or lamp_post) said at a height is that part, lifted; 'the light blue box' is a colour, not
+    a lamp. A height in a request to cut ('cut the rock 1 m above the floor') says where a cut goes: no part moves
+    (ask has no line for it), where it moved the rock up 1 m ('without removing its texture' is no cut)."""
+    for setup, words, want in [
+            ("add cylinder lamp 0.3; add cube box 1 --at 2,0,0", "put the lamp 1 m above the floor",
+             ["ground lamp", "move lamp 0,0,1"]),
+            ("add cylinder lamp_post 0.3; add cube box 1 --at 2,0,0", "put the lamp post 1 m above the floor",
+             ["ground lamp_post", "move lamp_post 0,0,1"]),
+            (_ROCKS, "put the light blue box 1 m above the floor", ["color box lightblue", "ground box",
+                                                                    "move box 0,0,1"]),
+            (_ROCKS, "put the rock 1 m above the floor without removing its texture", ["ground rock",
+                                                                                         "move rock 0,0,1"])]:
+        ok, msg, lines = _ask_dry(tmp_path, setup, words)
+        assert ok and lines == want, msg
+        _ran(tmp_path, "new; " + setup, lines)
+    for words in ("cut the rock 1 m above the floor", "slice the rock at 0.5 m above the floor",
+                  "cut the rock at a height of 0.5 m"):
+        ok, msg, lines = _ask_dry(tmp_path, _ROCKS, words)
+        assert not ok and "no 3D edit found" in msg, (words, msg)
+
+
+@pytest.mark.parametrize("setup,words,want,low", [
+    (_STAGE, "put it 1 m above the floor", ["ground product", "move product 0,0,1"], {"product": 1.0}),
+    (_STAGE, "put everything 1 m above the floor", ["ground product", "move product 0,0,1"], {"product": 1.0}),
+    ("add plane floor 4; add sphere rock 0.4 --at 1,0,0; add cube box 0.5 --at -1,0,0",
+     "put everything 1 m above the floor", ["ground rock,box", "move rock,box 0,0,1"], {"rock": 1.0, "box": 1.0}),
+    ("add cube stage 3,3,0.1 --at 0,0,-0.1; add sphere ball 0.5 --onto stage", "put it 1 m above the floor",
+     ["ground ball", "move ball 0,0,1"], {"ball": 1.0}),
+])
+def test_cn4_2_the_floor_itself_is_never_lifted_with_the_rest(tmp_path, setup, words, want, low):
+    """'put it 1 m above the floor' with a floor plane and a product on it ran 'ground all; move all 0,0,1': the floor
+    plane went up with the product, which still rested on it. A part that is the floor (called floor or ground, or a
+    wide flat plane or slab topped at z=0) is never what goes above the floor; the rest goes, as one list."""
+    ok, msg, lines = _ask_dry(tmp_path, setup, words)
+    assert ok and lines == want, msg
+    sc = _ran(tmp_path, "new; " + setup, lines)
+    floor = next(n for n in sc.objects if n in ("floor", "stage"))
+    assert abs(_bounds(sc, floor)[1][2]) < 1e-6, _bounds(sc, floor)
+    for n, z in low.items():
+        assert abs(_bounds(sc, n)[0][2] - z) < 1e-6, (n, _bounds(sc, n))
+    ok, msg, _lines = _ask_dry(tmp_path, "add plane floor 4", "put everything 1 m above the floor")
+    assert not ok and "only the floor is here (floor)" in msg, msg
+
+
+@pytest.mark.parametrize("words,want,bottom,top", [
+    ("make the crate 0.5 m tall with its bottom at 1 m", ["fit crate 0.5 height", "ground crate", "move crate 0,0,1"],
+     1.0, 1.5),
+    ("make the crate 0.5 m tall with its top at 2 m", ["fit crate 0.5 height", "ground crate", "move crate 0,0,1.5"],
+     1.5, 2.0),
+    ("put the crate 1 m above the floor and make it twice as big", ["scale crate 2", "ground crate",
+                                                                     "move crate 0,0,1"], 1.0, 3.0),
+    ("put the crate 1 m above the floor, then turn it 45 degrees about x", ["rotate crate x 45", "ground crate",
+                                                                             "move crate 0,0,1"], 1.0, None),
+])
+def test_cn4_3_a_height_said_with_a_size_or_a_turn_is_set_last(tmp_path, words, want, bottom, top):
+    """'make the crate 0.5 m tall with its bottom at 1 m' ran 'ground crate; move crate 0,0,1; fit crate 0.5 height',
+    and the fit (which keeps the centre) left the crate at z 1.25..1.75. The height goes after the request's size
+    changes and turns, planned on the size they leave: the dry run and the run give the same lines, and the crate
+    ends where the words put it."""
+    ok, msg, lines = _ask_dry(tmp_path, ROCK.replace("rock", "crate"), words)
+    assert ok and lines == want, msg
+    path = _scene(tmp_path, "new; add cube crate 1", "ask.c3d")
+    ok, res = run(f"ask {shlex.quote(words)}", scene=path)
+    assert ok and res[-1]["data"]["lines"] == want, res[-1]["message"]
+    from chimera3d.scene import Scene
+    lo, hi = _bounds(Scene.load(path), "crate")
+    assert abs(lo[2] - bottom) < 1e-6 and (top is None or abs(hi[2] - top) < 1e-6), (lo, hi)
+
+
+@pytest.mark.parametrize("setup,words", [
+    (_ROCKS, "make the shelf top 1 m above the floor"),
+    (_ROCKS, "put the shelf's base 1 m above the floor"),
+    (_ROCKS, "put a shelf 1 m above the floor"),
+    (_ROCKS, "Hang a banner across the two poles, 1.5 m above the floor."),
+    ("add cube crate 1", "put the rock's bottom 1 m above the floor"),
+    ("add cube crate 1", "elevate the rock 1 m above the floor"),
+    ("add cube crate 1", "put the bottom of the rock at 1 m"),
+    ("add cube crate 1", "the rock's top should be 1 m above the floor"),
+])
+def test_cn4_4_a_height_for_a_part_the_scene_lacks_moves_nothing(tmp_path, setup, words):
+    """'make the shelf top 1 m above the floor' (no shelf) ran 'ground all; move all 0,0,1', "put the rock's bottom 1
+    m above the floor" and 'elevate the rock 1 m above the floor' with only a crate 'ground crate; move crate 0,0,1':
+    a part or side said after the noun ('top', 'base', "'s bottom"), a verb ask has no rule for, 'a' and 'the bottom of
+    the rock' still name the part, and a part the scene lacks gets no edit, with the note that names it."""
+    ok, msg, _lines = _ask_dry(tmp_path, setup, words)
+    noun = re.search(r"\b(shelf|rock|banner)\b", words.lower()).group(1)
+    assert not ok and "no 3D edit found" in msg and f"no {noun} in the scene" in msg, msg
+
+
+@pytest.mark.parametrize("setup,words", [
+    ("add cube crate 1", "make the crate 0.5 m tall and put its top at 2 m"),
+    ("add sphere rock 0.3 --at 3,0,0", "add a 0.5 m cube with its top at 2 m"),
+    ("add cube crate 1,2,0.5", "lay the crate on its side with its top at 2 m"),
+    ("add cube table 1,1,0.75; add sphere rock 0.4 --onto table", "move the rock 2 m to the right and 1 m above the floor"),
+])
+def test_cn4_5_a_dry_run_prints_the_lines_the_run_runs(tmp_path, setup, words):
+    """For a top at a height after a size change, ask --dry printed 'move crate 0,0,1' while the run did 'move crate
+    0,0,1.5' (the dry view kept the old height), and for a shape the request adds it failed with 'no height known for
+    cube yet' while the run worked. The dry run reads sizes from a copy the lines so far ran on: it prints the run's
+    lines, and those lines run as written."""
+    ok, msg, dry_lines = _ask_dry(tmp_path, setup, words)
+    assert ok, msg
+    path = _scene(tmp_path, "new; " + setup, "ask.c3d")
+    ok, res = run(f"ask {shlex.quote(words)}", scene=path)
+    assert ok and res[-1]["data"]["lines"] == dry_lines, (dry_lines, res[-1]["message"])
+    _ran(tmp_path, "new; " + setup, dry_lines)
+
+
+@pytest.mark.parametrize("words,want", [
+    ("scale the rock to 2 m over its longest side", ["fit rock 2"]),
+    ("resize the rock to 1.5 m over its longest dimension", ["fit rock 1.5"]),
+    ("make it 2 m over its longest side", ["fit all 2"]),
+    ("make the rock 1 m over all", ["fit rock 1"]),
+])
+def test_cn4_7_a_length_over_its_longest_side_is_still_a_size(tmp_path, words, want):
+    """The rule that a length before above, over, below, under or off is a place took 'over its longest side' too:
+    'scale the rock to 2 m over its longest side' became 'scale rock 2' and 'make it 2 m over its longest side' no
+    edit. A size word after it (its longest side, dimension, all) keeps the size reading."""
+    ok, msg, lines = _ask_dry(tmp_path, _ROCKS, words)
+    assert ok and lines == want, msg
+    _ran(tmp_path, "new; " + _ROCKS, lines)
+
+
+@pytest.mark.parametrize("setup,words,noun", [
+    (_ROCKS, "The banner hangs across the two poles, 1.5 m above the floor.", "banner"),
+    ("add cube crate 1", "make the rock sit 1 m above the floor", "rock"),
+    ("add cube crate 1", "raise the rock until its bottom is 1 m above the floor", "rock"),
+    ("add cube crate 1", "the rock floats 1 m above the floor", "rock"),
+])
+def test_cn4_8_the_note_names_the_missing_part_alone(tmp_path, setup, words, noun):
+    """ask's note named a phrase: 'no banner hangs across in the scene', 'no rock sit in the scene', 'no rock until in
+    the scene'. It names the part alone, cut at the verb or preposition after it: 'no banner in the scene'."""
+    ok, msg, _lines = _ask_dry(tmp_path, setup, words)
+    assert not ok and re.search(rf"no {noun} in the scene \(objects: ", msg), msg

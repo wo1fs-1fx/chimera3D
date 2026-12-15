@@ -1,10 +1,11 @@
 # logo: 3D text logo with a look (material, lights, background), GLB, preview
-# param: text  the words ('|' starts a new line)
+# param: text  the words to make in 3D ('|' starts a new line)
 # param: style=chrome|neon|gold|matte  the look
 # param: color=auto  colour like hotpink or #ff0044 (auto = the style's own)
 # param: size=0.5  letter height in metres
-# param: out=auto  folder for the GLB (auto = the out folder)
+# param: out=auto  folder for the GLB, or the GLB itself like sign.glb (auto = the out folder)
 # example: recipe logo DROP style=neon color=cyan
+# writes: one file
 """logo: text -> material preset -> light rig -> background -> GLB for Blender -> preview sheet.
 
 Run it again with the same scene to change the words or the style: it edits the text object 'logo'."""
@@ -43,6 +44,5 @@ def run(r, p):
     r.run(f"material {q(name)} {st['preset']} {q(color)}".strip())
     r.run(f"lights {st['lights']}")
     r.run(f"world {st['world']}")
-    out = r.out_dir()
-    r.run(f"export {q(out)}/{slug(name)}.glb --obj {q(name)}")
+    r.run(f"export {q(r.out_file(slug(name) + '.glb'))} --obj {q(name)}")    # (out=sign.glb: that file)
     r.run(f"views {q(name)}")

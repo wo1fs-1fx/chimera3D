@@ -181,6 +181,20 @@ function mNormal3(o, m) {
 const xformPoint = (m, p) => [m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
   m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13], m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]];
 
+// Where `rotate <obj> <axis> <deg>` turns one object (transform.py default_pivot): its origin (the world matrix's
+// translation) when that lies on its world box, within 1% of the longest side (1 mm at least), and is further than
+// that from the box centre (an imported prop's grip or base, as in Blender), else the box centre. bounds: [lo, hi];
+// world: column-major 4x4.
+export function turnPivot(bounds, world) {
+  const lo = bounds[0], hi = bounds[1];
+  const c = [0, 1, 2].map((i) => (lo[i] + hi[i]) / 2);
+  const o = [world[12], world[13], world[14]];
+  const tol = Math.max(0.001, 0.01 * Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]));
+  if (!o.every(Number.isFinite)) return c;
+  const on = [0, 1, 2].every((i) => o[i] >= lo[i] - tol && o[i] <= hi[i] + tol);
+  return on && Math.hypot(o[0] - c[0], o[1] - c[1], o[2] - c[2]) > tol ? o : c;
+}
+
 // --------------------------------------------------------------------------------------------- the C3DG blob
 
 // bytes 0-3 "C3DG", 4-7 uint32 LE header length n, 8..8+n JSON header, then 4-aligned buffers (geometry.py)
@@ -1269,11 +1283,14 @@ export class Viewer {
     return any ? [lo, hi] : null;
   }
 
-  // the server's pivot: the world bounding-box centre for geometry, the origin for lights/cameras/empties
-  _pivot(rec) {
+  // the server's pivot, where the gizmo sits: for a turn (and a move) what rotate turns one object about (turnPivot:
+  // its origin when that lies on it, else its box centre); for a resize the box centre, as scale and fit; the origin
+  // for lights/cameras/empties
+  _pivot(rec, op) {
     let p;
-    if (rec.bounds && GEO_KINDS.has(rec.kind)) p = [0, 1, 2].map((i) => (rec.bounds[0][i] + rec.bounds[1][i]) / 2);
-    else p = [rec.world[12], rec.world[13], rec.world[14]];
+    if (rec.bounds && GEO_KINDS.has(rec.kind)) {
+      p = op === 'scale' ? [0, 1, 2].map((i) => (rec.bounds[0][i] + rec.bounds[1][i]) / 2) : turnPivot(rec.bounds, rec.world);
+    } else p = [rec.world[12], rec.world[13], rec.world[14]];
     return rec.delta ? xformPoint(rec.delta, p) : p;
   }
 
@@ -3161,7 +3178,7 @@ export class Viewer {
     const rec = s ? this.byName.get(s.name) : this._activeRec();
     if (!rec || (op === 'scale' && !this._canScale(rec))) return null;
     // (idle: where a session will turn about, the selected parent the active object follows, so it never jumps)
-    const C = s ? (s.op === 'move' ? v3.add(s.pivot, s.moveDelta || [0, 0, 0]) : s.pivot) : this._pivot(this._pivotRec(op, rec));
+    const C = s ? (s.op === 'move' ? v3.add(s.pivot, s.moveDelta || [0, 0, 0]) : s.pivot) : this._pivot(this._pivotRec(op, rec), op);
     const c = this._project(C);
     if (!(c[2] > 0)) return null;
     const L = GIZMO_PX * this._worldPerPx(C);
@@ -3382,10 +3399,10 @@ export class Viewer {
     this._updateCamera();
     const s = {
       op, modal, name: rec.name, handle: handle || { type: modal ? 'free' : 'view' },
-      x0: x, y0: y, lastX: x, lastY: y, pivot: this._pivot(rec), typed: '',
+      x0: x, y0: y, lastX: x, lastY: y, pivot: this._pivot(rec, op), typed: '',
       con: { kind: 'none', axis: -1 }, fine: null, value: null, moveDelta: [0, 0, 0], angle: 0, members: [],
     };
-    // the page applies the release to every selected object, each about its own centre (one command line
+    // the page applies the release to every selected object, each about its own pivot (one command line
     // each): the preview does the same. The gizmo follows the active one.
     for (const name of this.selection) {
       const r = this.byName.get(name);
@@ -3411,7 +3428,7 @@ export class Viewer {
     const own = s.members.find((m) => m.name === pr.name && m.base.has(rec.name)) || s.members.find((m) => m.base.has(rec.name));
     if (!own) return false;
     s.base = own.base;
-    if (own.name !== rec.name) s.pivot = own.pivot.slice();                // (it turns about the parent it follows)
+    if (own.name !== rec.name) s.pivot = (op === 'scale' ? own.center : own.pivot).slice();   // (it turns about the parent it follows)
     if (handle && (handle.type === 'axis' || handle.type === 'ring')) s.con = { kind: 'axis', axis: handle.axis };
     else if (handle && handle.type === 'plane') s.con = { kind: 'plane', axis: handle.axis };
     // a ring seen edge-on cannot be dragged along its plane: turn by the angle around the centre instead
@@ -3425,12 +3442,13 @@ export class Viewer {
     return true;
   }
 
-  // one object a session transforms: its pivot (the server's), whether the command keeps it on the floor, and
-  // the matrices it and everything parented under it start from
+  // one object a session transforms: its pivots (the server's: the turn's, its origin when that lies on it, and the
+  // resize's, its box centre), whether the command keeps it on the floor, and the matrices it and everything
+  // parented under it start from
   _member(rec) {
     const b = rec.bounds && GEO_KINDS.has(rec.kind) ? rec.bounds : null;
-    const pivot = this._pivot(rec);
-    const m = { name: rec.name, pivot, scalePivot: pivot.slice(), grounded: false, base: new Map() };
+    const pivot = this._pivot(rec, 'rotate'), center = this._pivot(rec, 'scale');
+    const m = { name: rec.name, pivot, center, scalePivot: center.slice(), grounded: false, base: new Map() };
     if (b) {
       const h = b[1][2] - b[0][2];
       m.grounded = Math.abs(b[0][2]) <= Math.max(0.003, 0.01 * h);       // transform.py is_grounded

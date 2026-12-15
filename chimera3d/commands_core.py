@@ -72,17 +72,40 @@ def info_cmd(scene: Scene, obj=None):
             if m.uvs is not None:
                 extra.append("uvs")
             lines.append("  " + ", ".join(extra))
+            from . import rig
+            line = rig.info_line(scene, o)                    # (a kept skeleton: its bones and clips)
+            if line:
+                lines.append(line)
+            lines += _slab_info(scene, o)
         for name in o.materials:
             mt = scene.materials.get(name)
-            if mt:
-                from .scene import color_to_hex
-                lines.append(f"  material {mt.name}: {mt.preset} {color_to_hex(mt.color)} metal {mt.metallic:g} "
+            if mt:                            # (an image texture covers the colour: 'matte, texture poster 60x40,')
+                lines.append(f"  material {mt.name}: {scene.material_text(mt, size=True)} metal {mt.metallic:g} "
                              f"rough {mt.roughness:g}" + (f" glow {mt.emission_strength:g}" if mt.emission_strength else ""))
-        if o.meta:
-            keys = ", ".join(sorted(o.meta))
-            lines.append(f"  meta: {keys}")
+        keys = meta_keys(o)
+        if keys:
+            lines.append(f"  meta: {', '.join(keys)}")
         return Result("\n".join(lines))
     return Result(scene.summary(), data=scene.stats())
+
+
+def meta_keys(o) -> list:
+    """The meta keys info names for an object, sorted: every key but the commands' own bookkeeping, which says
+    nothing to a reader: 'aim_at' (where a command last aimed a light or a camera, so a move keeps it aimed) and a
+    camera's 'aim' (what the camera command aimed it at, for the same). A light's 'aim' stays, as it always read."""
+    hidden = {"aim_at"} | ({"aim"} if o.kind == "camera" else set())
+    return [k for k in sorted(o.meta or {}) if k not in hidden]
+
+
+def _slab_info(scene: Scene, o) -> list:
+    """info <obj>'s line for a mesh on a base slab (mesh_utils.slab_of), with the command that cuts it off (asked
+    about this object: the scene line gives the fact only), else []."""
+    from . import mesh_utils as mu
+    s = mu.slab_of(scene, o)
+    if not s:
+        return []
+    return [f"  slab: {mu.length_words(s['thickness'])} thick, {s['width']:.2f}x{s['depth']:.2f}m, {s['tris']:,} tris, "
+            f"under {s['rest_w']:.2f}x{s['rest_d']:.2f}x{s['rest_h']:.2f}m of model: clean {o.name} --slab cuts it off"]
 
 
 @command("list", group="file", summary="list every object name and type",

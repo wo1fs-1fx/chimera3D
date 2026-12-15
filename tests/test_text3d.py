@@ -394,3 +394,108 @@ def test_a_colour_or_size_after_quoted_words_is_no_letter(c3d):
     assert ok and '"BASS DROP gold"' in res[0]["message"]
     ok, res = c3d('text "BASS DROP" tonight')                       # a word that is no option: letters
     assert ok and '"BASS DROP tonight"' in res[0]["message"]
+
+
+# ---------------------------------------------------------------- bench R5: glowing letters
+
+def _mat_of(sc, name):
+    return sc.materials[sc.objects[name].materials[0]]
+
+
+def _hex_of(m):
+    from chimera3d.scene import color_to_hex
+    return color_to_hex(m.color)
+
+
+def test_glow_makes_glowing_letters(c3d):
+    """R5 text (hydra, qwen3:4b): 'text HELLO --size 0.4 --color hotpink' was all they ran: no glow."""
+    from chimera3d.scene import parse_color
+    ok, res = c3d("text HELLO --size 0.4 --color hotpink --glow")
+    assert ok, res
+    msg = res[0]["message"]
+    assert msg.startswith("added text 'hello' \"HELLO\" in glowing hotpink (#ff1493): ") and res[0]["data"]["glow"]
+    m = _mat_of(c3d.load(), "hello")
+    assert m.preset == "neon" and m.emission_strength == 10
+    assert np.allclose(m.emission, parse_color("hotpink")[:3], atol=1e-6)
+    assert np.allclose(m.color[:3], parse_color("hotpink")[:3], atol=1e-6)
+    ok, res = c3d("text HI --color 'hot pink' --glow yes --name hp")
+    assert ok and "in glowing hot pink (#ff1493)" in res[0]["message"], res
+
+
+def test_glow_without_a_colour_an_edit_and_glow_off(c3d):
+    ok, res = c3d("text HELLO --glow")
+    assert ok and "\"HELLO\" in glowing #ff10f0: " in res[0]["message"], res        # neon's own pink
+    ok, res = c3d("text HI --name t --color gold; text --name t --glow")
+    assert ok and res[1]["message"].startswith("updated text 't' \"HI\" in glowing #d4af37: "), res
+    m = _mat_of(c3d.load(), "t")
+    assert m.preset == "neon" and m.emission_strength == 10 and _hex_of(m) == "#d4af37"   # its own colour
+    ok, res = c3d("text --name t --no-glow")
+    assert ok and res[0]["message"].endswith("(glow off: matte)") and not res[0]["data"]["glow"], res
+    m = _mat_of(c3d.load(), "t")
+    assert m.preset == "matte" and m.emission_strength == 0 and _hex_of(m) == "#d4af37"    # the colour stays
+    ok, res = c3d("text --name t --no-glow --color red")       # letters that do not glow: just the colour
+    assert ok and "glow off" not in res[0]["message"] and "in red (#e01b24)" in res[0]["message"], res
+
+
+def test_glow_survives_a_rebuild_and_a_new_colour(c3d):
+    ok, res = c3d("text A --name t --glow --color cyan; text B --name t; text --name t --color red")
+    assert ok, res
+    assert "glowing" not in res[1]["message"]                  # nothing about the colour typed: said nothing
+    assert "in glowing red (#e01b24)" in res[2]["message"]     # a new colour on glowing letters: they glow in it
+    m = _mat_of(c3d.load(), "t")
+    assert m.preset == "neon" and _hex_of(m) == "#e01b24" and m.emission_strength == 10
+    assert "glow" not in c3d.load().objects["t"].meta["text"]          # (the material keeps it, not the settings)
+
+
+def test_glow_words_stay_letters_unless_after_quoted_words(c3d):
+    ok, res = c3d("text GLOW; text HELLO glowing")
+    assert ok, res
+    sc = c3d.load()
+    assert sc.objects["glow"].meta["text"]["words"] == "GLOW" and not sc.objects["glow"].materials
+    assert sc.objects["hello_glowing"].meta["text"]["words"] == "HELLO glowing"      # unquoted: letters
+    ok, res = c3d('text "BASS DROP" glowing pink; text "NIGHT SHIFT" neon; text "BIG GLOW" GLOW')
+    assert ok, res
+    assert "\"BASS DROP\" in glowing pink (#ff6eb4)" in res[0]["message"]
+    assert "read 'glowing' as --glow, 'pink' as --color pink" in res[0]["message"]
+    assert "in glowing #ff10f0" in res[1]["message"] and "read 'neon' as --glow" in res[1]["message"]
+    sc = c3d.load()
+    assert _mat_of(sc, "bass_drop").preset == "neon" and _mat_of(sc, "night_shift").preset == "neon"
+    assert sc.objects["big_glow_glow"].meta["text"]["words"] == "BIG GLOW GLOW"         # capitals: letters
+    from chimera3d import registry as R
+    from chimera3d.cli import load_commands
+    load_commands()
+    assert "[--color color] [--glow]" in R.COMMANDS["text"].usage()
+    assert "glow: the letters glow in their colour (the neon look)" in R.COMMANDS["text"].help()
+
+
+def test_a_colour_after_glow_is_its_colour(c3d):
+    """Review E4: 'text HELLO --size 0.4 --glow hotpink' wrote the letters 'HELLO hotpink' in neon's pink, and
+    '--glow=hotpink' said 'use true or false'. A colour typed right after --glow (or as its value) is the colour;
+    --neon and --emissive read as --glow."""
+    ok, res = c3d("text HELLO --size 0.4 --glow hotpink")
+    msg = res[0]["message"]
+    assert ok and msg.startswith("added text 'hello' \"HELLO\" in glowing hotpink (#ff1493): ") and \
+        msg.endswith("(read 'hotpink' after --glow as --color hotpink)"), msg
+    ok, res = c3d("text HI --glow=hot-pink --name a; text HI --glow hot pink --name b; text HI --neon --name c; "
+                  "text HI --emissive pink --name d")
+    assert ok and all("glowing" in r["message"] for r in res), res
+    assert "in glowing hot-pink (#ff1493)" in res[0]["message"] and "in glowing hotpink (#ff1493)" in res[1]["message"]
+    assert "read --neon as --glow" in res[2]["message"] and "in glowing pink (#ff6eb4)" in res[3]["message"]
+    sc = c3d.load()
+    assert [sc.objects[n].meta["text"]["words"] for n in "abcd"] == ["HI"] * 4
+    ok, res = c3d("text GO --glow GOLD --name e")                  # (capitals: display text, as typed)
+    assert ok and c3d.load().objects["e"].meta["text"]["words"] == "GO GOLD"
+
+
+def test_a_glow_word_after_quoted_words_is_read_with_glow_typed_too(c3d):
+    """Final review C13: with --glow typed, 'glowing' after the quoted words was letters again, and the colour after it
+    too: "BASS DROP glowing pink" in 19 letters. --glow and 'glowing' say the same; --no-glow keeps them letters."""
+    ok, res = c3d('text "BASS DROP" glowing pink --glow --name a; text "BASS DROP" neon pink --glow --name b; '
+                  'text "BASS DROP" --glow glowing pink --name c')
+    assert ok, res
+    for r in res:
+        assert '"BASS DROP" in glowing pink (#ff6eb4)' in r["message"] and "8 letters" in r["message"], r["message"]
+    sc = c3d.load()
+    assert all(sc.objects[n].meta["text"]["words"] == "BASS DROP" for n in "abc")
+    ok, res = c3d('text "BASS DROP" glowing pink --no-glow --name d')
+    assert ok and c3d.load().objects["d"].meta["text"]["words"] == "BASS DROP glowing pink", res

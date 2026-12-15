@@ -426,6 +426,17 @@ def test_mixxer_ready_ends_exactly_on_the_floor_at_its_size(c3d, _isolated_data)
     assert abs(lo[0] + hi[0]) < 1e-4 and abs(lo[1] + hi[1]) < 1e-4
 
 
+def test_mixxer_ready_grounds_a_model_that_rests_on_another(c3d, _isolated_data):
+    """ground leaves a part resting on another object unless --force; a Mixxer file must stand on z=0, so the
+    recipe grounds with --force."""
+    ok(c3d("add cube stand 2; add sphere ball 1 --onto stand"))
+    out = ok(c3d("recipe mixxer-ready ball verts=3000 size=1"))
+    assert "ground ball: bottom at z=0" in out[-1]["message"], out[-1]["message"]
+    sc = c3d.load()
+    lo, hi = sc.bounds(sc.objects["ball"])
+    assert abs(lo[2]) < 1e-5 and abs((hi - lo).max() - 1) < 1e-5
+
+
 def test_a_py_recipe_error_after_its_steps_leaves_the_scene_as_it_was(c3d, tmp_path, monkeypatch):
     rc = R()
     ok(c3d("add cube box 1"))
@@ -811,3 +822,172 @@ def test_the_mixxer_recipes_take_draco(c3d, monkeypatch, _isolated_data):
     seen.clear()
     ok(c3d("recipe shrink box mb=1 target=web draco=yes"))       # web: never Draco
     assert not any("--draco" in ln for ln in seen), seen
+
+
+def test_a_missing_value_gets_the_line_to_type(c3d):
+    """hydra (ring job): 'recipe logo style=gold color=yellow size=0.3' meant a gold ring, not words; the error
+    gave an example without its own options. The example stays last: a line with nothing in its place
+    ('recipe photo-points <image>') is no line to copy."""
+    rc = R()
+    logo = rc.get_recipe("logo")
+    with pytest.raises(C3DError) as e:
+        rc.bind(logo, "style=gold color=yellow size=0.3")
+    msg = str(e.value)
+    assert msg == ("recipe logo needs <text>: the words to make in 3D ('|' starts a new line), like: recipe logo "
+                   "<text> style=gold color=yellow size=0.3. for a shape, not words: add <shape> <name>, then "
+                   "material <name> gold. example: recipe logo DROP style=neon color=cyan")
+    with pytest.raises(C3DError) as e:
+        rc.bind(logo, "")
+    assert str(e.value) == ("recipe logo needs <text>: the words to make in 3D ('|' starts a new line). for a "
+                            "shape, not words: add <shape> <name>. example: recipe logo DROP style=neon color=cyan")
+    good, out = c3d("recipe logo style=neon")
+    assert not good and "needs <text>" in out[-1]["message"] and "then material <name> neon" in out[-1]["message"]
+    good, out = c3d("recipe photo-points")
+    assert not good and out[-1]["message"].endswith("recipe photo-points needs <image>: photo file: .jpg .png "
+                                                    ".webp. example: recipe photo-points cat.jpg 100000")
+
+
+# ---------------------------------------------------------------- bench R5: out=<file>
+# qwen3:4b's 'recipe lowpoly crate tris=2000' wrote crate__lowpoly.glb, not the request's crate_low.glb, and
+# 'out=crate_low.glb' made a folder of that name. A recipe that writes one model file now writes the file out= names.
+
+def _no_folder_named(root, name):
+    return not [d for d, subs, _ in os.walk(str(root)) if name in subs]
+
+
+def test_out_names_the_file_a_one_file_recipe_writes(c3d, tmp_path, _isolated_data, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)                                   # (out=low.glb once made ./low.glb/, a folder)
+    ok(c3d("add sphere crate 0.64 --segments 64"))
+    out = ok(c3d("recipe lowpoly crate tris=500 out=low.glb"))
+    low = os.path.join(out_dir(_isolated_data), "low.glb")
+    msg = out[-1]["message"]
+    assert os.path.isfile(low) and f"wrote {low}" in msg.splitlines(), msg
+    assert _no_folder_named(tmp_path, "low.glb")
+    assert not os.path.exists(os.path.join(out_dir(_isolated_data), "crate__lowpoly.glb"))
+    files = out[-1]["files"]
+    assert files[0] == low and any(f.endswith("_views.png") and os.sep + "renders" + os.sep in f for f in files)
+    ok(c3d(f"new; import {low} x"))
+    assert 300 <= c3d.load().objects["x"].data.n_faces <= 600
+    ok(c3d("new; add sphere crate 0.64 --segments 64"))
+    fixed = tmp_path / "a" / "fixed.glb"                      # (a full path: its new folder is made)
+    out = ok(c3d(f"recipe fix crate out={fixed}"))
+    assert fixed.is_file() and f"wrote {fixed}" in out[-1]["message"] and sorted(os.listdir(fixed.parent)) == \
+        ["fixed.glb"]
+    out = ok(c3d("recipe lowpoly crate 300"))                 # (no out=: its own name, and the answer names it)
+    own = os.path.join(out_dir(_isolated_data), "crate__lowpoly.glb")
+    assert os.path.isfile(own) and f"wrote {own}" in out[-1]["message"]
+
+
+def test_a_recipe_of_several_parts_writes_them_into_the_one_file(c3d, tmp_path, _isolated_data):
+    ok(c3d(f"add cube a 1; add sphere b 1 --at 2,0,0; export {tmp_path / 'parts.glb'}; new"))
+    out = ok(c3d(f"recipe lowpoly {tmp_path / 'parts.glb'} 100 out=parts_low.glb"))
+    assert sum(1 for ln in out[-1]["message"].splitlines() if "exported" in ln) == 1
+    good, res = c3d(f"new; import {os.path.join(out_dir(_isolated_data), 'parts_low.glb')}")
+    assert good and sorted(res[-1]["data"]["objects"]) == ["a", "b"], res[-1]["message"]
+
+
+def test_logo_out_names_its_glb(c3d, _isolated_data):
+    out = ok(c3d("recipe logo HI out=sign.glb"))
+    sign = os.path.join(out_dir(_isolated_data), "sign.glb")
+    assert os.path.isfile(sign) and f"wrote {sign}" in out[-1]["message"]
+    assert not os.path.exists(os.path.join(out_dir(_isolated_data), "logo.glb"))
+
+
+def test_a_recipe_that_writes_several_files_refuses_a_file_name(c3d, tmp_path, fake_depth, _isolated_data,
+                                                                monkeypatch):
+    """Refused before any step, with the line that writes the file; never a folder named like a file."""
+    monkeypatch.chdir(tmp_path)
+    photo_png(tmp_path / "cat.png")
+    ok(c3d("add cube box 1"))
+    before = open(c3d.scene_path, "rb").read()
+    good, out = c3d("recipe photo-points cat.png out=cat.ply")
+    assert not good and out[-1]["message"] == (
+        "error: recipe photo-points: out= takes a folder here (it writes several files), and cat.ply is a file name. "
+        "give a folder like out=~/Desktop/job, then: export cat.ply --obj cat")
+    good, out = c3d("recipe mixxer-ready box out=box.glb")
+    assert not good and out[-1]["message"] == (
+        "error: recipe mixxer-ready: out= takes a folder here (it writes Mixxer's own file names, like "
+        "box__mesh.glb), and box.glb is a file name. give a folder like out=~/Desktop/job, then: export box.glb "
+        "--obj box")
+    for line in ("recipe shrink box out=small.glb", "recipe photo-to-mixxer cat.png out=cat.glb",
+                 "recipe mixxer-ready box out=shot.png"):
+        good, out = c3d(line)
+        assert not good and "out= takes a folder here" in out[-1]["message"], line
+    good, out = c3d("recipe lowpoly box out=shot.png")            # (no model file: neither a folder nor a file)
+    assert not good and out[-1]["message"].endswith("and shot.png is neither. give a folder like out=~/Desktop/job, "
+                                                    "or a file like out=shot.glb")
+    assert open(c3d.scene_path, "rb").read() == before
+    for name in ("cat.ply", "box.glb", "small.glb", "cat.glb", "shot.png"):
+        assert _no_folder_named(tmp_path, name) and not os.path.exists(os.path.join(out_dir(_isolated_data), name))
+    job = tmp_path / "job"                                         # what the refusal says to do runs
+    ok(c3d(f"recipe photo-points cat.png out={job}; export cat.ply --obj cat"))
+    assert os.path.isfile(os.path.join(out_dir(_isolated_data), "cat.ply")) and (job / "cat__points.ply").is_file()
+
+
+def test_out_file_exts_are_what_export_writes():
+    rc = R()
+    from chimera3d.ops.file_ops import FORMAT_CHOICES
+    assert rc.OUT_FILE_EXTS == tuple("." + f for f in FORMAT_CHOICES if f != "auto")
+    one = {n for n, r in rc.load_recipes().items() if rc.writes(r) == rc.ONE_FILE}
+    assert one == {"fix", "logo", "lowpoly", "photo-splats"}
+    assert rc.writes(rc.get_recipe("photo-points")) == "several files" and rc.writes(rc.get_recipe("preview")) == ""
+
+
+# ---------------------------------------------------------------- review fixes: out= names a file
+def test_a_format_chimera3d_cannot_write_is_never_made_a_folder(c3d, tmp_path, _isolated_data, monkeypatch):
+    """out=crate.fbx made a folder crate.fbx/ (only the formats export writes counted as file names): a recipe that
+    writes one model file writes crate.glb (export swaps such a format the same way), the others refuse it."""
+    monkeypatch.chdir(tmp_path)
+    ok(c3d("add cube box 1"))
+    out = ok(c3d("recipe lowpoly box out=crate.fbx"))
+    glb = os.path.join(out_dir(_isolated_data), "crate.glb")
+    msg = out[-1]["message"]
+    assert os.path.isfile(glb) and f"wrote {glb}" in msg.splitlines() and ".fbx cannot be written" in msg, msg
+    ok(c3d(f"recipe fix box out={tmp_path / 'a' / 'fixed.usdz'}"))
+    assert sorted(os.listdir(tmp_path / "a")) == ["fixed.glb"]
+    ok(c3d("recipe logo HI out=sign.fbx"))
+    assert os.path.isfile(os.path.join(out_dir(_isolated_data), "sign.glb"))
+    before = open(c3d.scene_path, "rb").read()
+    good, out = c3d("recipe mixxer-ready box out=crate.blend")
+    assert not good and out[-1]["message"] == (
+        "error: recipe mixxer-ready: out= takes a folder here (it writes Mixxer's own file names, like box__mesh.glb), "
+        "and crate.blend is a file name. give a folder like out=~/Desktop/job, then: export crate.glb --obj box "
+        "(.blend cannot be written)")
+    assert open(c3d.scene_path, "rb").read() == before
+    for name in ("crate.fbx", "fixed.usdz", "sign.fbx", "crate.blend"):
+        assert _no_folder_named(tmp_path, name), name
+    ok(c3d("export crate.glb --obj box"))                       # (what the refusal says runs)
+
+
+def test_an_unquoted_out_file_in_a_folder_with_a_space(c3d, tmp_path):
+    """'out=/Volumes/Extreme SSD/jobs/box_low.glb' typed without quotes: the file name ends that path (it stood alone
+    as a value: "tris: 'SSD/jobs/box_low.glb' is not a number", and a folder named Extreme was left behind)."""
+    ssd = tmp_path / "Extreme SSD"
+    (ssd / "jobs").mkdir(parents=True)
+    ok(c3d("add cube box 1"))
+    out = ok(c3d(f"recipe lowpoly box out={ssd}/jobs/box_low.glb"))
+    assert (ssd / "jobs" / "box_low.glb").is_file() and f"wrote {ssd}/jobs/box_low.glb" in out[-1]["message"]
+    assert not (tmp_path / "Extreme").exists()
+    rc = R()
+    p, _ = rc.bind(rc.get_recipe("lowpoly"), f"box out={ssd}/jobs/box_low.glb tris=300")
+    assert (p["out"], p["tris"]) == (f"{ssd}/jobs/box_low.glb", "300")
+    img = tmp_path / "cat.jpg"                                  # (a file of its own after a new folder stays apart)
+    img.write_bytes(b"x")
+    p, _ = rc.bind(rc.get_recipe("photo-to-mixxer"), f"out={ssd}/new jobs {img}")
+    assert (p["out"], p["image"]) == (f"{ssd}/new jobs", str(img))
+
+
+def test_out_named_like_a_file_where_a_folder_is_stays_a_folder(c3d, _isolated_data):
+    """out=old.glb where <data>/out/old.glb is a folder: export wrote its own name there in the smallest format
+    (box.ply); that folder is the out folder now, and the recipe writes its own .glb into it."""
+    old = os.path.join(out_dir(_isolated_data), "old.glb")
+    os.makedirs(old)
+    ok(c3d("add cube box 1"))
+    out = ok(c3d("recipe lowpoly box out=old.glb"))
+    got = os.path.join(old, "box__lowpoly.glb")
+    msg = out[-1]["message"]
+    assert os.listdir(old) == ["box__lowpoly.glb"] and f"wrote {got}" in msg and "out=old.glb is a folder" in msg
+    ok(c3d("recipe logo HI out=old.glb"))
+    assert sorted(os.listdir(old)) == ["box__lowpoly.glb", "logo.glb"]

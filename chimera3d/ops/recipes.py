@@ -29,6 +29,13 @@ Placeholders the runner fills in besides the params:
 * ``{name}``: a ``name`` param left at auto: a free object name made from the image or file name.
 * ``{out}``: an ``out`` param left at auto: the data folder's out/ (made if missing).
 
+``out`` is a folder, or for a recipe that writes one model file (a .c3d with one ``export {out}/...`` line that is
+no Mixxer export, like lowpoly and fix; a .py with ``# writes: one file`` that asks ``r.out_file()``, like logo) that
+file's name: ``out=low.glb`` writes <data>/out/low.glb (a bare name goes in the out folder, as export puts it; a
+folder of that name there stays a folder), and a format Chimera3D cannot write (``out=crate.fbx``) is written as the
+recipe's own (crate.glb), as export does. The other recipes refuse a file name with the line that writes it; a folder
+named like a file (cat.ply, crate.fbx, shot.png) is never made.
+
 The steps run in the current scene as one batch. A failing step stops the recipe and leaves the
 scene as it was before it (files already written stay; the error lists them).
 """
@@ -50,12 +57,18 @@ BUILTIN_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 ALL_WORDS = ("all", "*", "everything", "scene")
 AUTO_WORDS = ("auto", "default", "")
 MODEL_EXTS = (".glb", ".gltf", ".obj", ".ply", ".stl", ".splat", ".spz", ".c3d")
+# the model files export writes (file_ops.FORMAT_CHOICES): out=<one of these> names the file a recipe that writes one
+# model file writes (lowpoly, fix, photo-splats, logo); for the other recipes out is a folder
+OUT_FILE_EXTS = (".glb", ".gltf", ".obj", ".ply", ".stl", ".splat", ".spz")
+ONE_FILE = "one file"                       # Recipe.writes of a recipe that writes one model file
 STEP_LINE_MAX = 118
 
 _HEAD_RE = re.compile(r"^#\s*([a-z0-9][a-z0-9_-]*)\s*:\s*(.+?)\s*$", re.I)
 _PARAM_RE = re.compile(r"^#\s*param\s*:\s*([a-z_][a-z0-9_]*)(?:=(\S*))?\s*(.*?)\s*$", re.I)
 _EXAMPLE_RE = re.compile(r"^#\s*example\s*:\s*(.+?)\s*$", re.I)
+_WRITES_RE = re.compile(r"^#\s*writes\s*:\s*(.+?)\s*$", re.I)
 _PLACE_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
+_FILE_SLOT = "_file"                        # the placeholder of the file out= names, in a recipe's export line
 
 
 # --------------------------------------------------------------------------
@@ -102,6 +115,7 @@ class Recipe:
     path: str
     kind: str                               # 'c3d' or 'py'
     body: str = ""                          # .c3d: the script after the header
+    writes: str = ""                        # .py: its '# writes:' line ('one file': out= may name that file)
 
     def usage(self) -> str:
         return " ".join([self.name] + [p.usage() for p in self.params])
@@ -122,8 +136,9 @@ def _is_number(tok: Any) -> bool:
 
 
 def parse_header(text: str, path: str, kind: str) -> Recipe:
-    """The '# name: summary', '# param: ...' and '# example: ...' lines at the top of a recipe file."""
-    name = summary = example = ""
+    """The '# name: summary', '# param: ...', '# example: ...' and '# writes: ...' lines at the top of a recipe
+    file ('# writes: one file': a .py recipe that writes one model file, so out= may name it)."""
+    name = summary = example = writes = ""
     params: List[Param] = []
     body: List[str] = []
     in_head = True
@@ -145,6 +160,10 @@ def parse_header(text: str, path: str, kind: str) -> Recipe:
             if m:
                 example = m.group(1)
                 continue
+            m = _WRITES_RE.match(line)
+            if m and name:                          # (after the name line: '# writes: ...' is no recipe name)
+                writes = m.group(1)
+                continue
             m = _HEAD_RE.match(line)
             if m and not name:
                 name, summary = m.group(1).lower(), m.group(2)
@@ -154,7 +173,7 @@ def parse_header(text: str, path: str, kind: str) -> Recipe:
     if not name:
         name = os.path.splitext(os.path.basename(path))[0].replace("_", "-").lower()
     return Recipe(name=name, summary=summary or "(no summary)", params=params, example=example, path=path,
-                  kind=kind, body="\n".join(body) if kind == "c3d" else "")
+                  kind=kind, body="\n".join(body) if kind == "c3d" else "", writes=writes)
 
 
 def recipe_dirs() -> List[Tuple[str, bool]]:
@@ -224,9 +243,32 @@ _FILE_EXTS = MODEL_EXTS + (".png", ".jpg", ".jpeg", ".webp", ".gif", ".json", ".
 _COMPLETE_EXTS = (".png", ".jpg", ".jpeg", ".webp") + MODEL_EXTS     # tried after a name typed without one
 
 
+def _file_like(name: str) -> bool:
+    """A name like a file's: a model, picture or text file (cat.ply, shot.png), or a 3D file Chimera3D reads of
+    no format it writes (crate.fbx, scene.blend: file_ops.NO_WRITE)."""
+    return os.path.splitext(str(name).rstrip("/" + os.sep))[1].lower() in _FILE_EXTS or _cannot_write(name)
+
+
+def _cannot_write(path_or_ext: str) -> bool:
+    """A file (crate.fbx) or an extension (.fbx) of a 3D format export cannot write (.fbx, .usdz, .blend ...:
+    file_ops.NO_WRITE; it writes a .glb instead)."""
+    from .file_ops import NO_WRITE
+    base = os.path.basename(str(path_or_ext).rstrip("/" + os.sep))
+    ext = base.rsplit(".", 1)[1].lower() if "." in base else ""
+    return bool(ext) and ext in NO_WRITE
+
+
 def _own_value(tok: str) -> bool:
     """A word that is a value of its own, never a piece of an out= folder: a file or folder here, or a file name."""
-    return os.path.exists(os.path.expanduser(tok)) or os.path.splitext(tok)[1].lower() in _FILE_EXTS
+    return os.path.exists(os.path.expanduser(tok)) or _file_like(tok)
+
+
+def _path_end(tok: str) -> bool:
+    """The last word of an absolute out= path typed without quotes, when that path names a file in a folder with a
+    space ('SSD/jobs/box_low.glb' of 'out=/Volumes/Extreme SSD/jobs/box_low.glb'): a file name after a folder,
+    that is no file or folder here and no path of its own."""
+    return ("/" in tok or os.sep in tok) and not tok.startswith(("/", "~", os.sep)) and _file_like(tok) and \
+        not os.path.exists(os.path.expanduser(tok))
 
 
 def _path_of(tok: str) -> str:
@@ -261,7 +303,8 @@ def _regroup_paths(toks: List[str], found: Callable[[str], bool] = _exists) -> L
     """Words typed without quotes ('c3d do "recipe photo-points /Volumes/Extreme SSD/cat"') arrive as several
     words. Words that only together name an existing file or folder (found(); a photo or model typed without
     its extension counts) are joined again; so are the words of an absolute out= folder up to the next option
-    or the end (a new folder, maybe in new folders), but never a word that is a file of its own (cat.jpg). An
+    or the end (a new folder, maybe in new folders), but never a word that is a file of its own (cat.jpg); the
+    last word may be the file such a path names ('out=/Volumes/Extreme SSD/jobs/box_low.glb': _path_end). An
     option (detail=draft, --style) is never taken into a path, and a first word that is a path by itself
     stays alone unless the joined words name an existing one. (A quoted value is one word already: the
     recipe command's values are a 'rest' arg.)"""
@@ -274,7 +317,8 @@ def _regroup_paths(toks: List[str], found: Callable[[str], bool] = _exists) -> L
             cand = " ".join(toks[i:j])
             p = _path_of(cand)
             if found(p) or (cand.startswith("out=") and os.path.isabs(p)
-                            and not any(_own_value(t) for t in toks[i + 1:j])
+                            and not any(_own_value(t) for t in toks[i + 1:j - 1])
+                            and (not _own_value(toks[j - 1]) or _path_end(toks[j - 1]))
                             and (j == stop or os.path.isdir(os.path.dirname(p)))):
                 best = j
                 break
@@ -416,6 +460,7 @@ def bind(recipe: Recipe, values: Optional[str] = None, given: Optional[Dict[str,
     if text_param is not None and text_words:
         out[text_param.name] = " ".join(text_words)
 
+    typed = dict(out)                                 # (what was typed, for the line a missing value gets)
     for p in recipe.params:
         if p.name in out:
             v = out[p.name]
@@ -434,10 +479,26 @@ def bind(recipe: Recipe, values: Optional[str] = None, given: Optional[Dict[str,
                     notes.append(f"read '{v}' as '{out[p.name]}'")
             continue
         if p.required and p.kind != "file":
-            ex = recipe.example or f"recipe {recipe.usage()}"
-            raise C3DError(f"recipe {recipe.name} needs <{p.name}> ({p.help}). example: {ex}")
+            raise C3DError(_needs(recipe, p, typed))
         out[p.name] = "" if p.default is None else p.default
     return out, notes
+
+
+def _needs(recipe: Recipe, p: Param, typed: Dict[str, str]) -> str:
+    """The error for a needed value left out: with options typed, the line again with its place shown and those
+    options ('recipe logo style=gold size=0.3' -> like: recipe logo <text> style=gold size=0.3); for words, how
+    to make a shape instead (hydra's gold ring was a 'logo' with no words); last the recipe's example."""
+    slot = f"<{p.name}>" if p.kind == "text" or p is recipe.params[0] else f"{p.name}=<{p.name}>"
+    opts = [f"{q.name}={shlex.quote(typed[q.name])}" for q in recipe.params if q.name in typed and q is not p]
+    msg = f"recipe {recipe.name} needs <{p.name}>" + (f": {p.help}" if p.help else "")
+    if opts:
+        msg += f", like: {' '.join(['recipe', recipe.name, slot] + opts)}"
+    if p.kind == "text":
+        from .material import PRESETS
+        look = str(typed.get("style") or typed.get("look") or "").strip().lower()
+        then = f", then material <name> {look}" if look in PRESETS else ""
+        msg += f". for a shape, not words: add <shape> <name>{then}"
+    return msg + f". example: {recipe.example or 'recipe ' + recipe.usage()}"
 
 
 # Words that name what a number counts ('1500 tris', '2 mb'): they add nothing to it. Size units the
@@ -510,6 +571,79 @@ def photo_name(path: str) -> str:
     return cv.safe_name(s, "photo")
 
 
+def named_folder(value: Any) -> Optional[str]:
+    """The folder that is there under the name out= gives -> its path, else None: the path as typed (from the current
+    folder), or for a bare name like a file (old.glb) the out folder's entry of that name, where export would put
+    that file (a folder there stays a folder: export would write its own name into it)."""
+    v = str(value or "").strip()
+    if v.lower() in AUTO_WORDS:
+        return None
+    p = os.path.abspath(os.path.expanduser(v))
+    if os.path.isdir(p):
+        return p
+    if not os.path.dirname(os.path.expanduser(v)) and _file_like(v):
+        from .. import config
+        q_ = os.path.join(config.data_dir(), "out", v)     # (looked at, not made: out/ is made when written to)
+        if os.path.isdir(q_):
+            return q_
+    return None
+
+
+def out_file_path(value: Any) -> Optional[str]:
+    """out= as the model file to write: a name ending in a model file extension (OUT_FILE_EXTS), or a 3D format
+    export cannot write (crate.fbx: the Runner writes the recipe's own format there), that is no folder there
+    (named_folder) -> its path, read as export reads a file ('low.glb' -> <data>/out/low.glb: a bare name goes in
+    the out folder; '~/jobs/a/fixed.glb' -> that path); None for a folder (auto, any other name, a folder there)."""
+    v = str(value or "").strip()
+    ext = os.path.splitext(v)[1].lower()
+    if v.lower() in AUTO_WORDS or v.endswith(("/", os.sep)) or not (ext in OUT_FILE_EXTS or _cannot_write(ext)):
+        return None
+    if named_folder(v) is not None:                  # a folder of that name is there: a folder
+        return None
+    p = os.path.expanduser(v)
+    if not os.path.dirname(p):
+        from .. import config
+        p = os.path.join(config.out_dir(), p)
+    return os.path.abspath(p)
+
+
+def _export_at(lines: Sequence[str]) -> Tuple[Optional[int], str]:
+    """The line of a .c3d recipe that writes its one model file into {out} -> (its index, ''), or (None, what the
+    recipe writes instead): one export line whose file is {out} or {out}/..., and no Mixxer export (Mixxer's files
+    have names of their own: <name>__mesh.glb)."""
+    found = []
+    for i, ln in enumerate(lines):
+        try:
+            toks = split_line(ln)
+        except C3DError:
+            continue
+        cmd = lookup(toks[0]) if toks else None
+        if (cmd.name if cmd is not None else (toks[0].lower() if toks else "")) in ("export", "write"):
+            found.append((i, toks))
+    if len(found) != 1:
+        return None, "several files" if found else "no model file"
+    i, toks = found[0]
+    path = toks[1] if len(toks) > 1 else ""
+    if re.search(r"(?<![\w-])mixx?er\b", " ".join(toks[2:]), re.I):
+        return None, "Mixxer's own file names, like <name>__mesh.glb"
+    if path != "{out}" and not path.startswith("{out}/"):
+        return None, "files of its own names"
+    return i, ""
+
+
+def writes(rec: Recipe) -> str:
+    """What a recipe writes: ONE_FILE when out= may name that file (a .c3d with one export into {out} that is no
+    Mixxer export; a .py whose header says '# writes: one file'), else why its out is a folder ('several files',
+    "Mixxer's own file names, like <name>__mesh.glb"); '' for a recipe with no out param."""
+    if rec.param("out") is None:
+        return ""
+    if rec.kind == "py":
+        w = " ".join(str(rec.writes or "").split())
+        return ONE_FILE if w.lower() == ONE_FILE else (w or "files of its own names")
+    at, why = _export_at(split_script(rec.body))
+    return ONE_FILE if at is not None else why
+
+
 class Runner:
     """What a recipe runs with: steps go through the session (one batch, saved once at the end)."""
 
@@ -522,6 +656,8 @@ class Runner:
         self.extra: List[str] = []                # lines added after the numbered steps
         self.made: List[str] = []                 # folders it made (their macOS '._' companions go too)
         self.changed = False
+        self.one_file = writes(recipe) == ONE_FILE   # it writes one model file: out= may name it (out_file)
+        self.wrote: List[str] = []                # the model files its exports wrote then: the answer names them
         self.t0 = time.time()
 
     @property
@@ -549,6 +685,10 @@ class Runner:
         cmd = lookup(toks[0]) if toks else None
         if (res.changed if res.changed is not None else bool(cmd and cmd.mutates)):
             self.changed = True
+        if self.one_file and cmd is not None and cmd.name == "export":     # (its export: the file it wrote)
+            path = (res.data or {}).get("path") or next(iter(res.files or []), None)
+            if path and os.path.abspath(path) not in self.wrote:
+                self.wrote.append(os.path.abspath(path))
         return res
 
     def add_file(self, path: str) -> None:
@@ -561,15 +701,26 @@ class Runner:
 
     # ---- helpers for .py recipes
     def out_dir(self, sub: str = "") -> str:
-        """The 'out' param as a folder (auto = the data folder's out/, plus sub), made if missing."""
+        """The 'out' param as a folder (auto = the data folder's out/, plus sub), made if missing. A name like a file
+        (cat.ply, shot.png) is never made a folder: it is refused, with the export that writes that file."""
         from .. import config
         v = str(self.p.get("out") or "").strip()
         if v.lower() in AUTO_WORDS:
             d = os.path.join(config.out_dir(), sub) if sub else config.out_dir()
         else:
-            d = os.path.abspath(os.path.expanduser(v))
+            d = named_folder(v) or os.path.abspath(os.path.expanduser(v))
+            if not os.path.isdir(d) and _file_like(d):
+                raise self.refuse_out()
+            if _file_like(d):                        # ('out=old.glb' where a folder old.glb is: its files go in it)
+                said = f"(out={v} is a folder: the files went into {d})"
+                if said not in self.extra:
+                    self.note(said)
         if os.path.exists(d) and not os.path.isdir(d):
             raise C3DError(f"recipe {self.recipe.name}: out={v} is a file. give a folder: out=~/Desktop/job")
+        return self._folder(d)
+
+    def _folder(self, d: str) -> str:
+        """Make folder d (and the folders above it) if missing; remember the new ones."""
         new, up = [], d
         while up and not os.path.exists(up) and os.path.dirname(up) != up:
             new.append(up)
@@ -581,6 +732,89 @@ class Runner:
             raise C3DError(f"recipe {self.recipe.name}: cannot make the folder {d} ({e.strerror or e}). "
                            f"give another: out=~/Desktop/job")
         return d
+
+    def out_target(self, ext: str = ".glb") -> Optional[str]:
+        """The model file out= names (out_file_path), or None when out is a folder. A format export cannot write
+        (crate.fbx) is the recipe's own format, ext (crate.glb: as export swaps it), with a note."""
+        path = out_file_path(self.p.get("out"))
+        if path is not None and _cannot_write(path):
+            fmt = os.path.splitext(path)[1].lower().lstrip(".")
+            path = os.path.splitext(path)[0] + (ext or ".glb")
+            said = f"(.{fmt} cannot be written: wrote {os.path.basename(path)} instead" + (
+                "; Blender and Mixxer read it)" if path.lower().endswith(".glb") else ")")
+            if said not in self.extra:
+                self.note(said)
+        return path
+
+    def check_out(self) -> None:
+        """Before anything runs: out= named like a file (cat.ply, shot.png, crate.fbx) that is no folder there, where
+        this recipe cannot write that file, is refused (refuse_out): a folder is never made with a file's name."""
+        v = str(self.p.get("out") or "").strip()
+        if self.recipe.param("out") is None or v.lower() in AUTO_WORDS:
+            return
+        if named_folder(v) is not None or not _file_like(v):
+            return
+        if not (self.one_file and out_file_path(v) is not None):
+            raise self.refuse_out()
+
+    def out_file(self, default: str) -> str:
+        """The path of the one model file a recipe writes (its header says '# writes: one file'): the file out= names
+        ('sign.glb' -> <data>/out/sign.glb, as export puts a bare name; its folder made if missing; 'sign.fbx' ->
+        sign.glb, default's format), else default in the out folder (out_dir())."""
+        if out_file_path(self.p.get("out")) is None:
+            return os.path.join(self.out_dir(), default)
+        if not self.one_file:
+            raise self.refuse_out()
+        path = self.out_target(os.path.splitext(default)[1])
+        self._folder(os.path.dirname(path))
+        return path
+
+    def refuse_out(self) -> C3DError:
+        """out= names a file where this recipe takes a folder (it writes several files or Mixxer's own names, or the
+        name is no model file): the error, with the line that writes that file: 'recipe photo-points: out= takes a
+        folder here (it writes several files), and cat.ply is a file name. give a folder like out=~/Desktop/job,
+        then: export cat.ply --obj cat'."""
+        v = str(self.p.get("out") or "").strip()
+        name = os.path.basename(v.rstrip("/" + os.sep)) or v
+        model = os.path.splitext(v)[1].lower() in OUT_FILE_EXTS or _cannot_write(v)
+        if self.one_file and not model:
+            stem = os.path.splitext(name)[0] or "model"
+            return C3DError(f"recipe {self.recipe.name}: out= is a folder or the model file to write "
+                            f"({' '.join(OUT_FILE_EXTS)}), and {name} is neither. give a folder like "
+                            f"out=~/Desktop/job, or a file like out={q(stem + '.glb')}")
+        obj = self.obj_guess()
+        why = (writes(self.recipe) or "files of its own names").replace("<name>", slug(obj) if obj else "<name>")
+        msg = (f"recipe {self.recipe.name}: out= takes a folder here (it writes {why}), and {name} is a file name. "
+               f"give a folder like out=~/Desktop/job")
+        if model:                                    # (crate.fbx: export writes crate.glb, a format it writes)
+            glb = os.path.splitext(v)[0] + ".glb" if _cannot_write(v) else v
+            msg += f", then: export {q(glb)}" + (f" --obj {q(obj)}" if obj else "")
+            if glb != v:
+                msg += f" (.{os.path.splitext(v)[1].lower().lstrip('.')} cannot be written)"
+        return C3DError(msg)
+
+    def obj_guess(self) -> Optional[str]:
+        """The object a refused out= file would be exported from, said before anything ran: a photo's object (the
+        name param, else the free name the photo gets), the object a file param names (or the scene's only one, or
+        the one that came from that file), else the file's own name; None for all."""
+        sc, p = self.scene, self.p
+        img = str(p.get("image") or "").strip()
+        if self.recipe.param("image") is not None and img:
+            nm = str(p.get("name") or "").strip()
+            return nm if nm and nm.lower() not in AUTO_WORDS else self.free_name(photo_name(img))
+        if self.recipe.param("file") is None:
+            return None
+        v = str(p.get("file") or "").strip()
+        geo = [o for o in sc.objects.values() if o.kind in GEOMETRY_KINDS]
+        if not v:
+            return geo[0].name if len(geo) == 1 else None
+        if v.lower() in ALL_WORDS:
+            return None
+        low = {o.name.lower(): o.name for o in sc.objects.values()}
+        if v.lower() in low:
+            return low[v.lower()]
+        came = [o.name for o in sc.from_file(os.path.basename(v)) if o.kind in GEOMETRY_KINDS]
+        return came[0] if len(came) == 1 else photo_name(v)
 
     def free_name(self, base: str) -> str:
         return self.scene.unique_name(base)
@@ -668,6 +902,9 @@ class Runner:
                 s = extra.strip()
                 if s.startswith("note:") or s.startswith("("):
                     lines.append(f"    {_cut(s)}")
+        if self.wrote:                                   # (a recipe that writes one model file: which file)
+            more = f" and {len(self.wrote) - 3} more" if len(self.wrote) > 3 else ""
+            lines.append(f"wrote {', '.join(self.wrote[:3])}{more}")
         lines += self.extra
         data = {"recipe": self.recipe.name, "params": dict(self.p), "steps": [ln for ln, _ in self.steps],
                 "files": list(self.files), "seconds": round(secs, 2)}
@@ -709,8 +946,24 @@ def _fill(line: str, values: Dict[str, str], recipe: Recipe) -> str:
 
 
 def run_script(r: Runner) -> None:
-    """Run a .c3d recipe: placeholders filled, lines with {obj}/{slug} once per object."""
+    """Run a .c3d recipe: placeholders filled, lines with {obj}/{slug} once per object. out= naming a model file
+    (a recipe with one export into {out}): that export line writes the file (once, with every object the file param
+    names), and {out} is the file's folder; a recipe that writes more refuses it before anything runs."""
     rec, p = r.recipe, dict(r.p)
+    lines = split_script(rec.body)
+    if not lines:
+        raise C3DError(f"recipe {rec.name} has no steps ({rec.path})")
+    out_p = rec.param("out")
+    target = out_file_path(p.get("out")) if out_p is not None else None
+    at = None
+    if target is not None:
+        at, _ = _export_at(lines)
+        if at is None:
+            raise r.refuse_out()                             # (several files, Mixxer's names: before any step)
+        m = re.match(r"""^(\s*\S+\s+)("[^"]*"|'[^']*'|\S+)""", lines[at])
+        own = os.path.splitext(m.group(2).strip("'\""))[1]   # (its own format: crate.fbx is written as crate.glb)
+        target = r.out_target(_PLACE_RE.sub(lambda x: str(p.get(x.group(1)) or ""), own))
+        lines[at] = m.group(1) + "{" + _FILE_SLOT + "}" + lines[at][m.end():]
     objs: List[str] = []
     if rec.param("image") is not None and str(p.get("image") or "").strip():
         p["image"] = r.image(p["image"])                     # 'cat' -> cat.jpg, found like the file commands do
@@ -718,9 +971,8 @@ def run_script(r: Runner) -> None:
     if fparam is not None:
         allow_all = (fparam.default or "").lower() in ALL_WORDS
         objs = r.models(p.get("file", ""), allow_all=allow_all)
-    out_p = rec.param("out")
     if out_p is not None:
-        p["out"] = r.out_dir()
+        p["out"] = r._folder(os.path.dirname(target)) if target else r.out_dir()
     name_p = rec.param("name")
     if name_p is not None and str(p.get("name", "")).strip().lower() in AUTO_WORDS:
         src = p.get("image") or p.get("file") or rec.name
@@ -728,11 +980,13 @@ def run_script(r: Runner) -> None:
     base = {k: str(v) for k, v in p.items()}
     if name_p is not None:
         base.setdefault("slug", slug(base["name"]))
-    lines = split_script(rec.body)
-    if not lines:
-        raise C3DError(f"recipe {rec.name} has no steps ({rec.path})")
-    for raw in lines:
+    if target is not None:
+        base[_FILE_SLOT] = target
+    for i, raw in enumerate(lines):
         if _PLACE_RE.search(raw) and ({"obj", "slug"} & set(_PLACE_RE.findall(raw))) and fparam is not None:
+            if i == at and len(objs) > 1:                    # one file: every object goes into it
+                r.run(_fill(raw, dict(base, obj=",".join(objs), slug=slug(objs[0])), rec))
+                continue
             for o in objs or [""]:
                 vals = dict(base, obj=o, slug=slug(o) if o else base.get("slug", "scene"))
                 r.run(_fill(raw, vals, rec))
@@ -764,6 +1018,7 @@ def run_recipe(session, name: str, values: Optional[str] = None, given: Optional
     shown = " ".join(os.path.basename(v.rstrip("/")) if rec.param(k).kind in ("file", "image") else v
                      for k, v in params.items() if rec.param(k) and rec.param(k).required and v)
     try:
+        r.check_out()                                 # (out= a file it cannot write: refused before any step)
         if rec.kind == "py":
             _load_py(rec)(r, params)
         else:

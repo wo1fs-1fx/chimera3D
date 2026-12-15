@@ -22,6 +22,9 @@
   for a move whose first frame moved with the scene's frame_start (frames untouched).
 * ``splats_to_points``, ``bake_colors`` (material x vertex colour x texture -> vertex colours),
   ``merge_meshes``, ``safe_name``, ``slugify``.
+* Names at the file boundary: ``safe_name`` reads a file's names into the scene (ASCII, at most 48, our old
+  ``C3D_`` prefix dropped); ``export_names`` / ``export_name`` give a written glTF's nodes the objects' names, or
+  the names they had in their file (obj.meta['name_in_file']); ``node_name`` is the Mixxer profile's ``C3D_<slug>``.
 """
 from __future__ import annotations
 
@@ -54,7 +57,7 @@ RESERVED_PREFIXES = ("MX_", "MX ", "L_", "CAM_", "FX_", "AUDIO_CTRL")
 # --------------------------------------------------------------------------
 
 _GENERIC = re.compile(r"^(mesh|object|obj|node|geometry|geom|default|model|scene|untitled|primitive|group|"
-                      r"pointcloud|points|splats?|c3d)?[_.\-]?\d*$", re.IGNORECASE)
+                      r"pointcloud|points|splats?|c3d|asset)?[_.\-]?\d*$", re.IGNORECASE)    # (asset: Chimera's props)
 
 
 def safe_name(name: Optional[str], fallback: str = "object") -> str:
@@ -86,9 +89,57 @@ def slugify(name: Optional[str], fallback: str = "c3d") -> str:
 
 
 def node_name(name: str) -> str:
-    """Exported node names use the C3D_ prefix."""
+    """The Mixxer profile's one node and mesh: C3D_<slug> (other files name nodes with export_names)."""
     n = safe_name(name)
     return n if n.startswith("C3D_") else "C3D_" + n
+
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+
+def is_reserved(name: str) -> bool:
+    """Does a name start with a prefix Mixxer reserves (MX_, 'MX ', L_, CAM_, FX_, AUDIO_CTRL)? (safe_name's test)"""
+    return any(name.startswith(p) or name.startswith(p.replace(" ", "_")) for p in RESERVED_PREFIXES)
+
+
+def export_name(name: Optional[str], fallback: str = "object") -> str:
+    """The name a written glTF gives an object's node and mesh: the name as it is (glTF names are free UTF-8, and
+    three.js finds parts by their exact name: no ASCII-only or 48-character cut), control characters dropped and its
+    ends stripped; 'c3d_' in front of a name Mixxer reserves."""
+    s = _CONTROL.sub("", str(name if name is not None else "")).strip() or fallback
+    return "c3d_" + s if is_reserved(s) else s
+
+
+def export_names(objs: Sequence[Any]) -> Dict[str, str]:
+    """{object name: its node's name} for the objects one file gets: the name the object had in the file it came
+    from (obj.meta['name_in_file'], kept where the scene's name differs: scene.py) when it is the only
+    written object with that name from its file and no other written object is called so; else its own name. Both
+    through export_name. Unique: an object's own name comes first, so a name from a file never takes another
+    object's; a clash left falls back to the object's own name, then to <name>_2, _3 ..."""
+    def wanted(o: Any) -> Optional[str]:
+        w = o.meta.get("name_in_file") if isinstance(getattr(o, "meta", None), dict) else None
+        return w if isinstance(w, str) and w.strip() else None
+
+    want = {o.name: wanted(o) for o in objs}
+    count: Dict[str, int] = {}
+    for w in want.values():
+        if w:
+            count[w] = count.get(w, 0) + 1
+    own = {o.name for o in objs}
+    picks = {n: w for n, w in want.items() if w and count[w] == 1 and (w == n or w not in own)}
+    out: Dict[str, str] = {}
+    taken: set = set()
+    for o in sorted(objs, key=lambda x: x.name in picks):          # (own names first)
+        cands = ([export_name(picks[o.name])] if o.name in picks else []) + [export_name(o.name)]
+        name = next((c for c in cands if c not in taken), None)
+        if name is None:
+            i = 2
+            while f"{cands[-1]}_{i}" in taken:
+                i += 1
+            name = f"{cands[-1]}_{i}"
+        taken.add(name)
+        out[o.name] = name
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -902,7 +953,7 @@ def drop_nonfinite(obj) -> int:
         d.faces = remap[d.faces[keep_face]].astype(np.int32).reshape(-1, 3)
         if d.face_materials is not None and len(d.face_materials) == len(keep_face):
             d.face_materials = d.face_materials[keep_face]
-        for key in ("positions", "normals", "colors", "uvs"):
+        for key in ("positions", "normals", "colors", "uvs", "joints", "weights"):
             a = getattr(d, key)
             if a is not None and len(a) == len(ok):
                 setattr(d, key, np.ascontiguousarray(a[ok]))

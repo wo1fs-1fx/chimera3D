@@ -32,8 +32,9 @@ import numpy as np
 from ..io import convert as cv
 from ..io.convert import (_SHIFTS, _facing_basis, _spread3, knn_mean_dist, morton_codes,  # noqa: F401 (re-exports)
                           point_spacing, points_to_triangles, stratified_indices)
+from ..mesh_utils import skin_attrs
 from ..registry import Arg, C3DError, Result, command, number
-from ..scene import (Mesh, Obj, Points, Scene, Splats, matrix3_to_quat, quat_to_matrix3, srgb_to_linear,
+from ..scene import (Group, Mesh, Obj, Points, Scene, Splats, matrix3_to_quat, quat_to_matrix3, srgb_to_linear,
                      transform_normals, transform_points)
 
 MIXXER_MAX_POINTS = 21845          # x3 vertices = 65,535 (uint16 indices in the Mixxer GLB)
@@ -977,13 +978,17 @@ def _crop_mask(region: str, nums: List[float], pct: bool, test: np.ndarray, Pw: 
 
 
 def _mesh_keep_faces(m: Mesh, keep: np.ndarray) -> Mesh:
+    """The faces keep (mask or indices) and the vertices they use, every vertex array by index (a rigged mesh's
+    bone rows too, so crop and decimate's loose path keep each vertex on its own bones: rig.py)."""
     f = m.faces[keep]
     used, inv = np.unique(f.reshape(-1), return_inverse=True)
+    sk = skin_attrs(m)
     return Mesh(positions=m.positions[used], faces=inv.reshape(-1, 3),
                 normals=None if m.normals is None or len(m.normals) != m.n_verts else m.normals[used],
                 colors=None if m.colors is None or len(m.colors) != m.n_verts else m.colors[used],
                 uvs=None if m.uvs is None or len(m.uvs) != m.n_verts else m.uvs[used],
-                face_materials=None if m.face_materials is None else m.face_materials[keep], smooth=m.smooth)
+                face_materials=None if m.face_materials is None else m.face_materials[keep], smooth=m.smooth,
+                joints=sk["joints"][used] if sk else None, weights=sk["weights"][used] if sk else None)
 
 
 # ---------------------------------------------------------------------------- sample
@@ -1313,7 +1318,7 @@ def _share_word(tok) -> bool:
          example="splat-tune scan --scale 1.2 --prune 0.1")
 def splat_tune_cmd(scene: Scene, obj, scale=1.0, opacity=1.0, prune=0.05):
     objs = scene.select(obj, ("splats", "points"))
-    line = f"splat-tune {objs[0].name if len(objs) == 1 else 'all'}"
+    line = f"splat-tune {objs[0].name if len(objs) == 1 else (str(obj).strip() if isinstance(obj, Group) else 'all')}"
     notes: List[str] = []
     sc = float(scale) if scale is not None and math.isfinite(float(scale)) else 1.0
     _not_below_zero(sc, "scale", line, "bigger", "smaller")

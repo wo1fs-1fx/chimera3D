@@ -43,6 +43,15 @@ log out).
   one a crash left behind goes the next time a model opens). **Save** writes your changes back to the file in the same
   format (a Mixxer file, `<name>__mesh.glb`, stays a Mixxer file). Until then the title shows it unsaved (in the app,
   a dot in the window's close button), and the page or the app asks before you leave it, close the window or quit.
+  * Save keeps the names a game finds its parts by: each part is written under the name it had in the file (a part
+    called something generic, like the `asset` of Chimera's props, opens under the file's name, `crate`, and is
+    written back as `asset`). A renamed part is written under its new name, and a copy (duplicate, array) under its
+    own. Names stay unique in a file: parts that would share one (four `Wheel`s in the file, or an imported `rock`
+    beside a `rock` of yours) are written under the scene's names (`Wheel`, `Wheel2` ...).
+  * The base-colour picture keeps its own bytes (a WebP stays WebP, so the file does not grow). Save does not keep
+    everything a game file can hold: normal and occlusion maps are left out, metal/rough and emission maps become
+    single values, and pictures are written with smooth, repeating sampling (pixel-art and clamped pictures change).
+  * The answer names no target (`exported crate: glb 503.8 KB`) unless it is a Mixxer file (`for mixxer`).
   * If the format cannot hold some objects (a light or a camera in .obj .stl .ply .spz, points in .stl), Save says
     which are not in the file and the document stays unsaved: Save As .glb keeps everything.
   * If the file changed on disk since it was opened or saved (an agent wrote it), Save asks before replacing it. It
@@ -65,20 +74,27 @@ log out).
     a question, a second Save As started meanwhile, the quit question's Save) carries on in it under its new name,
     until another document is opened (reopening the document you saved from counts: from then on, what is made for it
     is for it alone). A Replace stays tied to the exact file it was asked about, so after a Save As it does nothing.
-  * A rigged model (a .glb or .gltf with a skeleton) opens as its plain mesh, in its rest pose: Chimera3D keeps meshes
-    only (and camera moves), and opening it says so. Writing over that file would lose the skeleton and its
-    animations for good (the Studio's Undo covers the scene, not the file), so Save asks first ("Replace <name> with a
-    plain mesh?", even with no changes; Save As keeps the file as it is and saves your work under another name).
-    Every other question about writing over such a file (it changed on disk, an Export or a command-box line over it,
-    Save As onto it, the Mac save panel's Replace included) says so too, and its Replace holds only for the file as
-    that question saw it. Once a plain mesh is written there, Save asks no more. The same goes for any other rigged
-    glTF the Studio would write over, in any document: an Export whose name is taken by one (an export is named after
-    its object, so a rigged file imported into a scene and exported again lands on itself) asks first ("Write a plain
-    mesh over <name>?"); cancel and export under another name to keep it. A line typed in the command box that would
-    write over one is stopped before it writes, and its message says why, with Replace it. One command that would
-    write over several such files asks about each in turn: each Replace answers its own question and keeps the
-    answers given before.
-    (An animated model without a skeleton, or one with morph targets, is not asked about.)
+  * A rigged model (a .glb or .gltf with a skeleton) opens in its rest pose and keeps its skeleton and animations
+    (docs/ARCHITECTURE.md, Rigs): moving, fitting, grounding or decimating it keeps them, and Save writes them back,
+    so Save asks nothing more than for any model ("opened hero.glb: Save writes your changes back to it, with its
+    skeleton (65 bones) and 20 animations"). It asks only when writing over the file would lose some of its skeleton:
+    the document no longer has it (after `unrig`, or an edit that dropped it: "Replace <name> with a plain mesh?"),
+    the file has what Chimera3D does not keep ("Replace <name>?", saying what is lost: animations that move morph
+    targets, saying how many keep whole; shape keys (morph targets) even when no animation moves them; a mesh,
+    camera or light hung on a bone, such as a sword in a hand, which opens as a still object), or the document holds
+    another skeleton. Such a loss is for good (the Studio's Undo covers the scene, not the
+    file), so it asks even with no changes; Save As keeps the file as it is and saves your work under another name.
+    Every other question about writing over such a file (it changed on disk, an Export or a command-box line over
+    it, Save As onto it, the Mac save panel's Replace included) says so too, and its Replace holds only for the file
+    as that question saw it. The same goes for any other rigged glTF the Studio would write over, in any document:
+    an Export whose name is taken by one it would lose some of (an export is named after its object, so a rigged
+    file imported into a scene, made static and exported again lands on itself) asks first ("Write a plain mesh
+    over <name>?", or "Write over <name>?" when the export has a skeleton of its own); cancel and export under
+    another name to keep it. A line typed in the command box that would write over one is stopped before it writes,
+    and its message says why, with Replace it. One command that would write over several such files asks about
+    each in turn: each Replace answers its own question and keeps the answers given before. (Whether the written
+    file holds the skeleton is read from what is being written: its bone names and animation names, or counts where
+    they have none.) (An animated model without a skeleton is not asked about, nor are the shape keys of one.)
   * An .obj gives an object without a material `usemtl (null)` (a plain grey), so it never takes the material of the
     object written before it.
 * **From Chimera**: Open > Chimera chats (in the app: File > Open from Chimera…) lists the 3D results Heads returned in
@@ -89,8 +105,8 @@ log out).
   pops up with an Open button. When the Studio finds no Chimera chats, Open from Chimera says where it looked (see the
   end of this page).
 * **Save As** writes a copy under another name or format (`.c3d`: the whole scene; a model format: a model file), which
-  the Studio then edits. It asks once before replacing a file that is there (and, for a glTF with a skeleton, says
-  what would be lost, even after the Mac save panel's own Replace). If the file was written but the Studio could
+  the Studio then edits. It asks once before replacing a file that is there (and, for a glTF whose skeleton or
+  animations it would lose, says what would be lost, even after the Mac save panel's own Replace). If the file was written but the Studio could
   not open it next (its data drive went away), it says so and goes on editing the document it had. Saved from a scene
   into a format that cannot hold everything (a light in an .obj), it says which objects are not in the file and that
   the scene you saved from still has them, with a way to open that scene again.
@@ -125,12 +141,12 @@ command ends while that question is open (also after the window is reloaded or i
 server itself stops). Save keeps the quit (or the logout) waiting until the file is written, checks
 once more for a change made meanwhile, and then goes on; when it is not saved (you cancelled a question, the format
 left objects out, or it failed) the app stays open and says why. If writing takes more than a minute, or Save's own
-question (a file that changed on disk, or "Replace <name> with a plain mesh?") waits that long for your answer, the quit
+question (a file that changed on disk, or "Replace the file? Some or all of its rig would be lost") waits that long for your answer, the quit
 (or the logout) is called off so the Mac is not held up, and the window's title says it is still saving (or waiting for
 your answer): once the file is written the app quits, asking first if you changed something meanwhile (a quit you
 started since decides instead). If
 the window is reloaded while a quit waits for a Save, the server takes the Save over (asking first if the file changed
-on disk or has a skeleton: Replace It replaces only the file as that question saw it; if the file changes again the app asks again, and
+on disk or has a skeleton it would lose: Replace It replaces only the file as that question saw it; if the file changes again the app asks again, and
 if another document was opened meanwhile nothing is saved and the quit is called off) and otherwise the quit goes on;
 after the minute, a Reload saves nothing more, and the app quits only if the file had
 already been written (asking first if you changed something). If the page has a question of its own open (for example
@@ -159,20 +175,25 @@ own between launches). Numbers JSON cannot carry (NaN, Infinity) are refused the
 * **Move, turn, resize**: drag the gizmo's arrows, rings or handles (Cmd/Ctrl snaps to 0.1 m, 15 degrees, 0.1x; Shift is
   finer), or type numbers in the Transform fields, or press G, R or S in the view then X, Y or Z to keep to one axis
   (Shift+X: the other two; type a number for an exact amount; click or Enter to finish, Esc to cancel). Turning and
-  resizing keep an object that stands on the floor on the floor, as the commands do. Typed into the Scale field, a
+  resizing keep an object that stands on the floor on the floor, as the commands do. A turn goes around the object's
+  origin when that lies on it (an imported prop's grip or base, as in Blender), else around its middle, as `rotate`
+  does; the move and turn gizmos sit there, the resize gizmo in the middle of its box. Typed into the Scale field, a
   turned object resizes along its own axes (`scale <obj> x,y,z --local`). The gizmo's handles and S then X, Y or Z
   resize along the world axes they show (`scale <obj> x,y,z`): on a turned object that slants it, and the slant is
   baked into its shape, as the preview shows. To stretch a turned object along its own sides, use the Scale field. An
   even resize (the gizmo's ring, or S with no axis) never slants anything.
-* **Fix**: delete (Delete key), duplicate (Cmd/Ctrl+D), rename, hide; put on the floor, centre, fit to a size; cut away
-  a floor or a slab with a plane (Cut: pick the axis, slide the plane, keep above or below); split loose parts;
+* **Fix**: delete (Delete key), duplicate (Cmd/Ctrl+D), rename, hide; put on the floor (`ground --force`: a part
+  resting on another goes down too), centre, fit to a size; cut away a floor or a slab with a plane (Cut: pick the
+  axis, slide the plane, keep above or below; it cuts exactly where the plane is shown, `cut ... --force`, without
+  the checks a typed cut gets); split loose parts;
   clean, weld, fill holes, smooth, fix normals, decimate; for points: point size, thin, denoise, crop.
 * **Look and light**: colour (replaces the colours of a photo mesh, point cloud or splats: the Studio asks first. A
   colour or look applies to the objects selected when you picked it, in that document; if it has to wait, because a
   question is open or the colour before it is still being applied, it is decided when its turn comes, from what those
   objects then show. Objects removed meanwhile are left out, and if none is left the page says so),
   material presets (matte glossy plastic metal chrome gold glass emissive neon toon unlit; chrome and gold bring their
-  own colour, so the Studio asks first on a mesh with colours of its own), world colour and strength, light rigs
+  own colour, so the Studio asks first on a mesh with colours of its own: they remove an image texture and turn vertex
+  colours off; the other looks keep a texture), world colour and strength, light rigs
   (studio soft rim club neon sunset dark), lights (add, power, colour, size, angle), a camera's lens (the camera renders
   use stays the same: `camera <name> --lens <mm> --keep-active`).
 * **Add**: shapes, 3D text, lights, a camera.
@@ -206,7 +227,7 @@ python -m chimera3d.studio [FILE] --no-browser --port 0 [--parent-pipe] [--allow
 
 | call | does |
 |---|---|
-| `GET /api/state` | the document (`doc`: kind, name, source, scene, dirty, version, can_undo, can_redo, problem, source_conflict, was (its keys before your own Save As, newest last; cleared when another document opens) ...), the scene summary (objects with transforms, bounds, world matrices, materials, lights, cameras), menus, `history` (below), `copy`, `places`, `chimera_looked` |
+| `GET /api/state` | the document (`doc`: kind, name, source, scene, dirty, version, can_undo, can_redo, problem, source_conflict, was (its keys before your own Save As, newest last; cleared when another document opens) ...), the scene summary (objects with transforms, bounds, world matrices, materials, lights, cameras; `name_in_file`: what the file it came from calls an object, where that differs, and what a written glTF calls it), menus, `history` (below), `copy`, `places`, `chimera_looked` |
 | `GET /api/geometry/<object>[?max=N]` | one object's geometry: a small binary format (`chimera3d/studio/geometry.py` describes it) |
 | `GET /api/image/<name>` | one of the scene's pictures (textures), typed by its bytes (png, jpeg, webp, gif; else `application/octet-stream`) |
 | `GET /api/file?path=` | a file this run wrote, or one under `<data>/renders` or `<data>/out` (to show a render) |
@@ -215,14 +236,14 @@ python -m chimera3d.studio [FILE] --no-browser --port 0 [--parent-pipe] [--allow
 | `GET /api/events?token=` | Server-Sent Events (below) |
 | `GET /api/ping` | the server's version and the document's version |
 | `GET /api/prefs`, `POST /api/prefs {"prefs": {...}}` | the page's settings: one JSON object that POST replaces, up to 64 KB as UTF-8 JSON (over that the oldest `cmd-history` lines go first; the reply's `trimmed` says how many). NaN and Infinity are refused (GET never returns them: null instead), and so are settings nested more than 32 levels deep (GET reads a hand-edited file nested deeper as `{}`). The object belongs to the page: send it back as you got it, or `{"prefs": {}}` to reset the page's settings |
-| `POST /api/run {"lines": ["rotate rock x 90", "ground rock"], "by"?, "force"?, "doc"?, "seen"?, "answers"?}` | run command lines (one undo step); returns each line's result. For a model document, a line that would write over the open model file (export, save with a model extension, a recipe ...) is stopped before it writes: `{ok: false, conflict: "changed" \| "exists" \| "open", path, message}` (`open`: nothing changed on disk, but it would write only part of the document over it; a model with no file yet is not stopped); `force: true` lets it, and the document then stays unsaved. Such a refusal also carries `seen` (the file on disk as it was then): `force` sent with that `seen` holds only while the file is still so; otherwise nothing is written and the reply is the conflict as it is now, with a new `seen` (so a Replace given for one question never covers a newer file an agent wrote since). `doc` (`kind\|scene\|source` from `state.doc`, `null` for no source): run only while that document is the open one (a key it had before your own Save As, listed in `state.doc.was`, still names it, except for a forced request), else `{ok: false, stale: true}` and nothing runs (the page sends `doc` with Save, Save As, Export, Colour and Look, and with every forced request together with the refusal's `seen`, so a Replace never lands on a document another client opened meanwhile). Every reply carries `key`, the key of the document it ran on (also a refusal, and a lone `undo` line's), and a refusal of a forced request whose answer was about that very file (it changed again since the question) carries `again: true`. A refusal about a glTF with a skeleton (which Chimera3D cannot keep, so writing over it loses it) carries `rig: {bones, animations}`, and its message says so; `force` with no `seen` (and no `answers`) replaces anything but a skeleton (the reply is the question about it). In any document, a line that would write over another glTF with a skeleton (an export's default name, a path typed) is stopped the same way: `{ok: false, conflict: "rig", path, seen, rig, message}`, and `force` with that `seen` writes it (changed since: refused again, with `again: true`). One command that writes several such files is refused once per file: `answers` (`{path: seen}`, at most 64) answers all of them at once. A refusal of a forced request carries `answers` too: the ones sent, with each file the run already wrote over at its new state; the next Replace sends those (or the earlier ones when the reply has none) plus the refusal's own `path` and `seen`. A lone `seen` (no `answers`) answers the open model file's question, or another file's only when it is that file's state, so a command over several such files needs `answers`. Every check looks at the file again right before it is replaced. A reply may carry `note` (for example: the Studio could not keep an undo copy after this step) |
+| `POST /api/run {"lines": ["rotate rock x 90", "ground rock"], "by"?, "force"?, "doc"?, "seen"?, "answers"?}` | run command lines (one undo step); returns each line's result. For a model document, a line that would write over the open model file (export, save with a model extension, a recipe ...) is stopped before it writes: `{ok: false, conflict: "changed" \| "exists" \| "open", path, message}` (`open`: nothing changed on disk, but it would write only part of the document over it; a model with no file yet is not stopped); `force: true` lets it, and the document then stays unsaved. Such a refusal also carries `seen` (the file on disk as it was then): `force` sent with that `seen` holds only while the file is still so; otherwise nothing is written and the reply is the conflict as it is now, with a new `seen` (so a Replace given for one question never covers a newer file an agent wrote since). `doc` (`kind\|scene\|source` from `state.doc`, `null` for no source): run only while that document is the open one (a key it had before your own Save As, listed in `state.doc.was`, still names it, except for a forced request), else `{ok: false, stale: true}` and nothing runs (the page sends `doc` with Save, Save As, Export, Colour and Look, and with every forced request together with the refusal's `seen`, so a Replace never lands on a document another client opened meanwhile). Every reply carries `key`, the key of the document it ran on (also a refusal, and a lone `undo` line's), and a refusal of a forced request whose answer was about that very file (it changed again since the question) carries `again: true`. A refusal about a glTF with a skeleton that the written file would lose some of (its bones or animations, by name, or by count where they have none; or animations Chimera3D does not keep) carries `rig: {bones, animations, lost?, morphs?, props?, prop_names?, kept}` (`morphs`: meshes with shape keys, `props`/`prop_names`: meshes, cameras or lights hung on its bones, which no write keeps; `kept`: what the write keeps of it: `null` for a plain mesh, `{bones, animations}` for the same skeleton with these of its animations whole, `{bones, animations, other: true}` for another skeleton), and its message says so; `force` with no `seen` (and no `answers`) replaces anything but such a skeleton (the reply is the question about it). In any document, a line that would write over another glTF whose skeleton it would lose some of (an export's default name, a path typed) is stopped the same way: `{ok: false, conflict: "rig", path, seen, rig, message}`, and `force` with that `seen` writes it (changed since: refused again, with `again: true`); one it writes back whole is written without a question. One command that writes several such files is refused once per file: `answers` (`{path: seen}`, at most 64) answers all of them at once. A refusal of a forced request carries `answers` too: the ones sent, with each file the run already wrote over at its new state; the next Replace sends those (or the earlier ones when the reply has none) plus the refusal's own `path` and `seen`. A lone `seen` (no `answers`) answers the open model file's question, or another file's only when it is that file's state, so a command over several such files needs `answers`. Every check looks at the file again right before it is replaced. A reply may carry `note` (for example: the Studio could not keep an undo copy after this step) |
 | `POST /api/undo {"version"?, "steps"?, "outside"?, "ids"?, "doc"?}` | undo. With `version`: only if the document is still at that version (else `{ok: false, stale: true}`); `doc` as for run. While the scene file is a link (`doc.problem` says so), a plain Undo (no `version`, `ids` or `outside`, `steps` 1) puts the scene back instead (`put_back: true`; nothing else is undone), and `version`, `ids`, `outside` or more `steps` are refused with `stale: true`; `steps` (1-40) undoes several; `outside: true` only changes made outside the Studio; `ids` (history ids, oldest first) exactly the newest steps that have those ids (else `stale`) |
 | `POST /api/redo {"version"?, "doc"?}` | redo (`version` and `doc` as for undo) |
-| `POST /api/open {"path": "/abs/file.glb"}` | open a scene or model (or a Chimera result, below); the scene already open keeps its history (`already: true`), also when its file was removed meanwhile (an empty scene, as an undo step). A glTF with a skeleton: `rig: {bones, animations}` (`animations`: those Chimera3D does not keep; it keeps camera moves), and the message says what Save does with it: for a model file, it asks before writing the plain mesh over it; for a Chimera result, it writes the plain mesh into out (Chimera's file keeps the skeleton) |
+| `POST /api/open {"path": "/abs/file.glb"}` | open a scene or model (or a Chimera result, below); the scene already open keeps its history (`already: true`), also when its file was removed meanwhile (an empty scene, as an undo step). A glTF with a skeleton: `rig: {bones, animations, lost?, morphs?, props?, prop_names?, kept}` (`animations`: those that move the skeleton or anything Chimera3D does not keep; `lost`: those it does not keep whole, such as morph-target clips; `morphs`, `props` and `kept` as for run), and the message says what Save does with it: it writes the skeleton back ("with its skeleton (65 bones) and 20 animations"), or, when it would lose some, it asks before it writes over the file; for a Chimera result, Save keeps them in out (Chimera's own file is never written) |
 | `POST /api/open-agents` | open the agents' scene |
-| `POST /api/save {"force"?, "doc"?, "seen"?}` | write the model back. When the file on disk is not the one opened or last saved: `{ok: false, conflict: "changed" \| "exists", path, message}`; when it is, but it is a glTF with a skeleton (which Chimera3D cannot keep: written over, the file keeps only the plain mesh): `conflict: "rig"`; `force: true` replaces it (a skeleton only with the reply's `seen`). Every conflict reply about a file with a skeleton carries `rig: {bones, animations}`. The conflict reply also carries `seen` (the file as the question describes it) and `key`, and `force` with `seen` holds only as for run. Save looks at the file again right before it replaces it: one that changed after Save looked is not written over, and the reply is the question about it as it is then (with `again: true` for a forced save). `left_out: [names]`: the format cannot hold those objects; the file is written but the document stays unsaved. `doc` as for run |
-| `POST /api/save-as {"path", "replace"?, "doc"?, "seen"?}` | save under another name or format; a file that is there is replaced only with `replace: true` (else `{ok: false, exists: true, path, seen, message}`). `replace` sent with that `seen` holds only while the file is still so (changed since: refused again with `again: true` and a new `seen`); `replace` alone (a save panel's own Replace) replaces whatever is there, except a glTF with a skeleton, which is replaced only with `replace: true` and the `seen` of the refusal about it, `{ok: false, exists: true, rig: {bones, animations}, seen, path, message}`. A file that changed after Save As looked at it (it looks again right before it writes) is not written over: `{ok: false, exists: true, seen, ...}` (with `again: true` when `replace` was sent). `{ok: false, written: true, path}`: the file was written but the Studio could not open it, and goes on with the document it had. `left_out` as for save. From a scene into a format that cannot hold everything: `not_in_file: [names]` and `kept_in` (the scene that still holds them) instead of `left_out`; the Studio now edits the written file, which is saved. `doc` as for run |
-| `POST /api/export {"target": "mixxer", "obj"?, "path"?, "format"?, "force"?, "doc"?, "seen"?, "answers"?}` | export into `<data>/out`: runs `export [path] --target T [--obj O] [--format F]` (whole scene without `obj`). For a model document, an export that would write over the open model file is stopped before it writes there: `{ok: false, conflict: "changed" \| "exists" \| "open", path, message}` (and `rig`) as for run (files the export wrote before that one stay); `force: true` with the refusal's `seen` lets it replace the file, and the document then stays unsaved. In any document, an export that would write over another glTF with a skeleton is stopped as for run (`conflict: "rig"`), and `force: true` with that refusal's `seen` lets it. `doc`, `seen`, `answers` and the reply's `key` as for run |
+| `POST /api/save {"force"?, "doc"?, "seen"?}` | write the model back. When the file on disk is not the one opened or last saved: `{ok: false, conflict: "changed" \| "exists", path, message}`; when it is, but it is a glTF with a skeleton the written file would lose some of (the document is static now, the file has animations, shape keys or things hung on its bones that Chimera3D does not keep, or another skeleton): `conflict: "rig"`; `force: true` replaces it (such a skeleton only with the reply's `seen`). Every conflict reply about a file with a skeleton it would lose carries `rig: {bones, animations, lost?, morphs?, props?, prop_names?, kept}`. The conflict reply also carries `seen` (the file as the question describes it) and `key`, and `force` with `seen` holds only as for run. Save looks at the file again right before it replaces it: one that changed after Save looked is not written over, and the reply is the question about it as it is then (with `again: true` for a forced save). `left_out: [names]`: the format cannot hold those objects; the file is written but the document stays unsaved. `doc` as for run |
+| `POST /api/save-as {"path", "replace"?, "doc"?, "seen"?}` | save under another name or format; a file that is there is replaced only with `replace: true` (else `{ok: false, exists: true, path, seen, message}`). `replace` sent with that `seen` holds only while the file is still so (changed since: refused again with `again: true` and a new `seen`); `replace` alone (a save panel's own Replace) replaces whatever is there, except a glTF with a skeleton the written file would lose some of, which is replaced only with `replace: true` and the `seen` of the refusal about it, `{ok: false, exists: true, rig: {bones, animations, lost?, morphs?, props?, prop_names?, kept}, seen, path, message}`. A file that changed after Save As looked at it (it looks again right before it writes) is not written over: `{ok: false, exists: true, seen, ...}` (with `again: true` when `replace` was sent). `{ok: false, written: true, path}`: the file was written but the Studio could not open it, and goes on with the document it had. `left_out` as for save. From a scene into a format that cannot hold everything: `not_in_file: [names]` and `kept_in` (the scene that still holds them) instead of `left_out`; the Studio now edits the written file, which is saved. `doc` as for run |
+| `POST /api/export {"target": "mixxer", "obj"?, "path"?, "format"?, "force"?, "doc"?, "seen"?, "answers"?}` | export into `<data>/out`: runs `export [path] --target T [--obj O] [--format F]` (whole scene without `obj`). For a model document, an export that would write over the open model file is stopped before it writes there: `{ok: false, conflict: "changed" \| "exists" \| "open", path, message}` (and `rig`) as for run (files the export wrote before that one stay); `force: true` with the refusal's `seen` lets it replace the file, and the document then stays unsaved. In any document, an export that would write over another glTF whose skeleton it would lose some of is stopped as for run (`conflict: "rig"`), and `force: true` with that refusal's `seen` lets it. `doc`, `seen`, `answers` and the reply's `key` as for run |
 | `POST /api/render {"view": "front", "size": 1024}` | a preview picture (`files[0]`), shown with `GET /api/file?path=` |
 | `POST /api/reveal {"path"}` | show a file in Finder (or the system's file manager) |
 | `POST /api/shutdown` | stop the server |
@@ -252,7 +273,9 @@ with `camera <name> --lens <mm> --keep-active`, which leaves the camera renders 
   `{source: "chimera3d-studio", type, ...}`: `ready` and `changed` {version, doc}, `selected` {names, name},
   `saved` {path}, and `ran` {ok, message} (the answer to a `run`). It takes `{type: "open", path}`,
   `{type: "run", lines}` and `{type: "select", name}` from the parent window only, and only when the parent's origin
-  was given with `--allow-origin`.
+  was given with `--allow-origin`. A `select` finds names as a `run` line does: an object's own name (in any case),
+  else a part as its file names it (`asset` for a crate.glb whose object is `crate`: the one object with that
+  `name_in_file`).
 * **On a Mac**, `open "chimera3d://open?file=/path/to/model.glb"` opens a file in Chimera3D Studio.app.
 
 The Studio reads Chimera's chats read-only, from `<Chimera data>/sessions`. `<Chimera data>` is

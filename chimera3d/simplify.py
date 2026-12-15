@@ -15,7 +15,9 @@
   point is the quadric-optimal point clamped to its cell; a short QEM pass then lands
   on the exact target.
 * :func:`simplify` - front door: arrays in, :class:`SimplifyResult` out.
-* :func:`simplify_mesh` - the same for a :class:`chimera3d.scene.Mesh`.
+* :func:`simplify_mesh` - the same for a :class:`chimera3d.scene.Mesh`; a rigged mesh's bone
+  influences follow ``keep_source``: each output vertex takes the rows of the input vertex its
+  surviving wedge began as (a clustered wedge: its member nearest the cell's point), never a blend.
 
 Optional accelerators (``fast_simplification``, ``pyfqmr``) are used only when
 importable, only for big meshes without uvs/materials, and only if their output passes
@@ -50,6 +52,7 @@ class SimplifyResult:
     uvs: Optional[np.ndarray] = None       # (N,2) float32
     face_materials: Optional[np.ndarray] = None  # (F,) int32
     info: Dict[str, Any] = field(default_factory=dict)
+    source: Optional[np.ndarray] = None    # (N,) keep_source: the input vertex each output vertex's wedge was
 
 
 # ----------------------------------------------------------------------------------------
@@ -218,9 +221,15 @@ class _Prep:
     ncol: int                # 0 or 4
     nuv: int                 # 0 or 2
     dropped: int             # faces dropped as invalid/degenerate/duplicate
+    wsrc: Optional[np.ndarray] = None   # (W,) keep_source: an input vertex of each wedge (its first one)
+    wpiece: Optional[np.ndarray] = None  # (W,) groups: the piece of each wedge where groups split spots, else None
 
 
-def _prepare(positions, faces, colors=None, uvs=None, face_materials=None) -> _Prep:
+def _prepare(positions, faces, colors=None, uvs=None, face_materials=None, keep_source: bool = False,
+             groups=None) -> _Prep:
+    """groups: an int per input vertex (a rigged mesh's bone rows, as labels: simplify_mesh); coincident vertices
+    with different labels stay apart as wedges of their own, as a UV seam's do (a segmented character's head piece
+    on the neck keeps its own bones)."""
     P32 = np.ascontiguousarray(np.asarray(positions, dtype=np.float32).reshape(-1, 3))
     Fc = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
     n = len(P32)
@@ -289,17 +298,38 @@ def _prepare(positions, faces, colors=None, uvs=None, face_materials=None) -> _P
                 pinv = pinv.reshape(-1)
                 pfirst = pfirst[ids]
     attrs = [a for a in (col, uv) if a is not None]
+    grp = None
+    if groups is not None and n and len(groups) == n:
+        grp = np.asarray(groups, dtype=np.int64).reshape(-1).astype(np.uint32)
+        if not (grp != grp[pfirst][pinv]).any():
+            grp = None                                   # (no spot holds two pieces' bones: nothing to keep apart)
     if attrs and n:
         A = np.concatenate(attrs, axis=1)
         A = np.where(np.isfinite(A), A, np.float32(0.0)).astype(np.float32)
         key = np.concatenate([pinv.astype(np.uint32)[:, None], (A + np.float32(0.0)).view(np.uint32)], axis=1)
         wfirst, winv = _unique_rows(key)
+        if grp is not None and (grp != grp[wfirst][winv]).any():      # (bones split a wedge: two wedges there)
+            wfirst, winv = _unique_rows(np.concatenate([key, grp[:, None]], axis=1))
         wpos = pinv[wfirst]
         wattr = A[wfirst].astype(np.float64)
+    elif grp is not None:
+        wfirst, winv = _unique_rows(np.stack([pinv.astype(np.uint32), grp], axis=1))
+        wpos = pinv[wfirst]
+        wattr = None
     else:
         wfirst, winv = pfirst, pinv
         wpos = np.arange(len(pfirst), dtype=np.int64)
         wattr = None
+    wpiece = None
+    if grp is not None:
+        # the pieces those spots split the mesh into (faces joined through vertices on one spot with the same
+        # bones): clustering keeps one wedge per piece in a cell, so a cell on the seam does not weld it
+        sfirst, sinv = _unique_rows(np.stack([pinv.astype(np.uint32), grp], axis=1))
+        sfc = sinv[Fc] if len(Fc) else np.zeros((0, 3), np.int64)
+        from .mesh_utils import connected_components
+        comp, _ = connected_components(len(sfirst), np.concatenate([sfc[:, 0], sfc[:, 1]]),
+                                       np.concatenate([sfc[:, 1], sfc[:, 2]]))
+        wpiece = comp[sinv[wfirst]]
     fw = winv[Fc] if len(Fc) else np.zeros((0, 3), np.int64)
     P = (Pc[pfirst].astype(np.float64) - center) / scale if n else np.zeros((0, 3))
 
@@ -322,16 +352,20 @@ def _prepare(positions, faces, colors=None, uvs=None, face_materials=None) -> _P
     dropped = F0 - len(fw)
     return _Prep(P=P, wpos=np.asarray(wpos, np.int64), wattr=wattr, fw=np.asarray(fw, np.int64), fm=fm,
                  center=center, scale=scale, ncol=(col.shape[1] if col is not None else 0),
-                 nuv=(uv.shape[1] if uv is not None else 0), dropped=int(dropped))
+                 nuv=(uv.shape[1] if uv is not None else 0), dropped=int(dropped),
+                 wsrc=np.asarray(wfirst, np.int64) if keep_source else None, wpiece=wpiece)
 
 
-def _finish(pr: _Prep, P: np.ndarray, wpos: np.ndarray, wattr, fw: np.ndarray, fm) -> SimplifyResult:
-    """Compact the used wedges into output arrays (original units)."""
+def _finish(pr: _Prep, P: np.ndarray, wpos: np.ndarray, wattr, fw: np.ndarray, fm,
+            wsrc: Optional[np.ndarray] = None) -> SimplifyResult:
+    """Compact the used wedges into output arrays (original units). wsrc: an input vertex per wedge (keep_source),
+    which becomes SimplifyResult.source."""
     if len(fw) == 0:
         return SimplifyResult(np.zeros((0, 3), np.float32), np.zeros((0, 3), np.int32),
                               np.zeros((0, pr.ncol), np.float32) if pr.ncol else None,
                               np.zeros((0, pr.nuv), np.float32) if pr.nuv else None,
-                              np.zeros(0, np.int32) if fm is not None else None)
+                              np.zeros(0, np.int32) if fm is not None else None,
+                              source=np.zeros(0, np.int64) if wsrc is not None else None)
     used, inv = np.unique(fw.reshape(-1), return_inverse=True)
     faces = inv.reshape(-1, 3).astype(np.int32)
     pos = (P[wpos[used]] * pr.scale + pr.center).astype(np.float32)
@@ -343,7 +377,7 @@ def _finish(pr: _Prep, P: np.ndarray, wpos: np.ndarray, wattr, fw: np.ndarray, f
         if pr.nuv:
             uv = A[:, pr.ncol:pr.ncol + pr.nuv].astype(np.float32)
     fmo = fm.astype(np.int32) if fm is not None else None
-    return SimplifyResult(pos, faces, col, uv, fmo)
+    return SimplifyResult(pos, faces, col, uv, fmo, source=wsrc[used] if wsrc is not None else None)
 
 
 # ----------------------------------------------------------------------------------------
@@ -913,6 +947,9 @@ def cluster(pr: _Prep, target: int, aim: float = 1.04):
         gid = gid.reshape(-1)
     else:
         gid = wcell
+    if pr.wpiece is not None and len(gid):              # (a split seam's pieces keep a wedge each in a cell)
+        _, gid = np.unique(np.stack([gid, pr.wpiece], 1), axis=0, return_inverse=True)
+        gid = gid.reshape(-1)
     ng = int(gid.max()) + 1 if len(gid) else 0
     gcell = np.zeros(ng, np.int64)
     gcell[gid] = wcell
@@ -921,6 +958,16 @@ def cluster(pr: _Prep, target: int, aim: float = 1.04):
         gc = np.maximum(np.bincount(gid, minlength=ng), 1).astype(np.float64)
         wattr = np.stack([np.bincount(gid, weights=pr.wattr[:, k], minlength=ng)
                           for k in range(pr.wattr.shape[1])], 1) / gc[:, None]
+    if pr.wsrc is not None and ng:
+        # keep_source: each new wedge stands for the member wedge nearest its cell's point
+        d2 = ((P[pr.wpos] - rep.T[gcell[gid]]) ** 2).sum(axis=1)
+        o2 = np.lexsort((d2, gid))
+        g_s = gid[o2]
+        first = np.ones(len(o2), bool)
+        first[1:] = g_s[1:] != g_s[:-1]
+        gsrc = np.zeros(ng, np.int64)
+        gsrc[g_s[first]] = pr.wsrc[o2[first]]
+        info["wsrc"] = gsrc
     info["seconds"] = time.perf_counter() - t0
     return np.ascontiguousarray(rep.T), gcell, wattr, gid[fw], fm, info
 
@@ -1019,11 +1066,16 @@ def target_from_amount(amount: float, n_faces: int) -> int:
 
 
 def simplify(positions, faces, target: int, colors=None, uvs=None, face_materials=None,
-             mode: str = "collapse", keep_edges: bool = False, accelerate: bool = True) -> SimplifyResult:
+             mode: str = "collapse", keep_edges: bool = False, accelerate: bool = True,
+             keep_source: bool = False, groups=None) -> SimplifyResult:
     """Reduce a triangle mesh to about `target` faces.
 
     mode: 'collapse' (QEM edge collapse, best quality) or 'cluster' (grid clustering,
-    fastest, then a short QEM pass to land on the target)."""
+    fastest, then a short QEM pass to land on the target). keep_source: SimplifyResult.source says, for each
+    output vertex, the input vertex it stands for (the one its surviving wedge began as; for a clustered wedge, its
+    member nearest the cell's point): what a vertex's bone influences follow (rig.py). It turns the accelerators
+    off (they keep no such mapping). groups: an int per input vertex; coincident vertices with different ones are
+    kept apart (wedges of their own, as on a UV seam), so each keeps its own source (_prepare)."""
     t0 = time.perf_counter()
     faces_in = np.asarray(faces).reshape(-1, 3)
     F0 = len(faces_in)
@@ -1034,12 +1086,14 @@ def simplify(positions, faces, target: int, colors=None, uvs=None, face_material
                              None if colors is None else np.asarray(colors, np.float32),
                              None if uvs is None else np.asarray(uvs, np.float32),
                              None if face_materials is None else np.asarray(face_materials, np.int32))
+        if keep_source:
+            res.source = np.arange(len(res.positions), dtype=np.int64)
         info.update(after=F0, reached=True, seconds=0.0, unchanged=True)
         res.info = info
         return res
 
-    if (accelerate and mode == "collapse" and F0 > 300_000 and uvs is None and face_materials is None
-            and not keep_edges):
+    if (accelerate and not keep_source and mode == "collapse" and F0 > 300_000 and uvs is None
+            and face_materials is None and not keep_edges):
         acc = _accelerated(positions, faces_in, target)
         if acc is not None:
             pos, fc, name = acc
@@ -1052,44 +1106,49 @@ def simplify(positions, faces, target: int, colors=None, uvs=None, face_material
             res.info = info
             return res
 
-    pr = _prepare(positions, faces_in, colors, uvs, face_materials)
+    pr = _prepare(positions, faces_in, colors, uvs, face_materials, keep_source=keep_source, groups=groups)
     info["dropped"] = pr.dropped
     F1 = len(pr.fw)
     if F1 <= target:
-        out = _finish(pr, pr.P, pr.wpos, pr.wattr, pr.fw, pr.fm)
+        out = _finish(pr, pr.P, pr.wpos, pr.wattr, pr.fw, pr.fm, pr.wsrc)
         info.update(after=len(out.faces), reached=True, seconds=time.perf_counter() - t0)
         out.info = info
         return out
+    ws = pr.wsrc                    # (keep_source: the input vertex of each wedge the current arrays index)
     if mode == "cluster":
         P, wpos, wattr, fw, fm, ci = cluster(pr, target)
+        ws = ci.pop("wsrc", None)
         info["cluster"] = ci
         if len(fw) > target * 1.02:
             pr2 = _Prep(P=P, wpos=wpos, wattr=wattr, fw=fw, fm=fm, center=pr.center, scale=pr.scale,
-                        ncol=pr.ncol, nuv=pr.nuv, dropped=0)
+                        ncol=pr.ncol, nuv=pr.nuv, dropped=0, wsrc=ws)
             # clustering can leave unused cells: compact before QEM
             pr2 = _compact(pr2)
+            ws = pr2.wsrc
             P, wpos, wattr, fw, fm, qi = qem(pr2, target, keep_edges=keep_edges)
             info["qem"] = qi
-        out = _finish(pr, P, wpos, wattr, fw, fm)
+        out = _finish(pr, P, wpos, wattr, fw, fm, ws)
     elif F1 > COLLAPSE_MAX:
         # edge collapse holds ~1 KB per triangle: past COLLAPSE_MAX, grid clustering (~0.5 KB, fast) first
         # brings the mesh down to COLLAPSE_MAX (or the target), then collapse takes it the rest of the way
         if keep_edges:
             raise ValueError(f"keep_edges works on at most {COLLAPSE_MAX:,} triangles ({F1:,} given)")
         P, wpos, wattr, fw, fm, ci = cluster(pr, max(target, COLLAPSE_MAX), aim=1.0)
+        ws = ci.pop("wsrc", None)
         info["cluster"] = ci
         info["pre_cluster"] = len(fw)
         if len(fw) > target * 1.02 and len(fw) <= COLLAPSE_MAX * 1.1:     # (a target past the limit: clustered only)
             pr2 = _compact(_Prep(P=P, wpos=wpos, wattr=wattr, fw=fw, fm=fm, center=pr.center, scale=pr.scale,
-                                 ncol=pr.ncol, nuv=pr.nuv, dropped=0))
+                                 ncol=pr.ncol, nuv=pr.nuv, dropped=0, wsrc=ws))
+            ws = pr2.wsrc
             P = wpos = wattr = fw = fm = None
             P, wpos, wattr, fw, fm, qi = qem(pr2, target)
             info.update(qi)
-        out = _finish(pr, P, wpos, wattr, fw, fm)
+        out = _finish(pr, P, wpos, wattr, fw, fm, ws)
     else:
         P, wpos, wattr, fw, fm, qi = qem(pr, target, keep_edges=keep_edges)
         info.update(qi)
-        out = _finish(pr, P, wpos, wattr, fw, fm)
+        out = _finish(pr, P, wpos, wattr, fw, fm, ws)
     after = len(out.faces)
     info.update(after=after, reached=after <= target * 1.02 + 2, backend="numpy",
                 seconds=time.perf_counter() - t0)
@@ -1116,16 +1175,38 @@ def _compact(pr: _Prep) -> _Prep:
     fw = fw[keep]
     fm = pr.fm[keep] if pr.fm is not None else None
     return _Prep(P=P, wpos=wpos, wattr=wattr, fw=fw, fm=fm, center=pr.center, scale=pr.scale,
-                 ncol=pr.ncol, nuv=pr.nuv, dropped=0)
+                 ncol=pr.ncol, nuv=pr.nuv, dropped=0, wsrc=pr.wsrc[wused] if pr.wsrc is not None else None,
+                 wpiece=pr.wpiece[wused] if pr.wpiece is not None else None)
+
+
+def bone_groups(joints: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """A label per vertex for its bone rows (joints, weights): equal labels for the same influences, in any slot
+    order, weights to 1e-4 (a seam's two copies of one vertex share theirs; a segmented character's head ring and
+    neck ring, on different bones, do not)."""
+    j = np.asarray(joints, dtype=np.int64).reshape(-1, 4)
+    w = np.asarray(weights, dtype=np.float64).reshape(-1, 4)
+    q = np.round(np.where(np.isfinite(w), np.clip(w, 0.0, 1.0), 0.0) * 10000).astype(np.int64)
+    code = np.where(q > 0, np.clip(j, 0, 65535) * 10001 + q, 0)
+    _, inv = _unique_rows(np.sort(code, axis=1).astype(np.uint32))      # (codes stay under 2**32)
+    return inv
 
 
 def simplify_mesh(mesh, target: int, mode: str = "collapse", keep_edges: bool = False):
-    """Simplify a chimera3d.scene.Mesh -> (new Mesh, info). Normals are dropped (recomputed)."""
+    """Simplify a chimera3d.scene.Mesh -> (new Mesh, info). Normals are dropped (recomputed). A rigged mesh's
+    bone influences (joints, weights) follow keep_source: each output vertex takes its source vertex's rows (a
+    survivor's own, never a blend of two parts' bones); coincident vertices on different bones stay apart
+    (bone_groups), so each side of a split seam keeps its own."""
     from .scene import Mesh
+    skin = mesh.joints is not None and mesh.weights is not None and \
+        mesh.joints.shape == (mesh.n_verts, 4) and mesh.weights.shape == (mesh.n_verts, 4)
     r = simplify(mesh.positions, mesh.faces, target, colors=mesh.colors, uvs=mesh.uvs,
-                 face_materials=mesh.face_materials, mode=mode, keep_edges=keep_edges)
+                 face_materials=mesh.face_materials, mode=mode, keep_edges=keep_edges, keep_source=skin,
+                 groups=bone_groups(mesh.joints, mesh.weights) if skin else None)
     if r.info.get("unchanged"):
         return mesh.copy(), r.info
+    src = r.source if skin and r.source is not None and len(r.source) == len(r.positions) else None
     out = Mesh(positions=r.positions, faces=r.faces, normals=None, colors=r.colors, uvs=r.uvs,
-               face_materials=r.face_materials, smooth=mesh.smooth)
+               face_materials=r.face_materials, smooth=mesh.smooth,
+               joints=mesh.joints[src] if src is not None else None,
+               weights=mesh.weights[src] if src is not None else None)
     return out, r.info

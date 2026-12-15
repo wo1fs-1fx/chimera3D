@@ -1,7 +1,7 @@
 # fix: repair a broken mesh: clean, weld, fill holes, normals, then export it
 # param: file  model file (.glb .obj .ply .stl) or a mesh in the scene
 # param: holes=100  biggest hole to fill, in edges (0 = any size)
-# param: out=auto  folder for the fixed file (auto = the out folder)
+# param: out=auto  folder for the fixed file, or the file itself like fixed.glb (auto = the out folder)
 # example: recipe fix broken.obj
 clean {obj}
 merge {obj}

@@ -369,12 +369,20 @@ def run_task(task: Dict[str, Any], model: str, steps: int, host: str, client=Non
             except Exception as e:  # noqa: BLE001
                 ok, got = False, f"check crashed: {type(e).__name__}: {e}"
             results.append({"check": c, "ok": bool(ok), "got": got})
+        # auto: a step the loop ran itself (the export of a file the request names; never via_text, so never
+        # 'calls written as text'); missing: the files the request names that the run did not write; rigged: those it
+        # wrote with the skeleton a request for a static mesh drops; writes: each of them -> the lines that write it;
+        # lacks: what the request names that the scene still lacks at the end, with its line
         rec.update(passed=all(r["ok"] for r in results), checks=results, stop=run.stop, answer=run.answer,
                    steps=[{"line": s.line, "ok": s.ok, "message": (s.message.splitlines() or [""])[0][:200],
                            "tool": s.tool, "args": s.args if isinstance(s.args, (dict, str)) else str(s.args),
-                           "via_text": s.via_text} for s in run.steps],
+                           "via_text": s.via_text, "auto": s.auto} for s in run.steps],
                    turns=run.turns, seconds=round(run.seconds, 1), prompt_tokens=run.prompt_tokens,
                    out_tokens=run.out_tokens)
+        rec["missing"] = list(run.missing)
+        rec["rigged"] = list(run.rigged)
+        rec["writes"] = dict(run.writes)
+        rec["lacks"] = list(getattr(run, "lacks", []))
         return rec
     finally:
         os.chdir(old_cwd)
@@ -418,6 +426,10 @@ def failure_modes(rec: Dict[str, Any]) -> List[str]:
         out.append("command errors")
     if any(s.get("via_text") for s in steps):
         out.append("calls written as text")
+    if rec.get("missing"):                              # a file the request names that the run did not write
+        out.append("file not written")
+    if rec.get("rigged"):                               # ... or wrote with the skeleton a static mesh drops
+        out.append("file still rigged")
     for c in rec.get("checks") or []:
         if c["ok"]:
             continue

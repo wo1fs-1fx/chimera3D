@@ -27,15 +27,32 @@ files drop straight into Mixxer/Blender):
   [1920, 1080], Mixxer's; read it with :meth:`Scene.resolution`); 'io_notes'
   (transient, left by io.load_file for the file commands); 'io_frame' (the axes a
   3DGS .ply/.splat was read with, informational).
+* ``Scene.images``: key -> (encoded bytes, mime), never edited in place: exporters
+  write those bytes as they are (a file's WebP stays WebP), and anything that
+  changes pixels stores a new entry.
+* ``Obj.meta['name_in_file']``: the name an object had in its file, kept where the
+  scene calls it something else: a glTF node's own name ('Wheel FL' as Wheel_FL;
+  'asset' opened as crate), or a name an import found taken (rock as rock2). Written
+  glTFs give it back (io.convert.export_names), ``rename`` drops it, copies
+  (duplicate, array) do not get it, and :meth:`Scene.get` finds the object by it
+  last (:meth:`Scene.file_names`).
+* ``Obj.meta`` 'file' (set by import and open, not for .c3d scenes): the name of the file the
+  object came from, so a command given that file name says which object it is (Scene.get,
+  Scene.from_file); 'shape' (set by add): {'kind': the shape, 'axis': the local direction its
+  hole, face or tip points}, turned with the geometry wherever a matrix is baked into it (apply, a
+  shear, mirror: transform.carry_axes), gone after join (a model then). Saved in the .c3d, never
+  written to exported files.
 
 A scene is saved as one ``.c3d`` file: a zip holding ``scene.json`` plus raw
-``.npy`` arrays and images. One file per scene keeps it cheap to copy between
-computers and friendly to exFAT drives.
+``.npy`` arrays and images, and the skeletons rigged meshes keep (``Scene.rigs``,
+``Mesh.joints``/``weights``: chimera3d/rig.py). One file per scene keeps it cheap to copy
+between computers and friendly to exFAT drives.
 """
 from __future__ import annotations
 
 import copy
 import difflib
+import fnmatch
 import io
 import json
 import math
@@ -482,8 +499,10 @@ class Mesh:
     #                                             v is flipped at the file boundary
     face_materials: Optional[np.ndarray] = None  # (F,) int32 index into Obj.materials
     smooth: bool = True                         # smooth (True) or flat shading
+    joints: Optional[np.ndarray] = None         # (N,4) uint16 bone influences: indices into its skin's joints, and
+    weights: Optional[np.ndarray] = None        # (N,4) float32 their weights (rows sum to 1); chimera3d/rig.py
 
-    ARRAYS = ("positions", "faces", "normals", "colors", "uvs", "face_materials")
+    ARRAYS = ("positions", "faces", "normals", "colors", "uvs", "face_materials", "joints", "weights")
 
     def __post_init__(self):
         self.positions = _f32(self.positions, 3)
@@ -493,6 +512,9 @@ class Mesh:
         self.uvs = _f32(self.uvs, 2)
         if self.face_materials is not None:
             self.face_materials = np.ascontiguousarray(np.asarray(self.face_materials, dtype=np.int32).reshape(-1))
+        if self.joints is not None:
+            self.joints = np.ascontiguousarray(np.asarray(self.joints).astype(np.uint16, copy=False).reshape(-1, 4))
+        self.weights = _f32(self.weights, 4)
 
     @property
     def n_verts(self) -> int:
@@ -705,6 +727,7 @@ class Camera:
 
 KINDS = ("mesh", "points", "splats", "light", "camera", "empty")
 GEOMETRY_KINDS = ("mesh", "points", "splats")
+MODEL_EXTS = (".glb", ".gltf", ".obj", ".ply", ".stl", ".splat", ".spz", ".c3d", ".fbx", ".usd", ".usdz", ".blend")
 DataBlock = Union[Mesh, Points, Splats, Light, Camera, None]
 PRONOUNS = ("it", "this", "that")          # 'color it red': the only object that fits (when none has the name)
 A_KIND = {"mesh": "a mesh", "points": "a point cloud", "splats": "a splat object", "light": "a light",
@@ -716,6 +739,48 @@ KIND_WORDS = {"mesh": "meshes", "points": "points", "splats": "splats", "light":
 def a_kind(kind: str) -> str:
     """'points' -> 'a point cloud' (for messages)."""
     return A_KIND.get(kind, f"a {kind}")
+
+
+class Group(str):
+    """Several objects typed in one object slot, a word Scene.pick reads whole: a list (post1,post2; or typed with
+    spaces, 'and', '+', '&' or ';'), a range (post1..post6) or a wildcard (post*). The parser hands it so to a command
+    whose object slot takes 'all' (registry), written as it runs in one word (group_word: 'post1 and post2' ->
+    post1,post2), and the command reads it as 'all' over those objects only (transform.is_all) and names it so where
+    an answer would say 'all' ('size post1..post6: 6 objects, each 0.1x0.1x1m'), so a line the answer offers runs as
+    written. It is the word itself to every other use."""
+
+
+_GROUP_RE = re.compile(r"[,*?+&;\s]|\.\.")
+_LISTED_RE = re.compile(r"[,*?+&;]|\.\.|(?<!\S)(?:and|with)(?!\S)", re.I)    # (more than words typed apart by spaces)
+
+
+def group_parts(word: Any) -> List[str]:
+    """The pieces of a list, range or wildcard as Scene.pick reads them ('a,b c' -> a, b, c; 'and', 'with' and 'the'
+    left out; 'a .. c' is the range a..c)."""
+    w = re.sub(r"\s*\.\.\s*", "..", str(word or "").strip())
+    return [t for t in re.split(r"[,\s+&;]+", w) if t and t.lower() not in ("and", "with", "the")]
+
+
+def group_word(word: Any) -> str:
+    """A list, range or wildcard written as it runs in one word: its pieces joined by commas ('post1 and post2',
+    'post1, post2', 'the post1 & the post2' -> post1,post2; post1..post6 and post* stay as they are)."""
+    return ",".join(group_parts(word))
+
+
+def origin_part(scene: "Scene", o: "Obj", b) -> List[str]:
+    """describe_object's 'origin x,y,z' for geometry whose origin (its own 0,0,0 in the world: an import's grip or
+    base, world 0,0,0 after join or apply) is more than 1% of its longest side (1 mm at least) from the centre of
+    its box b: rotate turns about it when it lies on the box. [] otherwise (a shape's origin is its centre). One
+    world_matrix call (the summary runs for every object: nothing that looks at other objects)."""
+    try:
+        org = scene.world_matrix(o)[:3, 3]
+        lo, hi = np.asarray(b[0], dtype=np.float64), np.asarray(b[1], dtype=np.float64)
+        tol = max(0.001, 0.01 * float((hi - lo).max()))
+        if not (np.all(np.isfinite(org)) and float(np.linalg.norm(org - (lo + hi) / 2)) > tol):
+            return []
+    except Exception:  # noqa: BLE001 - a summary never fails on a broken object
+        return []
+    return ["origin " + ",".join(fmt_num(x, 2) for x in org)]
 
 
 @dataclass
@@ -735,10 +800,10 @@ class Obj:
         return compose_matrix(self.location, self.rotation, self.scale)
 
     def rig_counts(self) -> Optional[Tuple[int, int]]:
-        """(bones, animations) when this came from a rigged file (meta['rig'], set by the glTF reader: the skeleton
-        and its animations were left behind on import), else None. A count that is not a whole number from 0 to
-        999,999,999 (a hand-edited scene: text, a list, true, -2, 2.5, inf) reads as 0, never an error in a later
-        command; wording leaves a 0 out (its skeleton, without a number; no animations)."""
+        """(bones, animations) when this came from a rigged file (meta['rig'], set by the glTF reader: a skeleton the
+        scene keeps (Scene.rig_of), or one that was left behind on import or dropped since), else None. A count that is
+        not a whole number from 0 to 999,999,999 (a hand-edited scene: text, a list, true, -2, 2.5, inf) reads as 0,
+        never an error in a later command; wording leaves a 0 out (its skeleton, without a number; no animations)."""
         rig = self.meta.get("rig") if isinstance(self.meta, dict) else None
         if not isinstance(rig, dict):
             return None
@@ -770,6 +835,7 @@ class Scene:
     frame_end: int = 240
     active_camera: Optional[str] = None
     meta: Dict[str, Any] = field(default_factory=dict)             # 'resolution' [w, h]: see resolution()
+    rigs: Dict[str, Tuple[bytes, bytes]] = field(default_factory=dict)  # key -> (JSON, binary): kept skeletons (rig.py)
 
     # ---------------- settings ----------------
     def resolution(self) -> Tuple[int, int]:
@@ -834,6 +900,8 @@ class Scene:
             low = {k.lower(): k for k in self.objects}
             if name.lower() in low:
                 o = self.objects[low[name.lower()]]
+            elif self.by_file_name(name) is not None:     # (last: the name it had in its file, 'asset' for crate)
+                o = self.by_file_name(name)
             else:
                 # a near name of the kinds wanted first ('downsample pointcloud' -> the points, not the mesh
                 # 'photo'); when none is near and only some objects fit, the ones that fit are named
@@ -845,10 +913,34 @@ class Scene:
                 if not close and fit and len(fit) < len(self.objects):
                     want = "/".join(KIND_WORDS.get(k, k) for k in kinds)
                     hint = f" {want} here: {', '.join(fit[:10])}" + (" ..." if len(fit) > 10 else "") + "."
+                came = self.from_file(name)          # 'robot_on_slab.glb': the file robot came from
+                if came:
+                    raise C3DError(f"no object named '{name}': that is the file {', '.join(o.name for o in came[:6])}"
+                                   f" came from. objects: {', '.join(self.objects)}")
+                if not self.objects:                 # (an add before it failed, or nothing was made yet)
+                    raise C3DError(f"no object named '{name}': the scene is empty. add, text or import something "
+                                   f"first")
                 raise C3DError(f"no object named '{name}'.{hint} objects: {', '.join(self.objects) or '(none)'}")
         if kinds and o.kind not in kinds:
             raise self.kind_error(o, kinds)
         return o
+
+    def file_names(self) -> Dict[str, "Obj"]:
+        """{name from a file, lower case: object} for each name in the file an object came from (meta['name_in_file'],
+        kept where the scene calls it something else) that only one object has: words that name it in command lines
+        (by_file_name; the parser, and export's file slot, count them as object names)."""
+        hits: Dict[str, List[Obj]] = {}
+        for o in self.objects.values():
+            f = o.meta.get("name_in_file") if isinstance(o.meta, dict) else None
+            if isinstance(f, str) and f:
+                hits.setdefault(f.lower(), []).append(o)
+        return {k: v[0] for k, v in hits.items() if len(v) == 1}
+
+    def by_file_name(self, name: Any) -> Optional["Obj"]:
+        """The one object whose name in the file it came from is `name`, in any case; None when none or several are.
+        get() tries it last, after the objects' own names, so a line that calls a part what its file calls it ('scale
+        asset 2' after crate.glb opened as crate) still finds it."""
+        return self.file_names().get(str(name).lower())
 
     def kind_error(self, o: Obj, kinds: Iterable[str], verb: str = "") -> C3DError:
         """The error for an object of a kind a command cannot use: what it is, what fits and which objects here
@@ -870,14 +962,154 @@ class Scene:
         return C3DError(msg)
 
     def select(self, name: Optional[str], kinds: Optional[Iterable[str]] = None) -> List[Obj]:
-        """Like get(), but 'all' (or '*') returns every matching object."""
+        """Like get(), but 'all' (or '*') returns every matching object, and a list, range or wildcard (is_group)
+        the ones it names (group)."""
         kinds = tuple(kinds) if kinds else None
         if name in ("all", "*", "everything"):
             pool = [o for o in self.objects.values() if kinds is None or o.kind in kinds]
             if not pool:
                 raise C3DError(f"no {'/'.join(kinds) if kinds else 'objects'} in the scene. Add or import one first")
             return pool
+        if self.is_group(name) and self.names_any(name):    # (one that names nothing: get's error, as any word)
+            return self.group(name, kinds)
         return [self.get(name, kinds)]
+
+    def is_group(self, word: Any) -> bool:
+        """word names several objects the way pick reads them, in an object slot: a Group, or text with a list (a,b;
+        a and b; a+b), a range (a..c) or a wildcard (a*) in it that is no object's own name (in any case, or a name
+        from its file). Words typed apart by spaces alone are a list only when each is an object's name ('post1
+        post2'): 'the box' and 'red box' are one name, which get() says is none ('did you mean box?')."""
+        if isinstance(word, Group):
+            return True
+        w = str(word or "").strip() if isinstance(word, str) else ""
+        if not w or w.lower() in ("all", "*", "everything") or not _GROUP_RE.search(w) or \
+                not any(ch.isalpha() or ch in "*?" for ch in w):
+            return False
+        low = {k.lower() for k in self.objects}
+        if w.lower() in low or self.by_file_name(w) is not None:
+            return False
+        if not _LISTED_RE.search(w):
+            known = low | set(self.file_names())
+            return all(t.lower() in known for t in w.split())
+        return True
+
+    def names_any(self, word: Any) -> bool:
+        """Some piece of a list, range or wildcard names an object here: a name (or a name from its file), an end
+        of a range, or a wildcard's match. A group that names nothing gets get()'s error for the whole word, as any
+        word that names nothing does."""
+        low = {k.lower() for k in self.objects} | set(self.file_names())
+        for t in group_parts(word):
+            tl = t.lower()
+            if tl in low or tl in ("all", "*", "everything"):
+                return True
+            if ".." in t.strip(".") and any(e.lower() in low for e in t.split("..", 1)):
+                return True
+            if ("*" in t or "?" in t) and any(fnmatch.fnmatchcase(k.lower(), tl) for k in self.objects):
+                return True
+        return False
+
+    def group(self, word: Any, kinds: Optional[Iterable[str]] = None, named: Any = "same",
+              verb: str = "") -> List[Obj]:
+        """The objects a list, range or wildcard names in an object slot, as 'all' takes them: what pick reads, those
+        a range or a wildcard sweeps in only of kinds (as 'all' takes every object of those kinds), a name typed
+        whole as that name alone (named: the kinds it may be, None for any; 'same' = kinds: another kind is
+        kind_error's error). A piece that names nothing gets pick's error for that piece; callers send a group that
+        names nothing (names_any) to their own lookup, so it gets the error any word naming nothing gets."""
+        kinds = tuple(kinds) if kinds else None
+        ok_named = kinds if named == "same" else (tuple(named) if named else None)
+        w = str(word or "").strip()
+        if not self.names_any(w):
+            self.get(w, kinds)                       # (raises: "no object named 'post1..post6'. did you mean ...")
+        whole = {t.lower() for t in group_parts(w)}
+        files = self.file_names()
+        out: List[Obj] = []
+        for o in self.pick(w):
+            if o.name.lower() in whole or any(files.get(t) is o for t in whole):
+                if ok_named and o.kind not in ok_named:
+                    raise self.kind_error(o, ok_named, verb)
+                out.append(o)
+            elif kinds is None or o.kind in kinds:
+                out.append(o)
+        if not out:
+            want = "/".join(KIND_WORDS.get(k, k) for k in kinds) if kinds else "objects"
+            fit = [o.name for o in self.objects.values() if kinds is None or o.kind in kinds]
+            raise C3DError(f"{w} names no {want}" + (f". {want} here: {', '.join(fit[:10])}" if fit else
+                                                     f", and the scene has none"))
+        return out
+
+    def from_file(self, word: Optional[str]) -> List[Obj]:
+        """The objects that came from the file a word names (meta['file'], set by import and open): the word or
+        its stem is that file's name or stem, any case ('robot_on_slab.glb', 'robot_on_slab' -> robot); a word
+        that is an object's own name names no file. A model's extension is left off ('door.001' keeps its dot)."""
+        w = str(word or "").strip().lower()
+        if not w or w in {k.lower() for k in self.objects}:
+            return []
+
+        def stem(s: str) -> str:
+            base, ext = os.path.splitext(s)
+            return base if ext in MODEL_EXTS and base else s
+        out = []
+        for o in self.objects.values():
+            f = o.meta.get("file") if isinstance(o.meta, dict) else None
+            if isinstance(f, str) and f.strip() and (w == f.strip().lower() or stem(w) == stem(f.strip().lower())):
+                out.append(o)
+        return out
+
+    def pick(self, text: Optional[str], kinds: Optional[Iterable[str]] = None,
+             skipped: Optional[List[Tuple[str, str]]] = None) -> List[Obj]:
+        """The objects a word names, for commands that take several: a name ('crate'; a whole name always wins),
+        a list ('crate,crate_2', 'rock and tree', 'a+b'), a range in scene order ('crate..crate_5'), a wildcard
+        ('crate*', any case) or 'all'. A range whose ends are one series of copies (series_stem: array's
+        post..post_6, rock..rock5) takes only that series, so a rail added between a post and its copies is never
+        swept in; other ends ('a..c') take everything between. Duplicates are left out, the order kept. A name
+        that is no object is get()'s error; a wildcard that matches nothing says so. skipped (a list) gets
+        (name, range) for each object a range passed over as no part of its series (range_note says it)."""
+        kinds = tuple(kinds) if kinds else None
+        word = str(text or "").strip()
+        if word.lower() in {k.lower() for k in self.objects}:
+            return [self.get(word, kinds)]
+        toks = group_parts(word)
+        if not toks:
+            return [self.get(None, kinds)]
+        out: List[Obj] = []
+        passed: List[Tuple[str, str]] = []
+
+        def keep(objs: Iterable[Obj]) -> None:
+            for o in objs:
+                if not any(o is x for x in out):
+                    out.append(o)
+        names = list(self.objects)
+        low = {k.lower() for k in names}
+        for t in toks:
+            tl = t.lower()
+            if tl in low:
+                keep([self.get(t, kinds)])
+            elif tl in ("all", "*", "everything"):
+                keep(self.select("all", kinds))
+            elif ".." in t.strip(".") and not tl.startswith(".") and not tl.endswith("."):    # crate..crate_5
+                a, b = t.split("..", 1)                  # (its ends by name; the kinds wanted from those between)
+                oa, ob = self.get(a), self.get(b)
+                i, j = names.index(oa.name), names.index(ob.name)
+                stem = series_stem(oa.name, ob.name)
+                for n in names[min(i, j):max(i, j) + 1]:
+                    if kinds is not None and self.objects[n].kind not in kinds:
+                        continue
+                    if stem is not None and not in_series(n, stem):
+                        passed.append((n, t))
+                        continue
+                    keep([self.objects[n]])
+            elif "*" in t or "?" in t:
+                hits = [o for o in self.objects.values() if (kinds is None or o.kind in kinds)
+                        and fnmatch.fnmatchcase(o.name.lower(), tl)]
+                if not hits:
+                    raise C3DError(f"no object matches '{t}'. objects: {', '.join(names) or '(none)'}")
+                keep(hits)
+            else:
+                keep([self.get(t, kinds)])
+        if skipped is not None:                      # (one named another way is taken, not passed over)
+            taken = {o.name for o in out}
+            skipped.extend(p for p in passed if p[0] not in taken and p not in skipped)
+        return out
 
     def add(self, obj: Obj) -> Obj:
         if obj.kind not in KINDS:
@@ -921,6 +1153,40 @@ class Scene:
         if name not in self.materials:
             self.materials[name] = Material(name=name, **kw)
         return self.materials[name]
+
+    def texture_of(self, m: Optional[Material]) -> Optional[str]:
+        """The key of the image texture a material shows (its base-colour map), or None: no texture, or a key
+        that names no image in this scene (it shows nothing)."""
+        key = getattr(m, "texture", None) if m is not None else None
+        return key if isinstance(key, str) and key in self.images else None
+
+    def look_words(self, m: Material) -> str:
+        """A material in a few words for the scene summary: '#e01b24 glossy'. An image texture covers the
+        colour: 'textured glossy', or 'textured glossy, tinted #e01b24' when the colour (not white) multiplies
+        it. Reads no picture: the summary runs after every agent step."""
+        hx = color_to_hex(m.color)
+        if not self.texture_of(m):
+            return f"{hx} {m.preset}"
+        return f"textured {m.preset}" + ("" if hx == "#ffffff" else f", tinted {hx}")
+
+    def material_text(self, m: Material, size: bool = False) -> str:
+        """A material's look and colour for answers and info: 'glossy #e01b24'. With an image texture:
+        'glossy, texture checker tinted #e01b24,' (no 'tinted' when the colour is white; the comma at the end
+        keeps the numbers that follow apart). size=True adds the picture's size, read from its header
+        ('texture checker 64x64'), when it can be read."""
+        hx = color_to_hex(m.color)
+        key = self.texture_of(m)
+        if not key:
+            return f"{m.preset} {hx}"
+        wh = ""
+        if size:
+            try:
+                from PIL import Image
+                with Image.open(io.BytesIO(self.images[key][0])) as im:
+                    wh = f" {int(im.size[0])}x{int(im.size[1])}"
+            except Exception:  # noqa: BLE001 - no Pillow, or bytes it cannot read: the size is left out
+                wh = ""
+        return f"{m.preset}, texture {key}{wh}" + ("" if hx == "#ffffff" else f" tinted {hx}") + ","
 
     # ---------------- transforms / bounds ----------------
     def world_matrix(self, obj: Union[str, Obj]) -> np.ndarray:
@@ -1015,10 +1281,15 @@ class Scene:
                 parts.append(f"size {d[0]:.2f}x{d[1]:.2f}x{d[2]:.2f}m")
                 c = (b[0] + b[1]) / 2
                 parts.append(f"center {v3(c)} bottom z={b[0][2] + 0.0:.2f}")
+                parts += self._slab_note(o)
+                parts += origin_part(self, o, b)
             if o.materials:
                 m = self.materials.get(o.materials[0])
-                if m:
-                    parts.append(f"mat {m.name}({color_to_hex(m.color)} {m.preset})")
+                if m:              # (a later slot's picture covers its colour too: 'mat glass(..), body textured')
+                    more = [n for n in dict.fromkeys(o.materials[1:]) if n != o.materials[0] and
+                            self.texture_of(self.materials.get(n))]
+                    parts.append(f"mat {m.name}({self.look_words(m)})" + (
+                        f", {', '.join(more[:3])}{', ...' if len(more) > 3 else ''} textured" if more else ""))
             elif o.kind == "mesh" and o.data is not None and o.data.colors is not None:
                 parts.append("vertex colors")
         elif o.kind == "light" and o.data is not None:
@@ -1037,15 +1308,68 @@ class Scene:
             parts.append("hidden")
         if o.parent:
             parts.append(f"parent {o.parent}")
-        rig = o.rig_counts()
-        if rig is not None:
-            # came from a rigged file: the skeleton and animations were left behind on import
-            nb, an = rig
-            bones = f" of {nb} bone{'s' if nb != 1 else ''}" if nb else ""
-            parts.append(f"(static: its skeleton{bones}"
-                         + (f" and {an} animation{'s' if an != 1 else ''}" if an else "")
-                         + f" {'were' if an else 'was'} not kept on import)")
+        rig = self._rig_words(o)
+        if rig:
+            parts.append(rig)
         return " ".join(parts)
+
+    def _rig_words(self, o: Obj) -> str:
+        """describe_object's skeleton part: 'rigged (65 bones, 20 animations)' (kept: rig_of; one word and its
+        brackets, so no word before it reads as part of it, as 'hidden skeleton' would), '(static: unrig dropped its
+        skeleton of 65 bones and 20 animations)', '(static: its skeleton of 65 bones and 20 animations were not kept
+        on import)', or '' for an object from no rigged file."""
+        counts = o.rig_counts()
+        if counts is None:
+            return ""
+        nb, an = counts
+        bones = f"{nb} bone{'s' if nb != 1 else ''}" if nb else ""
+        anims = f"{an} animation{'s' if an != 1 else ''}" if an else ""
+        if self.rig_of(o) is not None:
+            return "rigged" + (f" ({', '.join(x for x in (bones, anims) if x)})" if bones or anims else "")
+        rig = o.meta["rig"]
+        what = "its skeleton" + (f" of {bones}" if bones else "") + (f" and {anims}" if anims else "")
+        dropped = rig.get("dropped")
+        if isinstance(dropped, str) and dropped:
+            return f"(static: {dropped} dropped {what})"
+        if "key" in rig:                          # (a skeleton this scene no longer holds: a damaged or edited file)
+            return f"(static: {what} {'were' if an else 'was'} lost)"
+        # came from a rigged file whose skeleton could not be kept on import
+        return f"(static: {what} {'were' if an else 'was'} not kept on import)"
+
+    def rig_of(self, o: Obj) -> Optional[Dict[str, Any]]:
+        """o's kept skeleton (rig.py): its meta['rig'] when o is a mesh whose rig's key names one this scene holds
+        (Scene.rigs) and whose joints and weights fit its vertices and skin (one row of 4 per vertex, every joint
+        below the skin's bones); else None, so a damaged or hand-edited scene reads as a static mesh, never an error."""
+        rig = o.meta.get("rig") if isinstance(o.meta, dict) else None
+        if not isinstance(rig, dict) or o.kind != "mesh" or not isinstance(o.data, Mesh):
+            return None
+        key = rig.get("key")
+        if not isinstance(key, str) or key not in self.rigs:
+            return None
+        m = o.data
+        n = m.n_verts
+        if n == 0 or m.joints is None or m.weights is None or m.joints.shape != (n, 4) or m.weights.shape != (n, 4):
+            return None
+        bones = rig.get("bones")
+        if not (isinstance(bones, int) and not isinstance(bones, bool) and 1 <= bones <= 65536):
+            return None
+        for k in ("skin", "inst"):
+            v = rig.get(k, 0)
+            if not (isinstance(v, int) and not isinstance(v, bool) and v >= 0):
+                return None
+        if int(m.joints.max()) >= bones:
+            return None
+        return rig
+
+    def _slab_note(self, o: Obj) -> List[str]:
+        """['on a 3 cm slab 1.99x1.99m (part of the mesh)'] for a mesh standing on a base slab (the floor a 3D
+        generator leaves: mesh_utils.slab_of, kept on the Mesh, so a summary pays for it once), else []. A fact
+        only, no command: a pedestal can be part of the design (info and the errors name clean <obj> --slab)."""
+        if o.kind != "mesh" or o.data is None:
+            return []
+        from . import mesh_utils as mu                  # (mesh_utils imports this module)
+        s = mu.slab_of(self, o)
+        return [f"on {mu.slab_words(s)} (part of the mesh)"] if s else []
 
     def summary(self, max_objects: int = 25) -> str:
         s = self.stats()
@@ -1110,11 +1434,14 @@ class Scene:
         for j, (name, (blob, mime)) in enumerate(self.images.items()):
             ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}.get(mime, "bin")
             imgs[name] = {"file": f"images/{j:03d}.{ext}", "mime": mime}
+        rigs = self._rig_parts()
         doc = {"format": FORMAT, "version": FORMAT_VERSION, "unit": "m", "up": "Z",
                "fps": self.fps, "frame_start": self.frame_start, "frame_end": self.frame_end,
                "active_camera": self.active_camera, "world": _jsonable(self.world),
                "materials": {k: m.to_json() for k, m in self.materials.items()},
                "images": imgs, "objects": objs_json, "meta": _jsonable(self.meta)}
+        if rigs:
+            doc["rigs"] = {k: {"json": js, "bin": bn} for k, (js, bn, _, _) in rigs.items()}
         fd, tmp = tempfile.mkstemp(prefix=".c3d_", suffix=".tmp", dir=d)
         try:
             with os.fdopen(fd, "w+b") as fh:     # (written through the new file itself, never by its name)
@@ -1126,12 +1453,27 @@ class Scene:
                         z.writestr(ref, buf.getvalue())
                     for name, (blob, mime) in self.images.items():
                         z.writestr(imgs[name]["file"], blob)
+                    for js, bn, jdata, bdata in rigs.values():     # (a rig's JSON is mostly keys: deflated)
+                        z.writestr(js, jdata, compress_type=zipfile.ZIP_DEFLATED)
+                        z.writestr(bn, bdata)
                 keep_mode(fh.fileno(), path)
             os.replace(tmp, path)
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
         return path
+
+    def _rig_parts(self) -> Dict[str, Tuple[str, str, bytes, bytes]]:
+        """The rigs save writes: only those an object's meta['rig'] still names (unrig, delete and join leave the
+        others behind). key -> (JSON part, binary part, JSON bytes, binary bytes)."""
+        used = {o.meta["rig"]["key"] for o in self.objects.values() if isinstance(o.meta, dict)
+                and isinstance(o.meta.get("rig"), dict) and isinstance(o.meta["rig"].get("key"), str)}
+        out = {}
+        for k, (js, bn) in self.rigs.items():
+            if k in used:
+                i = len(out)
+                out[k] = (f"rigs/{i:03d}.json", f"rigs/{i:03d}.bin", bytes(js), bytes(bn))
+        return out
 
     @staticmethod
     def load(path: str) -> "Scene":
@@ -1164,9 +1506,9 @@ class Scene:
 # --------------------------------------------------------------------------
 # reading a .c3d file safely
 # --------------------------------------------------------------------------
-# Our own files are stored, not deflated, so their parts unpack to about the file's size. A file whose parts
-# would unpack to much more (a 'zip bomb': 300 MB of zeros in a 292 KB file), or that names one big part from
-# many objects, is refused before anything is unpacked. Each part is unpacked once.
+# Our own files are stored, not deflated (only a rig's JSON is), so their parts unpack to about the file's size. A
+# file whose parts would unpack to much more (a 'zip bomb': 300 MB of zeros in a 292 KB file), or that names one
+# big part from many objects, is refused before anything is unpacked. Each part is unpacked once.
 
 LOAD_FLOOR = 64 * 2 ** 20       # a .c3d may always unpack to this much ...
 LOAD_RATIO = 100                # ... or to this many times its size on disk
@@ -1261,6 +1603,7 @@ def _load_zip(z: zipfile.ZipFile, path: str) -> "Scene":
     objs_j = doc.get("objects") or []
     mats_j = _jdict(doc.get("materials"), "materials")
     imgs_j = _jdict(doc.get("images"), "images")
+    rigs_j = _jdict(doc.get("rigs"), "rigs")
     _need(isinstance(objs_j, list), "objects is not a list")
 
     # every part the scene names (an object naming a part twice counts twice), checked before any is read
@@ -1276,6 +1619,10 @@ def _load_zip(z: zipfile.ZipFile, path: str) -> "Scene":
     for info in imgs_j.values():
         if isinstance(info, dict) and isinstance(info.get("file"), str):
             refs.append(info["file"])
+    for k, info in rigs_j.items():
+        _need(isinstance(info, dict) and isinstance(info.get("json"), str) and isinstance(info.get("bin"), str),
+              f"rig {k} has no files")
+        refs += [info["json"], info["bin"]]
     for r in refs:
         _need(r in infos, f"'{r}' is missing")
     total = infos["scene.json"].file_size + sum(infos[r].file_size for r in refs)
@@ -1324,6 +1671,8 @@ def _load_zip(z: zipfile.ZipFile, path: str) -> "Scene":
         mime = info.get("mime", "image/png")
         _need(isinstance(mime, str), f"image {name} has no type")
         sc.images[name] = (part(info["file"]), mime)
+    for k, info in rigs_j.items():                 # (read as they are: rig.read checks them when they are used)
+        sc.rigs[k] = (part(info["json"]), part(info["bin"]))
 
     # a name given at load (unclean, reserved, or a repeat) is never one another object in the file has, and parents
     # and the active camera follow the object they named (the first one with that stored name)
@@ -1450,6 +1799,40 @@ def unique_name(base: str, taken) -> str:
     while f"{stem}{i}" in taken:
         i += 1
     return f"{stem}{i}"
+
+
+_COPY_NUMBER_RE = re.compile(r"[_.\-]?\d+$")
+
+
+def _name_stems(name: str) -> Tuple[str, ...]:
+    """A name in lower case and, when it ends in a copy number, the name without it: 'post_6' -> ('post_6', 'post'),
+    'rock3' -> ('rock3', 'rock'), 'crate.002' -> ('crate.002', 'crate'), 'post' -> ('post',)."""
+    low = str(name).lower()
+    m = _COPY_NUMBER_RE.search(low)
+    return (low, low[:m.start()]) if m is not None and m.start() > 0 else (low,)
+
+
+def series_stem(a: str, b: str) -> Optional[str]:
+    """The name two ends of a range share as one series of copies (Scene.pick): array's 'post'..'post_6', add's
+    'rock'..'rock5', 'crate_2'..'crate_5', 'cube2'..'cube2_4' (unique_name keeps a digit) -> 'post', 'rock',
+    'crate', 'cube2'; None when the ends are no series ('wall_a'..'roof')."""
+    common = set(_name_stems(a)) & set(_name_stems(b))
+    return max(common, key=len) if common else None
+
+
+def in_series(name: str, stem: str) -> bool:
+    """name is the series' own name or it with a copy number ('post', 'post_3', 'rock5', 'crate.002')."""
+    return str(stem).lower() in _name_stems(name)
+
+
+def range_note(skipped: Sequence[Tuple[str, str]], verb: str = "left out") -> str:
+    """Scene.pick's skipped [(name, range)] in words: 'left out rail: not one of post..post_6' ('kept' for delete);
+    '' when there are none."""
+    by: Dict[str, List[str]] = {}
+    for n, t in skipped:
+        by.setdefault(t, []).append(n)
+    return "; ".join(f"{verb} {', '.join(ns[:6])}" + (f" (+{len(ns) - 6} more)" if len(ns) > 6 else "")
+                     + f": not one of {t}" for t, ns in by.items())
 
 
 def fmt_num(x, nd: int = 2) -> str:

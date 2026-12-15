@@ -45,9 +45,10 @@ func pictureFile(_ path: String) -> URL? {
 /// cannot hold some objects keeps the document unsaved: the reply's left_out names them).
 enum SaveOutcome: Equatable {
     case saved
-    /// The file on disk is not the one opened or saved, or (rig) it holds a skeleton Chimera3D cannot keep, which
-    /// writing over it loses: replace it? With the reply's seen (the file's state when the server refused) and key (the
-    /// open document), which a forced save sends back so that it holds only while both are still so.
+    /// The file on disk is not the one opened or saved, or (rig) writing over it would lose some or all of its rig
+    /// (skeleton, animations, shape keys, what rides its bones): replace it? With the reply's seen (the file's state
+    /// when the server refused) and key (the open document), which a forced save sends back so that it holds only
+    /// while both are still so.
     case conflict(String, seen: String?, key: String?, rig: Bool)
     case notSaved(String, String)               // a title and what the server said
 }
@@ -823,7 +824,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 let a = NSAlert()
                 // (the server's message says what is lost: a skeleton is named in any question about such a file)
                 a.messageText = force ? "The file on disk changed again"
-                    : rig ? "Replace the file with a plain mesh?" : "The file on disk is not the one you opened"
+                    : rig ? "Replace the file? Some or all of its rig would be lost"
+                    : "The file on disk is not the one you opened"
                 a.informativeText = message
                 a.addButton(withTitle: "Cancel")
                 a.addButton(withTitle: "Replace It")

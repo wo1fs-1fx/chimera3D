@@ -626,6 +626,11 @@ def test_k25_material_preset_is_a_choice_with_the_looks_as_enum():
     ("material ball copper", "metal", None),
     ("material ball cel-shaded red", "toon", "red"),
     ("mat ball chrome", "chrome", "#e8e8e8"),
+    ("material ball car-paint red", "glossy", "red"),          # R5 car-red: car paint is glossy (was read as matte)
+    ("material ball 'car paint' red", "glossy", "red"),
+    ("material ball clearcoat", "glossy", None),
+    ("material ball matte paint", "matte", None),              # 'paint' only qualifies the look named with it
+    ("material ball glossy red paint", "glossy", "red"),
 ])
 def test_k25_material_keeps_accepting_what_it_accepted(c3d, line, preset, color):
     ok, res = c3d(f"add sphere ball; add cube; {line}")
@@ -795,3 +800,544 @@ def test_light_reads_a_colour_or_side_after_its_name(c3d):
     assert sc.objects["sun"].location[0] > 1.0 and "took 'right' as --side" in res[4]["message"]
     ok, res = c3d("light spot back")                                # a role's name stays a name (the rim light)
     assert ok and c3d.load().objects["back"].location[1] > 0
+
+
+# ---------------------------------------------------------------- bench R5: a colour on a textured mesh
+
+def _textured(c3d, poster, names=("car",)):
+    """Cubes with the poster as their image texture (the texture command's image: pruned once nothing uses it)."""
+    line = "; ".join(f'add cube {n} --at {2 * i},0,0; texture {n} "{poster}"' for i, n in enumerate(names))
+    ok, res = c3d(line)
+    assert ok, res
+
+
+def test_material_colour_replaces_a_texture(c3d, poster):
+    """car-red (R5, 0 of 5): 'material car glossy red' kept the picture under a dark red tint and said nothing."""
+    _textured(c3d, poster)
+    ok, res = c3d("material car glossy red")
+    assert ok, res
+    assert res[0]["message"] == ("material car: glossy #e01b24 metal 0 rough 0.15 "
+                                 "(texture removed; --keep-texture keeps it, tinted)")
+    sc = c3d.load()
+    m = _mat(sc, "car")
+    assert m.texture is None and len(sc.images) == 0           # (the texture command's image goes with it)
+    assert m.preset == "glossy" and np.allclose(m.color, parse_color("red"), atol=1e-6)
+    ok, res = c3d("material car glossy blue")                    # nothing left to remove: nothing said
+    assert ok and res[0]["message"] == "material car: glossy #1c71d8 metal 0 rough 0.15"
+
+
+def test_material_keep_texture_tints_it(c3d, poster):
+    _textured(c3d, poster)
+    ok, res = c3d("material car glossy red --keep-texture")
+    assert ok, res
+    msg = res[0]["message"]
+    assert msg == "material car: glossy, texture poster tinted #e01b24, metal 0 rough 0.15" and "removed" not in msg
+    sc = c3d.load()
+    m = _mat(sc, "car")
+    assert m.texture == "poster" and "poster" in sc.images and np.allclose(m.color, parse_color("red"), atol=1e-6)
+    ok, res = c3d("material car glossy red keep-texture")         # the bare word sets it too
+    assert ok and _mat(c3d.load(), "car").texture == "poster"
+
+
+def test_material_look_alone_keeps_the_texture_and_glow_says_it_covers_it(c3d, poster):
+    _textured(c3d, poster)
+    ok, res = c3d("material car glossy; material car neon; material car unlit")
+    assert ok, res
+    assert res[0]["message"] == "material car: glossy, texture poster, metal 0 rough 0.15"
+    assert res[1]["message"] == ("material car: neon, texture poster, metal 0 rough 0.3 glow 10 "
+                                 "(it glows #ffffff all over the texture)")
+    assert "glows" not in res[2]["message"]                    # unlit shows the picture as it is
+    m = _mat(c3d.load(), "car")
+    assert m.texture == "poster" and np.allclose(m.color[:3], 1.0)
+    ok, res = c3d("material car red")                           # a colour alone (the look kept) replaces it
+    assert ok and res[0]["message"].endswith("(no look given, kept the unlit look; texture removed; "
+                                             "--keep-texture keeps it, tinted)"), res[0]["message"]
+
+
+def test_gold_and_chrome_replace_a_texture_unless_kept(c3d, poster):
+    _textured(c3d, poster, ("car", "b"))
+    ok, res = c3d("material car gold; material b chrome --keep-texture")
+    assert ok, res
+    assert res[0]["message"] == ("material car: gold #ffe39d metal 1 rough 0.22 "
+                                 "(texture removed; --keep-texture keeps it, tinted)")
+    assert res[1]["message"] == "material b: chrome, texture poster tinted #e8e8e8, metal 1 rough 0.05"
+    sc = c3d.load()
+    assert _mat(sc, "car").texture is None and _mat(sc, "b").texture == "poster" and "poster" in sc.images
+
+
+def test_material_and_color_on_several_count_the_textures(c3d, poster):
+    _textured(c3d, poster, ("a", "b"))
+    ok, res = c3d("add sphere c --at 6,0,0; material all glossy red")
+    assert ok, res
+    assert res[1]["message"] == ("material 3 objects: glossy #e01b24 metal 0 rough 0.15 "
+                                 "(texture removed on 2; --keep-texture keeps them, tinted)")
+    _textured(c3d, poster, ("d", "e"))
+    ok, res = c3d("color all blue")
+    assert ok and res[0]["message"] == ("color 5 objects: #1c71d8 (texture removed on 2; --keep-texture keeps them, "
+                                        "tinted)")
+
+
+def test_a_shared_textured_material_is_copied_first(c3d, poster):
+    from chimera3d.geom import box
+    from chimera3d.scene import Material
+    sc = Scene()
+    sc.images["wood"] = (poster.read_bytes(), "image/png")
+    sc.materials["shared"] = Material("shared", color=(1.0, 1.0, 1.0, 1.0), texture="wood")
+    sc.add(Obj("a", "mesh", box(), materials=["shared"]))
+    sc.add(Obj("b", "mesh", box(), location=(2, 0, 0), materials=["shared"]))
+    sc.save(c3d.scene_path)
+    ok, res = c3d("material a glossy red")
+    assert ok and "texture removed" in res[0]["message"], res
+    sc = c3d.load()
+    assert _mat(sc, "a").texture is None and _mat(sc, "b").texture == "wood" and "wood" in sc.images
+    assert sc.objects["b"].materials == ["shared"]
+    ok, res = c3d("texture b none")                              # the last user: the image stays (it came in a file)
+    assert ok and res[0]["message"] == "texture b: took off wood; it shows its colour #ffffff now"
+    sc = c3d.load()
+    assert _mat(sc, "b").texture is None and "wood" in sc.images
+
+
+def test_every_slot_loses_its_texture_with_one_note(c3d, poster):
+    _two_slot_scene(c3d.scene_path)
+    ok, res = c3d(f'texture car "{poster}"; material car glossy yellow')
+    assert ok, res
+    msg = res[1]["message"]
+    assert msg.count("texture removed") == 1 and msg.endswith("on all 2 materials (texture removed; --keep-texture "
+                                                              "keeps it, tinted)"), msg
+    sc = c3d.load()
+    assert all(sc.materials[n].texture is None for n in sc.objects["car"].materials) and not sc.images
+
+
+def test_repainted_car_exports_one_plain_red_paint(c3d, poster, tmp_path):
+    """The car-red job end to end: a textured model, repainted with what all five models typed, has no picture
+    in its GLB and a red base colour."""
+    from chimera3d.io.gltf import parse_glb
+    _textured(c3d, poster)
+    car, red = tmp_path / "car.glb", tmp_path / "car_red.glb"
+    ok, res = c3d(f'export "{car}"')
+    assert ok, res
+    doc, _ = parse_glb(car.read_bytes(), str(car))
+    assert doc.get("images") and doc.get("textures")              # (the file starts out textured)
+    ok, res = c3d(f'new; import "{car}" car; info car')
+    assert ok and "texture" in res[-1]["message"] and "textured matte" in res[-1]["message"], res[-1]
+    ok, res = c3d(f'material car glossy red; info car; export "{red}"')
+    assert ok and "texture removed" in res[0]["message"], res
+    assert "texture" not in res[1]["message"] and "(#e01b24 glossy)" in res[1]["message"]
+    doc, _ = parse_glb(red.read_bytes(), str(red))
+    assert "images" not in doc and "textures" not in doc
+    pbr = doc["materials"][0]["pbrMetallicRoughness"]
+    assert "baseColorTexture" not in pbr and np.allclose(pbr["baseColorFactor"][:3], parse_color("red")[:3], atol=1e-4)
+    assert abs(pbr["roughnessFactor"] - 0.15) < 1e-6 and pbr["metallicFactor"] == 0
+
+
+def test_info_and_the_summary_say_when_a_texture_covers_the_colour(c3d, poster):
+    """'info car' said 'mat asset(#e01b24 glossy)' while the car was still textured: no model could see it."""
+    _textured(c3d, poster)
+    ok, res = c3d("info; info car")
+    assert ok, res
+    assert "mat car_mat(textured matte)" in res[0]["message"]
+    assert "  material car_mat: matte, texture poster 60x40, metal 0 rough 0.5" in res[1]["message"].splitlines()
+    ok, res = c3d("material car glossy red --keep-texture; info; info car")
+    assert ok, res
+    assert "mat car_mat(textured glossy, tinted #e01b24)" in res[1]["message"]
+    assert "material car_mat: glossy, texture poster 60x40 tinted #e01b24, metal 0 rough 0.15" in res[2]["message"]
+    ok, res = c3d("material car glossy red; info; info car")
+    assert ok, res
+    assert "mat car_mat(#e01b24 glossy)" in res[1]["message"] and "textur" not in res[1]["message"] + res[2]["message"]
+    assert "  material car_mat: glossy #e01b24 metal 0 rough 0.15" in res[2]["message"].splitlines()
+
+
+def test_scene_material_words_read_no_dangling_texture():
+    from chimera3d.scene import Material
+    sc = Scene()
+    m = Material("m", color=parse_color("red"), preset="glossy", texture="gone")     # a key naming no image
+    assert sc.texture_of(m) is None and sc.texture_of(None) is None
+    assert sc.look_words(m) == "#e01b24 glossy" and sc.material_text(m, size=True) == "glossy #e01b24"
+    sc.images["gone"] = (b"not a picture", "image/png")
+    assert sc.texture_of(m) == "gone" and sc.look_words(m) == "textured glossy, tinted #e01b24"
+    assert sc.material_text(m, size=True) == "glossy, texture gone tinted #e01b24,"      # (size unreadable: left out)
+
+
+def test_color_keep_texture_tints_it(c3d, poster):
+    _textured(c3d, poster)
+    ok, res = c3d("color car red --keep-texture")
+    assert ok and res[0]["message"] == "color car: #e01b24 (material car_mat, texture kept: the colour tints it)", res
+    sc = c3d.load()
+    m = _mat(sc, "car")
+    assert m.texture == "poster" and "poster" in sc.images and np.allclose(m.color, parse_color("red"), atol=1e-6)
+    ok, res = c3d("color car blue")
+    assert ok and res[0]["message"] == ("color car: #1c71d8 (material car_mat, texture removed; --keep-texture keeps "
+                                        "it, tinted)"), res
+    assert _mat(c3d.load(), "car").texture is None
+
+
+def test_gradient_says_it_removed_a_texture(c3d, poster):
+    _textured(c3d, poster)
+    ok, res = c3d("gradient car red blue; gradient car red blue")
+    assert ok, res
+    assert res[0]["message"] == "gradient car: #e01b24 -> #1c71d8 along z, 24 verts (texture removed)"
+    assert "texture" not in res[1]["message"]
+    assert _mat(c3d.load(), "car").texture is None
+
+
+def test_texture_none_takes_it_off(c3d, poster):
+    _textured(c3d, poster, ("car", "b"))
+    ok, res = c3d("color car orange --keep-texture; texture car none; texture car none; texture car off")
+    assert ok, res
+    assert res[1]["message"] == "texture car: took off poster; it shows its colour #ff7800 now"
+    assert res[2]["message"] == res[3]["message"] == "texture car: it has no texture (nothing to take off)"
+    sc = c3d.load()
+    m = _mat(sc, "car")
+    assert m.texture is None and np.allclose(m.color, parse_color("orange"), atol=1e-6)     # the colour stays
+    assert "poster" in sc.images                               # (b still uses it)
+    ok, res = c3d("add sphere s --at 6,0,0; texture all remove; texture all none")
+    assert ok, res
+    assert res[1]["message"] == "texture 3 meshes: took off 1 texture"
+    assert res[2]["message"] == "texture 3 meshes: none of them has a texture (nothing to take off)"
+    assert not c3d.load().images                               # nothing uses the picture any more
+    from chimera3d import registry as R
+    from chimera3d.cli import load_commands
+    load_commands()
+    assert "or none to take it off" in R.COMMANDS["texture"].help()
+
+
+def test_help_says_what_keep_texture_does():
+    from chimera3d import registry as R
+    from chimera3d.cli import load_commands
+    load_commands()
+    assert "keep-texture: keep its image texture: the colour tints it instead" in R.COMMANDS["material"].help()
+    assert "keep-texture: keep its image texture: the colour tints it (else it goes)" in R.COMMANDS["color"].help()
+    assert R.COMMANDS["color"].usage().endswith("[--keep-texture]")
+
+
+@pytest.mark.parametrize("line,says", [
+    ("material car glossy red --no-texture", "a colour, gold or chrome takes the image texture off already"),
+    ("material car glossy red --remove-textures", "a colour, gold or chrome takes the image texture off already"),
+    ("mat car gold --notexture", "a colour, gold or chrome takes the image texture off already"),
+    ("color car red --no-texture", "a colour takes the image texture off already: type the line without it"),
+    ("colour car red --untextured", "a colour takes the image texture off already: type the line without it"),
+])
+def test_no_texture_typed_as_an_option_is_not_offered_keep_texture(c3d, line, says):
+    """R5 review: '--no-texture' was answered 'did you mean --keep-texture?', the opposite of what it asked."""
+    ok, res = c3d(f"add cube car; {line}")
+    msg = res[-1]["message"]
+    assert not ok and says in msg and "keep-texture" not in msg, msg
+
+
+def test_a_near_miss_of_keep_texture_still_offers_it(c3d):
+    ok, res = c3d("add cube car; material car glossy red --keep-textures")
+    assert not ok and "did you mean --keep-texture?" in res[-1]["message"], res[-1]
+
+
+def test_the_retry_line_for_a_wrong_name_keeps_keep_texture(c3d):
+    """The 'like:' line after a wrong name is copied as given (agent runs cannot undo): it keeps --keep-texture."""
+    ok, res = c3d("add cube crate; light point")
+    assert ok, res
+    for line, like in (("material car glossy red --keep-texture", "like: material crate glossy red --keep-texture"),
+                       ("color car red --keep-texture", "like: color crate red --keep-texture"),
+                       ("material car glossy red", "like: material crate glossy red"),
+                       ("color car red", "like: color crate red")):
+        ok, res = c3d(line)
+        assert not ok and res[-1]["message"].endswith(like), res[-1]["message"]
+
+
+def test_car_paint_reads_glossy_and_paint_only_qualifies_a_look(c3d):
+    """R5 car-red: 'car-paint' was read as matte (rough 0.9) and 'glossy red paint' failed ("unexpected 'paint'")."""
+    ok, res = c3d("add sphere ball; material ball car-paint red; material ball matte paint; "
+                  "material ball glossy red paint")
+    assert ok, res
+    assert res[1]["message"] == "material ball: glossy #e01b24 metal 0 rough 0.15"      # a synonym: read silently
+    assert "read 'matte paint' as matte" in res[2]["message"] and "read 'glossy paint' as glossy" in res[3]["message"]
+
+
+def test_car_paint_typed_apart_is_glossy_never_glass(c3d):
+    """Review E3: 'material car car paint red' made a see-through glass car: 'car' read as near 'clear' (glass), then
+    'paint' qualified it. 'car paint' typed apart is glossy, as car-paint is."""
+    ok, res = c3d("add cube car 1.8,4.2,1.4; add sphere ball; material car car paint red; material ball red car paint; "
+                  "material ball car paint")
+    assert ok, res
+    for r in res[2:]:
+        assert r["message"].startswith(f"material {r['data']['objects'][0]}: glossy ") and "alpha" not in r["message"], r
+    assert "#e01b24" in res[2]["message"] and "#e01b24" in res[3]["message"]
+    ok, res = c3d("material ball cr paint")                        # (a near word with paint: an error, not a look)
+    assert not ok and "bad color 'paint'" in res[-1]["message"]
+
+
+@pytest.mark.parametrize("line", ["material car glossy red --texture none", "material car glossy red --texture=none",
+                                  "material car glossy red --textures none", "material car glossy red --texture keep",
+                                  "material car glossy red --texture on", "color car red --texture off",
+                                  "color car red --image none", "color car red --tex keep",
+                                  "material car matte --texture none"])
+def test_a_bare_texture_option_is_answered_both_ways(c3d, line):
+    """Final review C6: '--texture none' got 'did you mean --keep-texture?', the opposite of what it asked. The hint
+    never sees the value ('--texture keep' is the other spelling), so it says both ways. Re-review W7: on material it
+    also says a look alone keeps the texture and how to take it off ('material car matte' retyped kept it)."""
+    ok, res = c3d(f"add cube car; {line}")
+    msg = res[-1]["message"]
+    assert not ok and "takes the image texture off already: type the line without it" in msg, msg
+    assert "to keep it under the colour, tinted: --keep-texture" in msg and "did you mean" not in msg, msg
+    if line.startswith("material"):
+        assert "a look alone keeps it: texture <obj> none takes it off" in msg, msg
+
+
+def _two_slot_textured(path, poster):
+    """A car whose first slot (glass) is plain and whose second (body) shows a picture."""
+    from chimera3d.geom import box
+    from chimera3d.scene import Material
+    sc = Scene()
+    m = box(2, 1, 1)
+    fm = np.zeros(m.n_faces, np.int32)
+    fm[:4] = 1
+    m.face_materials = fm
+    m.uvs = np.zeros((m.n_verts, 2), np.float32)
+    sc.images["paint"] = (poster.read_bytes(), "image/png")
+    sc.materials["glass"] = Material("glass", color=parse_color("#88aaff"))
+    sc.materials["body"] = Material("body", color=(1.0, 1.0, 1.0, 1.0), texture="paint")
+    sc.add(Obj("car", "mesh", m, materials=["glass", "body"]))
+    sc.save(path)
+
+
+def test_a_texture_kept_on_a_slot_the_answer_does_not_describe_is_said(c3d, poster):
+    """Final review C10: on a car with a plain first slot and a textured body, 'material car glossy red --keep-texture'
+    answered only the glass ('glossy #e01b24 ... on all 2 materials') and the scene line said 'mat glass(#e01b24
+    glossy)': nothing said the body was still textured."""
+    _two_slot_textured(c3d.scene_path, poster)
+    ok, res = c3d("info; material car glossy red --keep-texture; info; material car glossy; material car glossy red; "
+                  "info")
+    assert ok, res
+    assert "mat glass(#88aaff matte), body textured" in res[0]["message"]
+    assert res[1]["message"] == ("material car: glossy #e01b24 metal 0 rough 0.15 on all 2 materials "
+                                 "(texture kept on body: the colour tints it)")
+    assert "mat glass(#e01b24 glossy), body textured" in res[2]["message"]
+    assert res[3]["message"].endswith("on all 2 materials (texture kept on body)")         # (a look alone keeps it)
+    assert res[4]["message"].endswith("(texture removed; --keep-texture keeps it, tinted)")
+    assert "textured" not in res[5]["message"] and "mat glass(#e01b24 glossy)" in res[5]["message"]
+
+
+def test_textures_kept_on_several_objects_are_counted(c3d, poster):
+    _textured(c3d, poster, ("a", "b"))
+    ok, res = c3d("add sphere c --at 6,0,0; material all glossy blue --keep-texture; material a glossy")
+    assert ok, res
+    assert res[1]["message"].endswith("(texture kept on 2: the colour tints them)"), res[1]["message"]
+    assert res[2]["message"] == "material a: glossy, texture poster tinted #1c71d8, metal 0 rough 0.15"    # (one slot)
+
+
+# ---------------------------------------------------------------- R6 real runs: a light or camera inside a part (CR2)
+
+STAGE = "add plane floor 4; add sphere product 0.6 --onto floor"
+
+
+def _inside(sc, o):
+    from chimera3d.ops.light import box_around
+    return box_around(sc, sc.world_matrix(sc.objects[o])[:3, 3])
+
+
+def test_cr2_a_light_or_camera_inside_a_part_says_so_with_a_line_that_runs(c3d):
+    """hydra:1.0 on the stage: 'light spot main ... --at 0,0,0' lit the 0.6 m sphere (z 0..0.6) from inside and
+    'camera --at 0,0,0.3 --aim product' sat in it ('0.03 m away'); both answers said nothing of it. Each now says it
+    is inside, with the line that puts it outside (a light 2 m over the part's top, aimed at it), which runs."""
+    ok, res = c3d(STAGE + "; light spot main --power 1000 --color orange --at 0,0,0")
+    msg = res[-1]["message"]
+    assert ok and msg.endswith(". main is inside product (z 0..0.6): it lights it from inside. above it: light spot "
+                               "main --at 0,0,2.6 --aim product"), msg
+    ok, res = c3d("light spot main --at 0,0,2.6 --aim product")
+    sc = c3d.load()
+    assert ok and "inside" not in res[-1]["message"] and _inside(sc, "main") is None
+    assert np.allclose(_aim_dir(sc.objects["main"]), [0, 0, -1], atol=1e-6)        # (aimed down at it)
+    ok, res = c3d("light spot main --at 0,0,0.1")                                   # (re-placed inside: said too)
+    assert ok and "main is inside product" in res[-1]["message"]
+    ok, res = c3d("camera --at 0,0,0.3 --aim product")
+    msg = res[-1]["message"]
+    assert ok and "Camera is inside product (z 0..0.6). to frame it from outside: camera --at " in msg, msg
+    line = msg.rsplit("to frame it from outside: ", 1)[1]
+    ok, res = c3d(line)
+    assert ok and "inside" not in res[-1]["message"] and _inside(c3d.load(), "Camera") is None, res[-1]["message"]
+
+
+def test_cr2_no_inside_note_outside_every_box_or_over_a_flat_part(c3d):
+    """Never for a point outside every box (beside the sphere at its middle height, as qwen3.5:2b put its light), nor
+    for a flat part: the floor plane's box has no thickness."""
+    ok, res = c3d(STAGE + "; light spot warm --color orange --at 0,1.5,0.3; light point lamp --at 1,1,0; "
+                  "camera --at 0,-4,0.3 --aim product; light point low --at 1.5,1.5,0")
+    assert ok and not any("inside" in r["message"] for r in res), [r["message"] for r in res]
+
+
+def test_cr2_a_moved_light_or_camera_keeps_looking_at_what_it_was_aimed_at(c3d):
+    """'move main --to 0,0,2.6' moved a spot that pointed up at the sphere from below and kept its turn, so it pointed
+    up and away. A move keeps a light or camera aimed at what it was aimed at, and says so; one turned away from its
+    aim since keeps its turn and says which way it points."""
+    ok, res = c3d(STAGE + "; light spot main --at 0,0,0 --aim product; move main --to 0,0,2.6")
+    msg = res[-1]["message"]
+    sc = c3d.load()
+    assert ok and msg == ("move main: at 0,0,2.6 (moved 0,0,2.6), still aimed at 'product' (0,0,0.3), 627W for its "
+                          "new distance"), msg              # (CN1: light's own power, for there)
+    assert np.allclose(_aim_dir(sc.objects["main"]), [0, 0, -1], atol=1e-6)
+    ok, res = c3d("camera --at 0,-4,0.3 --aim product; move camera 0,0,1")
+    sc = c3d.load()
+    cam = sc.objects["Camera"]
+    look = sc.world_matrix(cam)[:3, :3] @ np.array([0.0, 0.0, -1.0])
+    to = np.array([0.0, 0.0, 0.27]) - sc.world_matrix(cam)[:3, 3]
+    assert ok and "still aimed at 'product'" in res[-1]["message"], res[-1]["message"]
+    assert np.dot(look, to) / np.linalg.norm(to) > 0.9999
+    ok, res = c3d("rotate main x 30; move main 1,0,0")
+    assert ok and res[-1]["message"] == "move main: at 1,0,2.6 (moved 1,0,0), its turn kept: it points down", \
+        res[-1]["message"]
+    ok, res = c3d("move main --to 0,0,0.3")                                       # (into the sphere: said)
+    assert ok and "main is inside product" in res[-1]["message"]
+
+
+# ---------------------------------------------------------------- R6 review: the inside notes' lines (F4)
+
+def test_cr2_f4_the_inside_lines_give_a_light_its_power_there_and_keep_the_render_camera(c3d):
+    """The light line ('light spot key --at 0,0,2.6 --aim product') kept the power the light got 0.2 m from its
+    target (4.7 W): 2.3 m away it lit the part about 130x dimmer than a light added there (627 W). A light that has
+    the power light gave it on its own gets the power for there when the line re-places it (CN1: the light command
+    does it, so the line needs no --power); a power typed stays. The camera line for a camera added with
+    --keep-active made it the render camera: it keeps the render camera now."""
+    ok, res = c3d(STAGE + "; light spot key --at 0,0,0.1")
+    msg = res[-1]["message"]
+    assert ok and msg.endswith("above it: light spot key --at 0,0,2.6 --aim product"), msg
+    ok, res = c3d(msg.rsplit("above it: ", 1)[1] + "; light spot fresh --at 0,0,2.6 --aim product")
+    sc = c3d.load()
+    assert ok and sc.objects["key"].data.power == sc.objects["fresh"].data.power == 627, res[-1]["message"]
+    assert _inside(sc, "key") is None
+    ok, res = c3d("light spot main --power 1000 --at 0,0,0")                 # (a power typed: the line keeps it)
+    assert ok and res[-1]["message"].endswith("above it: light spot main --at 0,0,2.6 --aim product"), res[-1]
+    ok, res = c3d("camera --at 0,-4,1 --aim product; camera cam2 --at 0,0,0.3 --keep-active")
+    msg = res[-1]["message"]
+    line = msg.rsplit("to frame it from outside: ", 1)[1]
+    assert ok and line.startswith("camera cam2 --at ") and line.endswith(" --aim product --keep-active"), msg
+    ok, res = c3d(line)
+    sc = c3d.load()
+    assert ok and sc.active_camera == "Camera" and _inside(sc, "cam2") is None, res[-1]["message"]
+    ok, res = c3d("camera --at 0,0,0.3 --aim product")                       # (the render camera: no name, no flag)
+    line = res[-1]["message"].rsplit("to frame it from outside: ", 1)[1]
+    assert ok and line.startswith("camera --at ") and line.endswith(" --aim product"), line
+
+
+# ---------------------------------------------------------------- R6 review: every move keeps the aim (F9)
+
+def test_cr2_f9_a_light_moved_in_place_or_onto_a_part_is_turned_and_saved(c3d):
+    """A move by nothing after the light's target moved said "still aimed at 'product' (1,0,0.3)" but saved nothing
+    (changed was False): the stored light pointed at the old spot. 'move key --onto product' kept its old turn and
+    said nothing of where it points. Both turn it to its target, say so, and are saved."""
+    ok, res = c3d(STAGE + "; light spot key --at 0,-3,3 --aim product; move product 1,0,0; move key --to 0,-3,3")
+    msg = res[-1]["message"]
+    assert ok and msg == ("move key: at 0,-3,3 (moved 0,0,0), still aimed at 'product' (1,0,0.3), 2050W for its new "
+                          "distance"), msg              # (CN1: farther from its target now: light's own power for there)
+    d = np.array([1, 0, 0.3]) - np.array([0, -3, 3])
+    assert np.dot(_aim_dir(c3d.load().objects["key"]), d / np.linalg.norm(d)) > 0.9999
+    ok, res = c3d("move key --onto product")
+    msg = res[-1]["message"]
+    assert ok and msg.startswith("move key: on top of product, centred (") and \
+        ", still aimed at 'product' (1,0,0.3), 10.7W for its new distance. key is inside product (z 0..0.6)" in msg, msg
+    sc = c3d.load()
+    assert np.allclose(sc.world_matrix(sc.objects["key"])[:3, 3], [1, 0, 0.6], atol=1e-6)
+    assert np.allclose(_aim_dir(sc.objects["key"]), [0, 0, -1], atol=1e-6)          # (down, at the product)
+    ok, res = c3d("camera --at 0,-4,0.3 --aim product; move Camera --onto floor")
+    msg = res[-1]["message"]
+    assert ok and msg.endswith("center 0,0,0), still aimed at 'product' (1,0,0.27)"), msg
+    ok, res = c3d("move product -1,0,0; move Camera --onto floor")            # (on the floor in the product's box)
+    msg = res[-1]["message"]
+    assert ok and ", still aimed at 'product' (0,0,0.27). Camera is inside product (z 0..0.6)" in msg, msg
+
+
+# ---------------------------------------------------------------- R6: a re-placed light gets the power for there (CN1)
+
+def _power(sc, name):
+    return float(sc.objects[name].data.power)
+
+
+@pytest.mark.parametrize("line,want,words", [
+    ("light spot key --at 0,0,2.6 --aim product", 627.0, "light 'key': at 0,0,2.6, aimed at 'product' (0,0,0.3), "
+                                                         "627W for its new distance"),
+    ("move key 0,0,2.5", 627.0, "move key: at 0,0,2.6 (moved 0,0,2.5), still aimed at 0,0,0.3, 627W for its new "
+                                "distance"),
+    ("move key --to 0,0,2.6", 627.0, "move key: at 0,0,2.6 (moved 0,0,2.5), still aimed at 0,0,0.3, 627W for its new "
+                                     "distance"),
+    ("move key --onto product", 10.7, ", still aimed at 0,0,0.3, 10.7W for its new distance. key is inside product"),
+])
+def test_cn1_a_light_whose_power_light_picked_gets_the_power_for_where_it_is_put(c3d, line, want, words):
+    """'light spot key --at 0,0,0.1' picks 4.7 W for 0.2 m from its target; the agent's line for a light that is not
+    above the part ('light spot key --at 0,0,2.6 --aim product') kept that 4.7 W 2.3 m away, about 130x dimmer than a
+    light added there (627 W). Re-placed (light --at, move, move --to, move --onto), a light whose power light picked
+    on its own gets the power for its new distance, and the answer says so."""
+    ok, res = c3d(STAGE + "; light spot key --at 0,0,0.1; light spot fresh --at 0,0,2.6 --aim product")
+    assert ok and abs(_power(c3d.load(), "key") - 4.74) < 1e-9 and _power(c3d.load(), "fresh") == 627.0
+    ok, res = c3d(line)
+    msg = res[-1]["message"]
+    assert ok and words in msg, msg
+    assert _power(c3d.load(), "key") == want, msg
+
+
+def test_cn1_a_power_typed_stays_and_light_s_own_share_is_kept(c3d):
+    """A power that was typed (--power 5, or 50%) is kept wherever the light goes, with no words for it; an
+    auto-placed fill (half the power of a key) keeps its half; a sun has no distance; a light turned away from its
+    target since keeps its turn and its power; a rig's lights (lights) keep theirs."""
+    from chimera3d.ops.light import auto_power
+    ok, res = c3d(STAGE + "; light spot key --at 0,0,0.1 --power 5; light spot key --at 0,0,2.6 --aim product; "
+                  "move key 1,0,0")
+    assert ok and _power(c3d.load(), "key") == 5.0 and not any("new distance" in r["message"] for r in res), res
+    ok, res = c3d("light spot half --at 0,0,0.1 --power 50%; move half 0,0,2")
+    assert ok and "new distance" not in res[-1]["message"] and _power(c3d.load(), "half") == 2.37, res[-1]
+    ok, res = c3d("light point fill; move fill 0,0,1")
+    sc = c3d.load()
+    o = sc.objects["fill"]
+    d = float(np.linalg.norm(sc.world_matrix(o)[:3, 3] - np.asarray(o.meta["aim_at"])))
+    assert ok and _power(sc, "fill") == auto_power("point", d, 0.5) and "W for its new distance" in res[-1]["message"]
+    ok, res = c3d("light sun sunny --at 0,0,5 --aim product; move sunny 0,0,3")
+    assert ok and _power(c3d.load(), "sunny") == 3.0 and "new distance" not in res[-1]["message"]
+    ok, res = c3d("light spot turned --at 0,-3,3 --aim product; rotate turned x 30; move turned 1,0,0")
+    assert ok and _power(c3d.load(), "turned") == 1930.0 and res[-1]["message"].endswith("its turn kept: it points "
+                                                                                          "toward y"), res[-1]
+    ok, res = c3d("lights studio; move key 0,0,1")
+    before = _power(c3d.load(), "key")
+    ok, res = c3d("move key 0,0,1")
+    assert ok and _power(c3d.load(), "key") == before and "new distance" not in res[-1]["message"]
+
+
+def test_cn1_lights_moved_together_and_a_light_re_aimed_get_the_power_for_there(c3d):
+    """Several things moved at once say which lights got a power for there; a light aimed at another target (its
+    distance to what it lights changed) gets the power for that distance, so it stays light's own for a later move."""
+    from chimera3d.ops.light import auto_power
+    ok, res = c3d(STAGE + "; light spot key --at 0,-3,3 --aim product; light area key2 --at 3,0,3 --aim product; "
+                  "move key,key2 0,0,1")
+    assert ok and res[-1]["message"].endswith("; key 2690W for its new distance; key2 1010W for its new distance"), \
+        res[-1]["message"]
+    ok, res = c3d("light spot top --at 0,0,3 --aim product; light spot top --aim floor")
+    assert ok and res[-1]["message"] == "light 'top': aimed at 'floor' (0,0,0), 1070W for its new distance", res[-1]
+    ok, res = c3d("move top 0,0,1")
+    assert ok and _power(c3d.load(), "top") == auto_power("spot", 4.0), res[-1]["message"]
+
+
+def test_cn1_the_inside_line_runs_as_written_and_gives_the_light_a_new_one_gets_there(c3d):
+    """The inside note's line no longer needs '--power N': light re-places a light it powered with the power for
+    there, so the line as written gives the same light as one added at that spot."""
+    ok, res = c3d(STAGE + "; light spot key --at 0,0,0.1")
+    msg = res[-1]["message"]
+    line = msg.rsplit("above it: ", 1)[1]
+    assert ok and line == "light spot key --at 0,0,2.6 --aim product" and "--power" not in msg, msg
+    ok, res = c3d(line + "; light spot fresh --at 0,0,2.6 --aim product")
+    sc = c3d.load()
+    assert ok and _power(sc, "key") == _power(sc, "fresh") == 627.0
+    assert np.allclose(sc.objects["key"].location, sc.objects["fresh"].location)
+    assert np.allclose(_aim_dir(sc.objects["key"]), _aim_dir(sc.objects["fresh"]), atol=1e-9)
+
+
+# ---------------------------------------------------------------- R6: info leaves bookkeeping out of meta (CN2)
+
+def test_cn2_info_names_no_bookkeeping_meta_keys(c3d):
+    """info showed 'meta: aim, aim_at' for a light and a new 'meta: aim, aim_at' line for a camera the camera command
+    aimed: keys commands keep for themselves (where a light or camera was last aimed, what the camera command aimed a
+    camera at). info reads as before: a light's 'meta: aim' (and its role), no meta line for a camera; every other key
+    stays ('front', 'shape')."""
+    ok, res = c3d(STAGE + "; light spot key --at 0,0,3 --aim product; light point fill; "
+                  "camera --at 0,-4,1 --aim product; camera cam2 --at 3,0,1; face product x; "
+                  "info key; info fill; info Camera; info cam2; info product")
+    assert ok, res[-1]["message"]
+    sc = c3d.load()
+    assert "aim_at" in sc.objects["key"].meta and "aim_at" in sc.objects["Camera"].meta    # (still kept)
+    key, fill, cam, cam2, product = (r["message"].splitlines() for r in res[-5:])
+    assert key[-1] == "  meta: aim" and fill[-1] == "  meta: aim, role", (key, fill)
+    assert not any("meta" in ln for ln in cam + cam2), (cam, cam2)
+    assert product[-1] == "  meta: front, shape", product

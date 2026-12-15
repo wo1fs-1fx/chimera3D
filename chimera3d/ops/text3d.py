@@ -7,6 +7,12 @@ at x=0 with --align left / right). --size is the cap height in metres.
 obj.meta['text'] keeps the words and settings. Running `text NEW WORDS --name <that object>`
 rebuilds it in place: settings you do not type again are kept, and the object stays where
 it was (even after move / rotate / scale).
+
+--color paints the letters; --glow gives them the neon look (they glow in their colour: the one
+typed, the one they have, or neon's pink), --no-glow on glowing letters makes them matte. The
+glow lives in the material, not in meta['text'], so a rebuild keeps it. A colour typed right after
+--glow (or as its value: --glow=hotpink) is the colour, never a word (the registry's Arg.word_to);
+--neon, --emissive, --emission and --glowing read as --glow (registry.OPTION_READS).
 """
 from __future__ import annotations
 
@@ -19,7 +25,7 @@ from .. import geom
 from ..registry import UNIT_WORDS, Arg, C3DError, Result, command, number
 from ..scene import Obj, Scene, color_to_hex, fmt_num, parse_color
 from ..text import build_text, load_font, split_lines
-from .material import apply_color, object_name
+from .material import apply_color, apply_preset, object_name
 
 
 class _DefFloat(float):
@@ -122,11 +128,15 @@ def _trailing_size(words: str):
     return None
 
 
-def _after_quoted(parts, color_free: bool, size_free: bool):
+GLOW_WORDS = ("glow", "glowing", "neon")          # after quoted words, in lower case: --glow ('GLOW' is a word)
+
+
+def _after_quoted(parts, color_free: bool, size_free: bool, glow_free: bool = False):
     """'text "BASS DROP" gold', 'text "LET'S GO" red 10cm': words typed as one quoted token (it holds a space),
-    then words that are plainly options: a colour (--color) and a length with its unit (--size, the letter
-    height). -> (the words, {'color': .., 'size': .., 'said': {option: (word, value)}}), or None when any word
-    after the quoted ones is something else (they are all letters then), or nothing follows."""
+    then words that are plainly options: a colour (--color), a length with its unit (--size, the letter
+    height) and, with glow_free, a lower-case glow word (--glow: 'text "BASS DROP" glowing pink').
+    -> (the words, {'color': .., 'size': .., 'glow': True, 'said': {option: (word, value or None)}}), or None
+    when any word after the quoted ones is something else (they are all letters then), or nothing follows."""
     from ..registry import _color_word, length_word
     if len(parts) < 2 or " " not in str(parts[0]).strip():
         return None
@@ -140,9 +150,18 @@ def _after_quoted(parts, color_free: bool, size_free: bool):
             v = number(t, "float")
             got["size"] = v
             got["said"]["size"] = (t, fmt_num(v, 3))
+        elif glow_free and "glow" not in got and t in GLOW_WORDS:
+            got["glow"] = True
+            got["said"]["glow"] = (t, None)
         else:
             return None
     return str(parts[0]), got
+
+
+def _glows(scene: Scene, o: Obj) -> bool:
+    """Do the letters glow: an emissive or neon look on their first material (--glow gives neon)?"""
+    m = scene.materials.get(o.materials[0]) if o.materials else None
+    return m is not None and m.preset in ("emissive", "neon") and float(m.emission_strength) > 0
 
 
 def _dim(e: float) -> str:
@@ -167,16 +186,18 @@ def _dim(e: float) -> str:
                Arg("spacing", "float", "extra letter spacing; 0.1 = 10% of the size wider", default=SPACING,
                    flag=True),
                Arg("color", "color", "colour like white or ffcc00 (hex)", default=None, flag=True),
+               Arg("glow", "bool", "the letters glow in their colour (the neon look)", default=False, flag=True,
+                   word_to="color"),                  # ('--glow hotpink': the colour, read as --color hotpink)
                Arg("at", "vec3", "where the bottom centre goes (left/right end with --align)", default=AT,
                    flag=True)],
          example='text "HELLO|WORLD" --size 0.5 --depth 0.1 --color gold', aliases=["text3d", "letters"])
 def text_cmd(scene: Scene, words=None, name=None, size=SIZE, depth=DEPTH, font=FONT, bevel=BEVEL, align=ALIGN,
-             spacing=SPACING, color=None, at=AT):
+             spacing=SPACING, color=None, glow=False, at=AT, given=frozenset()):
     existing = _find_text_obj(scene, name)
     prev = dict(existing.meta.get("text", {})) if existing is not None else {}
     parts = tuple(getattr(words, "parts", ()) or ())        # the tokens as typed (registry.TextWords)
     words = str(words or "")
-    quoted = _after_quoted(parts, color is None, isinstance(size, _DefFloat))
+    quoted = _after_quoted(parts, color is None, isinstance(size, _DefFloat), not ("glow" in given and not glow))
     taken_notes = []
     if quoted is not None:                                  # 'text "BASS DROP" gold': the colour is no letter
         words, got = quoted
@@ -184,7 +205,9 @@ def text_cmd(scene: Scene, words=None, name=None, size=SIZE, depth=DEPTH, font=F
             color = got["color"]
         if "size" in got:
             size = got["size"]
-        taken_notes.append("read " + ", ".join(f"'{w}' as --{k} {v}" for k, (w, v) in got["said"].items()))
+        glow = glow or bool(got.get("glow"))
+        taken_notes.append("read " + ", ".join(f"'{w}' as --{k}" + ("" if v is None else f" {v}")
+                                               for k, (w, v) in got["said"].items()))
     if not words.strip() and existing is not None:      # 'text --name title --size 2': keep the words
         words = str(prev.get("words") or "")
     if not words.strip():
@@ -278,10 +301,17 @@ def text_cmd(scene: Scene, words=None, name=None, size=SIZE, depth=DEPTH, font=F
         o = scene.add(Obj(name=base, kind="mesh", data=mesh, location=tuple(float(x) for x in loc),
                           meta={"text": params}))
         verb = "added"
-    if color is not None:
+    if glow or ("glow" in given and _glows(scene, o)):    # --glow: the neon look; --no-glow on glowing letters: matte
+        n = apply_preset(scene, o, "neon" if glow else "matte", color)   # (no colour: the one they have, or neon's)
+        if n:
+            notes.append(n)
+        if not glow:
+            notes.append("glow off: matte")
+    elif color is not None:
         n = apply_color(scene, o, color)
         if n:
             notes.append(n)
+    glowing = _glows(scene, o)
     shown = words.strip().replace("\n", "|")
     shown = shown if len(shown) <= 24 else shown[:22] + ".."
     lines = f"{info['lines']} lines, " if info["lines"] > 1 else ""
@@ -291,10 +321,11 @@ def text_cmd(scene: Scene, words=None, name=None, size=SIZE, depth=DEPTH, font=F
         end = {"left": "left end", "right": "right end"}.get(al, "centre")
         where += f" ({end} at x={fmt_num(float(anchor_world[0]), 2)} y={fmt_num(float(anchor_world[1]), 2)})"
     col = ""                                       # right after the words: a reply cut short still says the colour
-    if color is not None:
-        hx = color_to_hex(parse_color(color))
+    if color is not None or (glow and glowing):    # (glowing: 'in glowing hotpink (#ff1493)', 'in glowing #ff10f0')
+        lit = "glowing " if glowing else ""
+        hx = color_to_hex(parse_color(color) if color is not None else scene.materials[o.materials[0]].color)
         named = color.strip().lower() if isinstance(color, str) else ""
-        col = f" in {named} ({hx})" if named and not named.startswith("#") and named != hx else f" in {hx}"
+        col = f" in {lit}{named} ({hx})" if named and not named.startswith("#") and named != hx else f" in {lit}{hx}"
     msg = (f"{verb} text '{o.name}' \"{shown}\"{col}: {dims}, {lines}{info['glyphs']} letters, {mesh.n_faces:,} tris, "
            f"{where}")
     if font_spec.lower() not in ("bold", "") and not fnote:
@@ -303,4 +334,4 @@ def text_cmd(scene: Scene, words=None, name=None, size=SIZE, depth=DEPTH, font=F
         msg += f" ({'; '.join(notes)})"
     return Result(msg, data={"name": o.name, "width": info["width"], "height": info["height"],
                              "depth": info["depth"], "lines": info["lines"], "tris": mesh.n_faces,
-                             "font": fd.label})
+                             "font": fd.label, "glow": glowing})

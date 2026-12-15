@@ -493,6 +493,31 @@ def test_info_all_is_the_whole_scene(c3d):
     assert not ok and "did you mean rock" in msg(res)
 
 
+def test_info_names_a_slab_and_the_line_that_cuts_it_off(c3d):
+    """bench R5 (slab-robot): info <obj> says what the slab measures and how to cut it off (the scene line, which the
+    agent reads on every step, gives the fact only); nothing for a mesh without one."""
+    import numpy as np
+    from chimera3d import mesh_utils as mu
+    from chimera3d.scene import Mesh
+
+    def box(sx, sy, sz, cz):
+        p = np.array([[x, y, z] for x in (-.5, .5) for y in (-.5, .5) for z in (-.5, .5)]) * [sx, sy, sz] + [0, 0, cz]
+        f = [[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1],
+             [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]]
+        return Mesh(positions=p, faces=f)
+    sc = Scene()
+    sc.add(Obj("robot", "mesh", mu.concat_meshes([box(2, 2, 0.03, -0.265), box(0.4, 0.3, 0.5, 0)])))
+    sc.add(Obj("crate", "mesh", box(1, 1, 1, 3)))
+    sc.save(c3d.scene_path)
+    ok, res = c3d("info robot")
+    lines = msg(res).splitlines()
+    assert ok and lines[0].endswith("on a 3 cm slab 2.00x2.00m (part of the mesh)") and "--slab" not in lines[0]
+    assert lines[3] == "  slab: 3 cm thick, 2.00x2.00m, 14 tris, under 0.40x0.30x0.50m of model: clean robot --slab " \
+                       "cuts it off", lines
+    ok, res = c3d("info crate")
+    assert ok and "slab" not in msg(res)
+
+
 # ---------------------------------------------------------------- phase 3 fixes (fix-core)
 
 def test_k5_settings_reads_a_wxh_text_like_the_renderer(c3d):

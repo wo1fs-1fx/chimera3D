@@ -105,7 +105,7 @@ def test_export_default_folder_and_name(c3d, tmp_path):
     r = res[0]
     assert r["data"]["path"] == os.path.join(config.out_dir(), "rock.glb") or r["data"]["path"].endswith("rock.ply")
     assert os.path.dirname(r["files"][0]) == config.out_dir()
-    assert "exported rock for blender" in r["message"] and "smallest of" in r["message"]
+    assert r["message"].startswith("exported rock: ") and "smallest of" in r["message"]   # (no target typed)
     assert "--draco" in r["message"]
 
 
@@ -128,7 +128,7 @@ def test_export_object_name_near_miss_and_obj_flag(c3d, tmp_path):
     b = _write_cloud(tmp_path / "b.ply", n=100)
     assert c3d(f"import {a}; import {b}")[0]
     ok, res = c3d("export a")                       # 'a' is an object, not a file name
-    assert ok and res[0]["message"].startswith("exported a for blender")
+    assert ok and res[0]["message"].startswith("exported a: ")
     out = res[0]["files"][0]
     assert list(load_file(out).objects) == ["a"]
     ok, res = c3d("export all")                     # for Blender: the mesh, and the points in a PLY of their own
@@ -143,7 +143,7 @@ def test_export_explicit_format_and_extension(c3d, tmp_path):
     f = _write_box(tmp_path / "rock.glb", name="rock")
     assert c3d(f"import {f}")[0]
     ok, res = c3d(f"export {tmp_path / 'r.obj'}")
-    assert ok and res[0]["message"].startswith("exported rock for blender: obj")
+    assert ok and res[0]["message"].startswith("exported rock: obj")
     assert os.path.isfile(tmp_path / "r.obj")
     ok, res = c3d(f"export {tmp_path / 'r2.glb'} --format stl")
     assert ok and os.path.isfile(tmp_path / "r2.stl")
@@ -224,6 +224,153 @@ def test_export_target_and_format_words_are_understood(c3d, tmp_path):
     assert ok and res[0]["files"][0].endswith("a__web.glb")
     ok, res = c3d("export ply")                     # a bare format word
     assert ok and res[0]["files"][0].endswith(".ply") and "ply.ply" not in res[0]["files"][0]
+
+
+def test_export_names_the_target_only_when_typed(c3d, tmp_path):
+    """Studio finding: a plain export said 'exported asset for blender'. The answer names a target only when one was
+    asked for (data['target'] still says whose rules were used), and data['files'] lists the files written."""
+    f = _write_box(tmp_path / "rock.glb", name="rock")
+    assert c3d(f"import {f}")[0]
+    r = tmp_path / "r.glb"
+    for line, start in (("export", "exported rock: "), (f"export {r}", "exported rock: glb"),
+                        (f"export {r} --format glb", "exported rock: glb"),
+                        (f"export {r} blender", "exported rock for blender: glb"),
+                        ("export blender", "exported rock for blender: "),
+                        ("export --target web", "exported rock for web: "),
+                        ("export for web", "exported rock for web: "),
+                        ("export rock mixxer", "exported rock for mixxer: ")):
+        ok, res = c3d(line)
+        assert ok and res[0]["message"].startswith(start), (line, _msg(res))
+        assert res[0]["data"]["files"] == res[0]["files"] and all(os.path.isfile(p) for p in res[0]["files"]), line
+    ok, res = c3d(f"export {r}")
+    assert res[0]["data"]["target"] == "blender" and "names" not in res[0]["data"]
+    ok, res = c3d(f"save {tmp_path / 'r.ply'}; save {tmp_path / 'copy.c3d'}")
+    assert ok and [x["data"]["files"] for x in res] == [x["files"] for x in res] == [[str(tmp_path / "r.ply")],
+                                                                                    [str(tmp_path / "copy.c3d")]]
+
+
+def _write_crate(path):
+    """A prop as Chimera's shelf has them (Blender's exporter, images as WebP): node, mesh and material 'asset', a
+    textured quad whose picture is a WebP through EXT_texture_webp, required. -> the WebP's bytes."""
+    import io
+    from PIL import Image, features
+    from chimera3d.io import gltf as G
+    if not features.check("webp"):
+        pytest.skip("this Pillow cannot write WebP")
+    px = np.random.default_rng(0).integers(0, 255, (96, 96, 3), dtype=np.uint8)       # (a PNG of it is ~27 KB)
+    buf = io.BytesIO()
+    Image.fromarray(px, "RGB").save(buf, format="WEBP", quality=80)
+    webp = buf.getvalue()
+    blobs = [np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], np.float32).tobytes(),
+             np.array([[0, 1], [1, 1], [1, 0], [0, 0]], np.float32).tobytes(),
+             np.array([0, 1, 2, 0, 2, 3], np.uint16).tobytes(), webp]
+    views, binc = [], b""
+    for b in blobs:
+        views.append({"buffer": 0, "byteOffset": len(binc), "byteLength": len(b)})
+        binc += b + b"\0" * (-len(b) % 4)
+    doc = {"asset": {"version": "2.0", "generator": "Khronos glTF Blender I/O v5.2.40"}, "scene": 0,
+           "scenes": [{"nodes": [0]}], "nodes": [{"name": "asset", "mesh": 0}],
+           "meshes": [{"name": "asset", "primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2,
+                                                         "material": 0}]}],
+           "accessors": [{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+                         {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2"},
+                         {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"}],
+           "bufferViews": views, "buffers": [{"byteLength": len(binc)}],
+           "materials": [{"name": "asset", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+           "textures": [{"sampler": 0, "extensions": {"EXT_texture_webp": {"source": 0}}}], "samplers": [{}],
+           "images": [{"bufferView": 3, "mimeType": "image/webp"}],
+           "extensionsUsed": ["EXT_texture_webp"], "extensionsRequired": ["EXT_texture_webp"]}
+    with open(path, "wb") as fh:
+        fh.write(G.glb_bytes(doc, binc))
+    return webp
+
+
+def _glb_doc(path):
+    import json
+    import struct
+    data = open(path, "rb").read()
+    n = struct.unpack_from("<I", data, 12)[0]
+    return json.loads(data[20:20 + n]), data[28 + n:]
+
+
+def test_open_and_export_keep_a_chimera_props_names_and_webp(c3d, tmp_path):
+    """Studio findings, as commands: Chimera's crate.glb (node 'asset', a WebP picture) opens as crate, lines that
+    call it asset still find it, and an export is the file's own size again, with its node called asset."""
+    webp = _write_crate(tmp_path / "crate.glb")
+    ok, res = c3d(f"open {tmp_path / 'crate.glb'}")
+    assert ok and res[0]["message"].startswith("opened crate.glb as crate: mesh 2 tris"), _msg(res)
+    ok, res = c3d("scale asset 2; duplicate asset")
+    assert ok and res[0]["message"].startswith("scale crate x2") and "crate -> crate2" in res[1]["message"], _msg(res)
+    ok, res = c3d(f"export {tmp_path / 'both.glb'}")                 # (the copy is a new part, with its own name)
+    assert ok and [n["name"] for n in _glb_doc(tmp_path / "both.glb")[0]["nodes"]] == ["asset", "crate2"]
+    ok, res = c3d(f"delete crate2; export {tmp_path / 'x.glb'}")
+    assert ok, _msg(res)
+    r = res[1]
+    assert r["message"].startswith("exported crate: glb") and "1 texture" in r["message"], r["message"]
+    assert r["data"]["names"] == {"crate": "asset"} and r["data"]["files"] == [str(tmp_path / "x.glb")]
+    assert os.path.getsize(tmp_path / "x.glb") <= os.path.getsize(tmp_path / "crate.glb") + 1024
+    doc, binc = _glb_doc(tmp_path / "x.glb")
+    assert [n["name"] for n in doc["nodes"]] == ["asset"] and doc["extensionsRequired"] == ["EXT_texture_webp"]
+    bv = doc["bufferViews"][doc["images"][0]["bufferView"]]
+    assert binc[bv["byteOffset"]:bv["byteOffset"] + bv["byteLength"]] == webp
+
+
+def test_export_finds_a_part_by_its_files_name(c3d, tmp_path):
+    """Review finding: with crate.glb's part opened as crate beside a rock, 'export asset' wrote both to asset.glb.
+    A word in the file slot that names a part as its file does is that part, as for --obj and every other command."""
+    _write_crate(tmp_path / "crate.glb")
+    assert c3d(f"add cube rock; import {tmp_path / 'crate.glb'}")[0]
+    for line in ("export asset --format glb", "export the asset --format glb", "export ASSET --format glb"):
+        ok, res = c3d(line)
+        assert ok and res[0]["message"].startswith("exported crate: glb"), (line, _msg(res))
+        (path,) = res[0]["files"]
+        assert os.path.basename(path) == "crate.glb", line
+        assert [n["name"] for n in _glb_doc(path)[0]["nodes"]] == ["asset"], line
+
+
+def test_a_part_called_by_its_files_name_takes_every_edit(c3d, tmp_path):
+    """Where the io, mat, add and edit workstreams meet: crate.glb's part opened as crate (name_in_file 'asset').
+    material, color and texture none called by 'asset' change it and keep the name a written file gives it; export
+    --obj, delete and join find it by that name too (Scene.pick), and its file's own name never deletes it."""
+    _write_crate(tmp_path / "crate.glb")
+    assert c3d(f"open {tmp_path / 'crate.glb'}")[0]
+    for line, says in (("material asset glossy red", "material crate: glossy #e01b24 metal 0 rough 0.15 (texture "
+                                                     "removed; --keep-texture keeps it, tinted)"),
+                       ("color asset blue", "color crate: #1c71d8 (material asset, texture removed"),
+                       ("texture asset none", "texture crate: took off texture0; it shows its colour")):
+        ok, res = c3d(line)
+        assert ok and res[0]["message"].startswith(says), (line, _msg(res))
+        sc = c3d.load()
+        crate = sc.objects["crate"]
+        assert crate.meta["name_in_file"] == "asset" and sc.texture_of(sc.materials[crate.materials[0]]) is None, line
+        assert c3d("undo")[0]
+    ok, res = c3d(f"add cube rock --at 3,0,0; export {tmp_path / 'x.glb'} --obj asset,rock; "
+                  f"export {tmp_path / 'y.glb'} --obj asset")
+    assert ok, _msg(res)
+    assert [n["name"] for n in _glb_doc(tmp_path / "x.glb")[0]["nodes"]] == ["asset", "rock"]
+    assert [n["name"] for n in _glb_doc(tmp_path / "y.glb")[0]["nodes"]] == ["asset"]
+    ok, res = c3d("delete crate.glb")
+    assert not ok and "it is the file crate came from, and crate is the whole model" in res[-1]["message"]
+    ok, res = c3d("delete asset")
+    assert ok and res[0]["message"] == "delete crate: removed (1 object left)", _msg(res)
+    ok, res = c3d("undo; join asset rock --name pile")
+    assert ok and res[-1]["message"].startswith("join: 2 meshes -> pile"), _msg(res)
+
+
+def test_an_imported_part_whose_name_is_taken_keeps_its_files_name(c3d, tmp_path):
+    """Review finding: 'import rock.glb' beside a rock of yours makes rock2, and its file's name rock was lost (a
+    name that is not typeable, 'Wheel FL', came back). A file written without the other rock calls it rock again."""
+    f = _write_box(tmp_path / "rock.glb", name="rock")
+    ok, res = c3d(f"add cube rock; import {f}")
+    assert ok and res[1]["message"].startswith("imported rock.glb as rock2"), _msg(res)
+    ok, res = c3d(f"export {tmp_path / 'one.glb'} --obj rock2; export {tmp_path / 'both.glb'}")
+    assert ok, _msg(res)
+    assert [n["name"] for n in _glb_doc(tmp_path / "one.glb")[0]["nodes"]] == ["rock"]
+    assert [n["name"] for n in _glb_doc(tmp_path / "both.glb")[0]["nodes"]] == ["rock", "rock2"]   # (never twice)
+    ok, res = c3d(f"import {f} stone; import {f} stone")             # (named on import: the file's name still)
+    assert ok and res[1]["message"].startswith("imported rock.glb as stone2"), _msg(res)
+    ok, res = c3d(f"export {tmp_path / 'two.glb'} --obj stone2")
+    assert ok and [n["name"] for n in _glb_doc(tmp_path / "two.glb")[0]["nodes"]] == ["rock"]
 
 
 def test_export_and_save_into_a_folder(c3d, tmp_path):
@@ -459,8 +606,8 @@ def test_export_for_blender_writes_points_beside_the_mesh(c3d, tmp_path):
     names = [os.path.basename(f) for f in res[0]["files"]]
     assert names == ["ph.glb", "ph__points.ply", "ph__splats.spz"]
     lines = res[0]["message"].splitlines()
-    assert len(lines) <= 5 and lines[0].startswith("exported cat for blender: glb")
-    assert any(ln.startswith("exported cat_points for blender: ply") and "Import Point Cloud" in ln for ln in lines)
+    assert len(lines) <= 5 and lines[0].startswith("exported cat: glb")
+    assert any(ln.startswith("exported cat_points: ply") and "Import Point Cloud" in ln for ln in lines)
     head = open(tmp_path / "ph__points.ply", "rb").read(500)
     assert b"property float radius" in head
     ok, res = c3d(f"export {tmp_path / 'one.glb'}")           # a .glb asked for: one file, and a note
@@ -510,3 +657,122 @@ def test_find_input_completes_pictures_and_models(c3d, tmp_path, monkeypatch):
         find_input("cat")                                   # a picture is not a model
     ok, res = c3d("import rock")
     assert ok and "used rock.ply for 'rock'" in res[0]["message"]
+
+
+def test_export_takes_a_list_of_objects(c3d, tmp_path):
+    """gemma (crate-row): '--obj crate,crate_2,...' and '--obj crate..crate_5' were 'no object named ...'."""
+    assert c3d("add cube crate; add cube crate_2; add cube crate_3; add cube crate_4; add cube crate_5; "
+               "add sphere ball")[0]
+    ok, res = c3d(f"export {tmp_path / 'two.glb'} --obj crate,crate_2")
+    assert ok and res[0]["message"].startswith("exported 2 objects: glb"), _msg(res)   # (no target typed: none named)
+    assert sorted(load_file(res[0]["files"][0]).objects) == ["crate", "crate_2"]
+    for i, sel in enumerate(("crate..crate_5", "crate*", "crate_*,crate")):
+        ok, res = c3d(f"export {tmp_path / f'five{i}.glb'} --obj {sel}")
+        assert ok and sorted(load_file(res[0]["files"][0]).objects) == ["crate", "crate_2", "crate_3", "crate_4",
+                                                                        "crate_5"], (sel, _msg(res))
+    ok, res = c3d(f"export {tmp_path / 'x.glb'} --obj crate,crate_9")
+    assert not ok and "no object named 'crate_9'. did you mean" in _msg(res)
+    ok, res = c3d(f"export {tmp_path / 'x.glb'} --obj barrel*")
+    assert not ok and "no object matches 'barrel*'. objects: crate, crate_2" in _msg(res)
+    assert "a list like a,b" in c3d("help export")[1][0]["message"]
+    # array's copies come after a part added between: the range takes the copies, never that part (review F1)
+    ok, res = c3d("new; add cube post 0.1,0.1,1; add cube rail 3,0.05,0.1 --at 1.25,0,0.8; array post 3 0.5,0,0; "
+                  f"export {tmp_path / 'posts.glb'} --obj post..post_3")
+    assert ok and res[-1]["message"].startswith("exported 3 objects: glb"), _msg(res)
+    assert "note: left out rail: not one of post..post_3" in res[-1]["message"], _msg(res)
+    assert sorted(load_file(res[-1]["files"][0]).objects) == ["post", "post_2", "post_3"]
+
+
+def test_import_keeps_the_files_name_and_names_the_object_for_it(c3d, tmp_path):
+    """gemma (slab-robot): 'delete robot_on_slab.glb' said only 'no object named'; the answer now says which
+    object came from that file, and the object stays."""
+    f = _write_box(tmp_path / "robot_on_slab.glb", name="robot")
+    ok, res = c3d(f"import {f} robot")
+    assert ok, _msg(res)
+    sc = c3d.load()
+    assert sc.objects["robot"].meta["file"] == "robot_on_slab.glb"
+    for word in ("robot_on_slab.glb", "robot_on_slab"):
+        ok, res = c3d(f"scale {word} 2")
+        assert not ok and f"no object named '{word}': that is the file robot came from. objects: robot" in _msg(res)
+    assert "robot" in c3d.load().objects
+    ok, res = c3d(f"open {f}")
+    assert ok and c3d.load().objects["robot"].meta["file"] == "robot_on_slab.glb"
+    saved = tmp_path / "kept.c3d"
+    assert c3d(f"save {saved}")[0]
+    ok, res = c3d(f"new; add cube box; import {saved}")               # a scene's objects keep their own
+    sc = c3d.load()
+    assert ok and sc.objects["robot"].meta["file"] == "robot_on_slab.glb" and "file" not in sc.objects["box"].meta
+
+
+def test_a_files_name_offers_all_only_when_all_came_from_it(c3d, tmp_path):
+    """'for all of them: decimate all 50%' after "that is the file robot, slab came from" read as the file's
+    objects, but all is every object: a tree beside them was decimated too."""
+    f = tmp_path / "robot_on_slab.glb"
+    assert c3d(f"add cube robot --at 0,0,0.1; add cube slab 2,2,0.1; export {f}")[0]
+    ok, res = c3d(f"new; add cube tree --at 5,0,0; import {f}; decimate robot_on_slab 50%")
+    msg = _msg(res)
+    assert not ok and msg.endswith("no object named 'robot_on_slab': that is the file robot, slab came from. "
+                                   "objects: tree, robot, slab"), msg
+    ok, res = c3d("scale robot_on_slab.glb 2")
+    assert not ok and "for all of them" not in _msg(res)
+    ok, res = c3d(f"new; import {f}; scale robot_on_slab.glb 2")                  # only its objects: all is right
+    assert not ok and _msg(res).endswith("objects: robot, slab. for all of them: scale all 2"), _msg(res)
+
+
+def test_export_reads_object_lists_typed_apart_and_in_the_file_slot(c3d, tmp_path):
+    """Review E6 / A9: 'export x.glb --obj crate lantern' wrote the crate alone ('lantern' read as 'blender'),
+    '--obj crate, lantern' failed, and 'export crate,box' / crate..box / crate* wrote a file of that name holding
+    every object, the lamp too."""
+    assert c3d("add cube crate 0.8,0.8,0.64; add cylinder lantern 0.28,0.22,0.6 --at 1.2,0,0; "
+               "add cube box --at 3,0,0; add cube lamp --at 5,0,0")[0]
+    for i, sel in enumerate(("--obj crate lantern", "--obj crate, lantern", "--obj crate lantern blender")):
+        ok, res = c3d(f"export {tmp_path / f'cl{i}.glb'} {sel}")
+        assert ok and sorted(load_file(res[0]["files"][0]).objects) == ["crate", "lantern"], (sel, _msg(res))
+        assert "read 'lantern'" not in _msg(res) and res[0]["data"]["target"] == "blender"
+    ok, res = c3d(f"export {tmp_path / 'y.glb'} --obj crate box web")
+    assert ok and sorted(load_file(res[0]["files"][0]).objects) == ["box", "crate"] and res[0]["data"]["target"] == "web"
+    ok, res = c3d(f"export {tmp_path / 'z.glb'} lantern")                # an object's name is never a near target:
+    assert ok and sorted(load_file(res[0]["files"][0]).objects) == ["lantern"], _msg(res)     # it is what is written
+    assert "read 'lantern'" not in _msg(res) and res[0]["data"]["target"] == "blender"
+    for sel, want in (("crate,box", ["box", "crate"]), ("crate..box", ["box", "crate", "lantern"]),
+                      ("lant*", ["lantern"])):
+        ok, res = c3d(f"export {sel} --format glb")
+        files = res[0]["files"]
+        assert ok and sorted(load_file(files[0]).objects) == want, (sel, _msg(res))
+        assert not any(ch in os.path.basename(files[0]) for ch in ",*") and ".." not in os.path.basename(files[0])
+    ok, res = c3d("export crate,nothere --format glb")                  # (a part that names nothing: a file name)
+    assert ok and os.path.basename(res[0]["files"][0]) == "crate,nothere.glb"
+
+
+def test_object_words_where_the_file_and_target_go_are_what_is_written(c3d, tmp_path):
+    """Final review F1: 'export crate lantern' offered 'export crate --obj lantern', which wrote the lantern alone into
+    crate.ply; 'export both.glb crate lantern' offered a line that failed, and a list where the target goes ('export
+    both.glb crate,lantern') got a bare 'not one of'. Object words there are --obj, as one list (the lantern-crate
+    job: 'Export both together')."""
+    assert c3d("add cube crate 0.8,0.8,0.64; add cylinder lantern 0.28,0.22,0.6 --at 1.2,0,0; "
+               "move lantern --onto crate; add cube lamp --at 4,0,0")[0]
+    for i, sel in enumerate(("{f} crate lantern", "{f} crate,lantern", "{f} crate..lantern", "{f} lantern --obj crate",
+                             "{f} lantern obj=crate", "crate lantern {f}", "crate lantern")):
+        f = tmp_path / f"both{i}.glb"
+        ok, res = c3d(f"export {sel.format(f=f)} --format glb")
+        assert ok and sorted(load_file(res[0]["files"][0]).objects) == ["crate", "lantern"], (sel, _msg(res))
+        assert res[0]["data"]["target"] == "blender" and "read '" not in _msg(res), (sel, _msg(res))
+        assert "{f}" not in sel or res[0]["files"][0] == str(f), (sel, res[0]["files"])
+    ok, res = c3d(f"export crate {tmp_path / 'one.glb'}")              # (an object, then a file name)
+    one = str(tmp_path / "one.glb")
+    assert ok and res[0]["files"] == [one] and list(load_file(one).objects) == ["crate"], _msg(res)
+    ok, res = c3d(f"export {tmp_path / 'm'} crate lantern mixxer")      # (a target after them stays the target)
+    assert ok and res[0]["data"]["target"] == "mixxer" and _msg(res).startswith("exported 2 objects for mixxer")
+    ok, res = c3d("export crate --obj lantern")                        # (the old line: crate names the file; said)
+    assert ok and _msg(res).endswith("note: crate is an object, but here it names the file: for both, export --obj "
+                                     "lantern,crate"), _msg(res)
+    ok, res = c3d("export crate lantern foo bar")                      # (still too many words: where they go)
+    assert not ok and _msg(res).endswith("'lantern' is an object: objects go after --obj, like --obj crate,lantern")
+    from chimera3d import registry as R                                # the first reading's line, run as given
+    f = tmp_path / "line.glb"
+    with pytest.raises(C3DError) as e:
+        R._parse_once(R.lookup("export"), f"{f} crate lantern".split(), c3d.load())
+    line = str(e.value).split("'crate' is an object: ", 1)[1]
+    assert line == f"export {f} --obj crate,lantern", str(e.value)
+    ok, res = c3d(line)
+    assert ok and sorted(load_file(str(f)).objects) == ["crate", "lantern"], _msg(res)

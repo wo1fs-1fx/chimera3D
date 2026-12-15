@@ -331,7 +331,7 @@ export const cmd = {
   rename: (n, to) => `rename ${quoteWord(n)} ${quoteWord(to)}`,
   hide: (n) => `hide ${quoteWord(n)}`,
   show: (n) => `show ${quoteWord(n)}`,
-  ground: (n) => `ground ${quoteWord(n)}`,
+  ground: (n) => `ground ${quoteWord(n)} --force`,      // (the Floor button: also a part resting on another)
   center: (n) => `center ${quoteWord(n)} xy`,
   fit: (n, metres) => `fit ${quoteWord(n)} ${num(metres)} longest`,
   color: (n, hex) => `color ${quoteWord(n)} ${hexArg(hex)}`,
@@ -347,7 +347,8 @@ export const cmd = {
     .filter(Boolean).join(' '),
   camera: (name) => (name ? `camera ${quoteWord(name)}` : 'camera'),
   cameraLens: (name, mm) => `camera ${quoteWord(name)} --lens ${num(mm)}`,
-  cut: (n, axis, value, keep, cap) => `cut ${quoteWord(n)} ${axis} ${num(value)} ${keep}${cap ? ' --cap' : ''}`,
+  // --force: the plane in the view is where it cuts (no move onto a slab's top, no 'from its bottom' check: those are for typed lines)
+  cut: (n, axis, value, keep, cap) => `cut ${quoteWord(n)} ${axis} ${num(value)} ${keep}${cap ? ' --cap' : ''} --force`,
   separate: (n) => `separate ${quoteWord(n)}`,
   clean: (n) => `clean ${quoteWord(n)}`,
   merge: (n) => `merge ${quoteWord(n)}`,
@@ -1988,7 +1989,7 @@ function leftOutToast(res, from = null, extra = [], about = null) {
 const leftOut = (res) => !!(res && Array.isArray(res.left_out) && res.left_out.length);
 const notInFile = (res) => !!(res && res.kept_in && Array.isArray(res.not_in_file) && res.not_in_file.length);
 
-/** The skeleton a glTF on disk holds, in words: a reply's rig ({bones, animations}), which Chimera3D cannot keep. */
+/** The skeleton a glTF on disk holds, in words: a reply's rig ({bones, animations, kept}). */
 export function rigWords(rig) {
   const count = (v) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? n : 0; };
   const nb = count(rig && rig.bones), na = count(rig && rig.animations);
@@ -1996,11 +1997,43 @@ export function rigWords(rig) {
     + (na ? ` and ${na} animation${na === 1 ? '' : 's'}` : '');
 }
 
-/** What writing over such a file loses: every question about writing over it says so. */
-export function rigLoss(rig, subject) {
-  const na = Math.floor(Number(rig && rig.animations));
-  return `${subject} has ${rigWords(rig)}, which Chimera3D cannot keep: written over, the file keeps only the plain `
-    + `mesh, and ${Number.isFinite(na) && na > 0 ? 'they are' : 'it is'} lost.`;
+/** A reply's rig whose write keeps none of it (rig.kept null): the file would get a plain mesh. */
+export const rigPlain = (rig) => !(rig && rig.kept);
+
+/** What rides a file's bones (rig.props, rig.prop_names: meshes, cameras or lights hung on them), in words: 'sword',
+ *  'sword and shield', 'sword, shield, bow and 2 more'. */
+export function rigRiders(rig) {
+  const count = (v) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? n : 0; };
+  const n = count(rig && rig.props);
+  const names = (rig && Array.isArray(rig.prop_names) ? rig.prop_names : []).slice(0, 3).map(String);
+  if (!names.length) return `${n} object${n === 1 ? '' : 's'}`;
+  if (n > names.length) names.push(`${n - names.length} more`);
+  return names.length === 1 ? names[0] : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+}
+
+/** What writing over such a file loses: every question about writing over it says so. rig.kept: what the write keeps
+ *  of it (null: nothing, a plain mesh; {animations}: the skeleton and these animations; {other}: another skeleton);
+ *  rig.morphs (shape keys) and rig.props (what rides its bones) are never written back. */
+export function rigLoss(rig, subject, what = 'this version') {
+  const count = (v) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? n : 0; };
+  const na = count(rig && rig.animations);
+  const gone = na ? 'they are' : 'it is';
+  const kept = rig && rig.kept;
+  if (!kept) {
+    return `${subject} has ${rigWords(rig)}, which ${what} does not have: written over, the file keeps only the `
+      + `plain mesh, and ${gone} lost.`;
+  }
+  if (kept.other) return `${subject} has ${rigWords(rig)} of its own: written over, it gets ${what}'s skeleton instead, and ${gone} lost.`;
+  const k = Math.min(count(kept.animations), na);
+  let text = `${subject} has ${rigWords(rig)}: written over, it keeps the skeleton`;
+  if (k < na) text += ` and ${k} of the animations whole, and ${na - k} lose${na - k === 1 ? 's' : ''} what ${what} does not have`;
+  else if (na) text += ` and its animation${na === 1 ? '' : 's'}`;
+  const extra = [];
+  if (count(rig.morphs)) extra.push('its shape keys (morph targets) are lost');
+  const np = count(rig.props);
+  if (np) extra.push(`${rigRiders(rig)} no longer move${np === 1 ? 's' : ''} with its bones`);
+  if (extra.length) text += (k < na ? '; ' : ', but ') + extra.join(' and ');
+  return `${text}.`;
 }
 
 /** Save: a model file is written back; a scene saves as it goes. Resolves true when it worked (false when the format
@@ -2046,7 +2079,7 @@ async function save(opts = {}) {
   return !!(r && r.ok) && !leftOut(r);
 }
 
-/** The file on disk is not the one the Studio opened or last saved, or it holds a skeleton Chimera3D cannot keep
+/** The file on disk is not the one the Studio opened or last saved, or writing over it would lose some of its skeleton
  *  (conflict 'rig'): replace it, save under another name, or not. what: 'save', or 'export' (an export that would
  *  write over the open file). The question is about the document the refusal was about (r.asked): it closes,
  *  cancelled, when another one opens. r.again: it answers a Replace that was refused because the file changed on disk
@@ -2059,7 +2092,8 @@ function askConflict(r, what = 'save') {
   const exists = r.conflict === 'exists';
   const how = what === 'export' ? 'This export would write over it.' : 'Save replaces it with what you see here.';
   const about = { doc: r.asked || r.key || undefined };
-  const loss = r.rig ? ` ${rigLoss(r.rig, 'It')}` : '';
+  const writer = what === 'export' ? 'this export' : 'this version';
+  const loss = r.rig ? ` ${rigLoss(r.rig, 'It', writer)}` : '';
   const buttons = [{ label: 'Cancel', value: 'cancel' }, { label: 'Save As…', value: 'saveas', primary: true },
     { label: 'Replace it', value: 'replace', danger: true }];
   // (an export over another file than the open one: Save As… is no way to keep it, so no such button)
@@ -2083,13 +2117,15 @@ function askConflict(r, what = 'save') {
   }
   if (other) {
     // (another file than the open one: an export's default name, or a path typed in the command box)
-    return ask(`Write a plain mesh over ${name}?`, `This export would write over ${path}. ${rigLoss(r.rig || {}, 'It')} `
+    const title = rigPlain(r.rig) ? `Write a plain mesh over ${name}?` : `Write over ${name}?`;
+    return ask(title, `This export would write over ${path}. ${rigLoss(r.rig || {}, 'It', 'this export')} `
       + 'To keep it, cancel and export under another name (an export is named after its object).', exportButtons,
     about);
   }
   if (r.conflict === 'rig') {
-    // (the file is as the Studio opened or saved it, but writing it again loses what Chimera3D did not keep)
-    return ask(`Replace ${name} with a plain mesh?`, `${rigLoss(r.rig || {}, name)} Save As… keeps ${name} as it is `
+    // (the file is as the Studio opened or saved it, but writing it again loses what this version does not have)
+    const title = rigPlain(r.rig) ? `Replace ${name} with a plain mesh?` : `Replace ${name}?`;
+    return ask(title, `${rigLoss(r.rig || {}, name)} Save As… keeps ${name} as it is `
       + 'and saves what you see here under another name.', buttons, about);
   }
   const text = exists
@@ -2116,8 +2152,8 @@ async function saveAs() {
 }
 
 /** Save As to a path. opts.replace: a file already there may be replaced (the Mac app's save panel asked). Without
- *  it the server refuses an existing file ({exists, seen}) and the page asks first. A glTF there with a skeleton,
- *  which Chimera3D cannot keep, is refused even with replace ({exists, rig, seen}: the save panel's question does not
+ *  it the server refuses an existing file ({exists, seen}) and the page asks first. A glTF there with a skeleton
+ *  the write would lose is refused even with replace ({exists, rig, seen}: the save panel's question does not
  *  say what would be lost), and so is a file that changed after its question or while it was written ({exists, again,
  *  seen}): the page asks, and its Replace sends opts.seen (that file as the question saw it; changed since, it is
  *  asked about again). opts.doc: the document the Save As was started for (the server saves nothing when another one
@@ -2178,7 +2214,8 @@ async function saveAsPath(path, opts = {}) {
     const head = r.again ? `${shown} changed on disk again after you chose Replace (or while it was being saved), so `
       + 'nothing was written.' : `${shown} already exists.`;
     const text = r.rig ? `${head} ${rigLoss(r.rig, 'It')}` : `${head} Saving replaces it.`;
-    const title = r.again ? `${nm} changed on disk again` : r.rig ? `Replace ${nm} with a plain mesh?` : `Replace ${nm}?`;
+    const title = r.again ? `${nm} changed on disk again`
+      : r.rig && rigPlain(r.rig) ? `Replace ${nm} with a plain mesh?` : `Replace ${nm}?`;
     const v = await ask(title, text, [
       { label: 'Cancel', value: 'cancel', primary: true }, { label: 'Replace', value: 'ok', danger: true }],
     { doc: r.asked || undefined });
@@ -3376,8 +3413,9 @@ function materialSection(o0, get) {
     body.append(prow('Colour', picker, hexIn));
     let look = null;
     const ch = S.state.choices || {};
-    // a look: chrome and gold bring a colour of their own: on a mesh with vertex colours (a photo scan) that turns
-    // them off, and another look later does not bring them back (asked first: pending till then, as a colour is)
+    // a look: chrome and gold bring a colour of their own: on a mesh with an image texture that removes it, on one with
+    // vertex colours (a photo scan) it turns them off, and another look later does not bring either back (asked first:
+    // pending till then, as a colour is)
     const pickLook = async (v) => {
       if (!v) return;
       // the objects (and the document) this look was picked for, as for a colour
@@ -3387,10 +3425,16 @@ function materialSection(o0, get) {
       const own = Array.isArray(ch.material_presets_own_color) ? ch.material_presets_own_color : ['chrome', 'gold'];
       if (own.includes(v)) {
         const mats = (S.state.scene && S.state.scene.materials) || [];
-        const lose = names.map((n) => S.objects.get(n)).filter((o) => o && o.kind === 'mesh' && showsOwnColours(o, mats));
+        const textured = (o) => (o.materials || []).some((m) => mats.find((x) => x.name === m && x.texture));
+        const lose = names.map((n) => S.objects.get(n)).filter((o) => o && o.kind === 'mesh'
+          && (showsOwnColours(o, mats) || textured(o)));
         if (lose.length) {
-          const a = await ask(`Use ${v}?`, `${v} gives ${lose.map((o) => o.name).join(', ')} a colour of its own and turns `
-            + `${lose.length === 1 ? 'its' : 'their'} vertex colours off. Another look later does not bring them back; Undo does.`, [
+          const tex = lose.some(textured), vc = lose.some((o) => showsOwnColours(o, mats));
+          const many = lose.length > 1, its = many ? 'their' : 'its';
+          const does = [tex ? `removes ${its} texture${many ? 's' : ''}` : '',
+            vc ? `turns ${its} vertex colours off` : ''].filter(Boolean).join(' and ');
+          const a = await ask(`Use ${v}?`, `${v} gives ${lose.map((o) => o.name).join(', ')} a colour of ${its} `
+            + `own: it ${does}. Another look later does not bring ${many || vc ? 'them' : 'it'} back; Undo does.`, [
             { label: 'Cancel', value: 'cancel' }, { label: `Use ${v}`, value: 'ok', primary: true }], { doc });
           if (a !== 'ok') { look.value = before; return; }
         }
@@ -4500,7 +4544,24 @@ function onParentMessage(e) {
   else if (d.type === 'run') {
     const lines = typeof d.lines === 'string' ? [d.lines] : Array.isArray(d.lines) ? d.lines.filter((x) => typeof x === 'string') : [];
     if (lines.length) runLines(lines, { select: 'new' }).then((r) => postEmbed('ran', { ok: !!(r && r.ok), message: r ? r.message : '' }));
-  } else if (d.type === 'select') select(d.name == null ? [] : d.name);
+  } else if (d.type === 'select') select(d.name == null ? [] : namesFromParent(d.name));
+}
+
+/** The objects an embedding page's select names, found as a command line finds them (Scene.get): the object of
+ *  that name, else of that name in any case (the last, as Scene.get), else the one object whose name in its file
+ *  (name_in_file: what a written glTF calls it, 'asset' for a crate.glb opened as crate) is that, in any case. */
+function namesFromParent(names) {
+  const list = Array.isArray(names) ? names : [names];
+  return list.map((n) => {
+    const name = String(n);
+    if (S.objects.has(name)) return name;
+    const low = name.toLowerCase();
+    const own = [...S.objects.keys()].filter((k) => k.toLowerCase() === low).pop();
+    if (own !== undefined) return own;
+    const hits = [...S.objects.values()].filter((o) => typeof o.name_in_file === 'string'
+      && o.name_in_file.toLowerCase() === low);
+    return hits.length === 1 ? hits[0].name : name;
+  });
 }
 
 // ---------------------------------------------------------------------------------------------------- boot

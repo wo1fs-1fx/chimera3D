@@ -11,19 +11,29 @@ with face_materials (primitives that share vertex data share vertices; one of ou
 written without COLOR_0 joins the coloured ones, another file's keeps its own white vertices),
 materials (+ KHR_materials_emissive_strength, unlit, specular-glossiness),
 embedded/external/data-URI textures, node hierarchy (matrix or TRS) baked into the geometry,
-linear-blend skinning in the rest pose, perspective cameras (lens mm on a 36 mm sensor), camera
-animation, KHR_lights_punctual (Blender's own unit conversions: W = cd * 4pi / 683, sun W/m2 = lux / 683),
-KHR_gaussian_splatting POINTS -> splats.  Draco / meshopt input needs Blender to decode.
+linear-blend skinning in the rest pose (each vertex keeps its 4 bone influences, and the skeleton, skins and
+joint clips are kept as the file has them: rig_blobs, chimera3d/rig.py), perspective cameras (lens mm on a
+36 mm sensor), camera animation, KHR_lights_punctual (Blender's own unit conversions: W = cd * 4pi / 683,
+sun W/m2 = lux / 683), KHR_gaussian_splatting POINTS -> splats.  Draco / meshopt input needs Blender to decode.
+A node's own name is kept in obj.meta['name_in_file'] (first object built from it; io.load_file drops it where
+the scene's name is the same; the C3D_ prefix of our older files and the Mixxer profile is dropped, never in a
+file marked as below), and textures keep their file's bytes (PNG, JPEG, WebP).
 
-Write: one node per object (geometry baked to world, identity TRS, names C3D_<name>), POSITION
+Write: one node per object (geometry baked to world, identity TRS; a mesh whose skeleton is kept goes in its
+bind pose at the scene root, skinned to its skeleton's nodes under a root that carries its transform, with
+JOINTS_0/WEIGHTS_0, the skins' inverse bind matrices and its clips after the cameras' move: rig_groups), node
+and mesh named after the object, or after the name it had in its file (cv.export_names; asset.extras.c3d.names
+'as-is' tells our reader the names are as they are; the Mixxer profile's one node is C3D_<slug>, unmarked),
+POSITION
 with min/max, optional NORMAL, COLOR_0 (normalized VEC4: UNSIGNED_SHORT on surfaces whose colours 8 bits
 of linear light would band, as in photos, and always for the mixxer profile, else UNSIGNED_BYTE) on every
 primitive whose material shows vertex colours (viewers multiply COLOR_0 into the base colour, so a
 material with use_vertex_colors=False, e.g. a photo texture, gets a primitive without it), TEXCOORD_0,
 uint16/uint32 indices, PBR materials (Material.meta keeps alphaMode MASK/alphaCutoff, BLEND and the
-material's own extras), embedded textures, POINTS for point clouds (per-point radii in a _RADIUS
-attribute) and splat centres, cameras + animation (LINEAR, keys at frame / fps; cuts get a hold key just
-before them; every camera's move in ONE glTF animation, as Blender's importer plays only the first, with
+material's own extras), embedded textures with their own bytes (PNG and JPEG as they are, WebP through
+EXT_texture_webp, then required; any other type as PNG: _Writer.texture), POINTS for point clouds (per-point
+radii in a _RADIUS attribute) and splat centres, cameras + animation (LINEAR, keys at frame / fps; cuts get a
+hold key just before them; every camera's move in ONE glTF animation, as Blender's importer plays only the first, with
 each camera's preset and params in extras.c3d.cameras), KHR_lights_punctual.
 Every bufferView starts on 4 bytes; the JSON chunk is padded with spaces, BIN with zeros.
 
@@ -69,6 +79,8 @@ MAX_ZERO_ACCESSOR_BYTES = 1 << 30      # an accessor with no bufferView is zeros
 MIN_ZERO_ACCESSOR_BYTES = 1 << 20      # nor more than 8x the file's data (at least 1 MiB): a sparse base matches
 ZERO_ACCESSOR_PER_BYTE = 8             # data elsewhere in the file, so a 448-byte file cannot need 4M vertices
 MAX_ANIM_FRAMES = 200_000              # ~2.3 hours at 24 fps; longer camera animations are cut
+MAX_FILE_NAME = 256                    # a node name longer than this is not kept to be written back
+NAMES_AS_IS = "as-is"                  # asset.extras.c3d.names of the files we write now: no C3D_ prefix to drop
 
 
 def scene_aspect(scene: Scene) -> float:
@@ -179,13 +191,20 @@ def _imported_nodes(doc: dict) -> List[int]:
     return order
 
 
-def lost_animations(doc: Any) -> int:
-    """How many of a glTF's animations Chimera3D does not keep. It keeps camera moves as camera_anims reads them:
-    for each imported camera, the first track of its translation, rotation and yfov; so an animation counts when one
-    of its channels is anything else (a skeleton's joints, an object, morph weights, a later take of a camera)."""
+def lost_animations(doc: Any, keep: Optional[set] = None) -> int:
+    """How many of a glTF's animations Chimera3D does not keep whole. It keeps camera moves as camera_anims reads
+    them (for each imported camera, the first track of its translation, rotation and yfov) and, with keep (the nodes
+    of the skeletons it keeps: _skeleton_nodes), the translation, rotation and scale channels on those nodes; so an
+    animation counts when one of its channels is anything else (morph weights, an object, a later take of a camera,
+    and without keep a skeleton's joints)."""
+    return len(_animation_kinds(doc, keep)[1])
+
+
+def _animation_kinds(doc: Any, keep: Optional[set]) -> Tuple[set, set]:
+    """(animations with a channel on a kept skeleton (keep), animations with a channel nothing keeps)."""
     anims = doc.get("animations") if isinstance(doc, dict) else None
     if not isinstance(anims, list):
-        return 0
+        return set(), set()
     nodes = doc.get("nodes") if isinstance(doc.get("nodes"), list) else []
     n_cams = len(doc["cameras"]) if isinstance(doc.get("cameras"), list) else 0
     cams = [ni for ni in _imported_nodes(doc)
@@ -214,24 +233,206 @@ def lost_animations(doc: Any) -> int:
                 got.add(key)
                 if key != "scale":                  # (read, but a camera move has no scale)
                     kept.add((ai, ci))
-    return sum(1 for ai, an in enumerate(anims) if isinstance(an, dict) and isinstance(an.get("channels"), list)
-               and any((ai, ci) not in kept for ci in range(len(an["channels"]))))
+    rig, lost = set(), set()
+    for ai, an in enumerate(anims):
+        if not (isinstance(an, dict) and isinstance(an.get("channels"), list)):
+            continue
+        for ci, ch in enumerate(an["channels"]):
+            tg = ch.get("target") if isinstance(ch, dict) else None
+            if keep and isinstance(tg, dict) and _index(tg.get("node")) in keep and \
+                    tg.get("path") in ("translation", "rotation", "scale"):
+                rig.add(ai)
+            elif (ai, ci) not in kept:
+                lost.add(ai)
+    return rig, lost
 
 
-def rig_summary(doc: Any) -> Optional[Dict[str, int]]:
+def _skeleton_nodes(doc: Any, skin_ids) -> set:
+    """The nodes the reader keeps for these skins (rig_blobs, from the JSON alone): their joints, the joints'
+    ancestors up to the scene root and their descendants, among the nodes it builds."""
+    nodes = doc.get("nodes") if isinstance(doc, dict) and isinstance(doc.get("nodes"), list) else []
+    skins = doc.get("skins") if isinstance(doc, dict) and isinstance(doc.get("skins"), list) else []
+    built = _imported_nodes(doc)
+    inside = set(built)
+    parent: Dict[int, int] = {}
+    kids: Dict[int, List[int]] = {}
+    for ni in built:
+        ch = nodes[ni].get("children")
+        for c in ch if isinstance(ch, list) else []:
+            if _index(c) is not None and c in inside and c not in parent and c != ni:
+                parent[c] = ni
+                kids.setdefault(ni, []).append(c)
+    keep: set = set()
+    joints = [j for s in skin_ids if _index(s) is not None and 0 <= s < len(skins) and isinstance(skins[s], dict)
+              and isinstance(skins[s].get("joints"), list) for j in skins[s]["joints"]
+              if _index(j) is not None and j in inside]
+    for j in joints:
+        n: Optional[int] = j
+        while n is not None and n not in keep:
+            keep.add(n)
+            n = parent.get(n)
+    stack = list(joints)
+    while stack:
+        for c in kids.get(stack.pop(), []):
+            if c not in keep:
+                keep.add(c)
+                stack.append(c)
+    jset = set(joints)
+    for ni in reversed(built):                      # (a leaf that only held a mesh, camera or light is not kept)
+        nd = nodes[ni]
+        ext = nd.get("extensions") if isinstance(nd.get("extensions"), dict) else {}
+        if ni in keep and ni not in jset and ("mesh" in nd or "camera" in nd or "KHR_lights_punctual" in ext) \
+                and not any(c in keep for c in kids.get(ni, [])):
+            keep.discard(ni)
+    return keep
+
+
+def rig_summary(doc: Any, names: bool = False) -> Optional[Dict[str, Any]]:
     """A glTF's skeleton as the reader reports it, or None when the file has no skins: {'bones': the biggest skin
-    an imported mesh uses (the import note's number), else the biggest skin in the file; 'animations':
-    lost_animations}. What writing over the file loses, since Chimera3D keeps meshes only (any skin in it is lost,
-    so a file whose skins no imported mesh uses still has one)."""
+    an imported mesh uses (the import note's number), else the biggest skin in the file; 'animations': its
+    animations that move the skeleton or anything else Chimera3D does not keep (all but the camera moves it keeps);
+    'lost' (only when > 0): those that move something it does not keep (lost_animations, with the skeletons of the
+    skins an imported mesh uses kept); 'morphs' (only when > 0): its imported meshes with morph targets (shape keys),
+    which the reader does not keep; 'props' and 'prop_names' (only when there are some): how many meshes, cameras and
+    lights hang on that skeleton (_riders), which come in still, at rest, and the first 3 names}. names=True adds
+    'names': (the skeleton's bone names, the names of those animations; None when one is unnamed): the Studio asks
+    before writing over a file only when the written file lacks some of them, or the file has what Chimera3D does
+    not keep ('lost', 'morphs', 'props')."""
     skins = doc.get("skins") if isinstance(doc, dict) else None
     if not isinstance(skins, list) or not skins:
         return None
     nodes = doc.get("nodes") if isinstance(doc.get("nodes"), list) else []
     used = {_index(nodes[ni].get("skin")) for ni in _imported_nodes(doc) if "mesh" in nodes[ni]} - {None}
-    picked = [s for i, s in enumerate(skins) if i in used] or skins
+    used = {s for s in used if 0 <= s < len(skins)}
+    pick_ids = sorted(used) or list(range(len(skins)))
+    picked = [skins[i] for i in pick_ids]
     bones = max((len(s["joints"]) for s in picked if isinstance(s, dict) and isinstance(s.get("joints"), list)),
                 default=0)
-    return {"bones": bones, "animations": lost_animations(doc)}
+    moved, _ = _animation_kinds(doc, _skeleton_nodes(doc, pick_ids))
+    _, lost = _animation_kinds(doc, _skeleton_nodes(doc, used))
+    out: Dict[str, Any] = {"bones": bones, "animations": len(moved | lost)}
+    if lost:
+        out["lost"] = len(lost)
+    morphs = _morph_meshes(doc)
+    if morphs:
+        out["morphs"] = morphs
+    riders = _riders(doc, sorted(used))
+    if riders:
+        out["props"] = len(riders)
+        out["prop_names"] = [_rider_name(doc, ni) for ni in riders[:3]]
+    if names:
+        bnames: Optional[set] = set()
+        for s in picked:
+            for j in s.get("joints", []) if isinstance(s, dict) and isinstance(s.get("joints"), list) else []:
+                nm = nodes[j].get("name") if _index(j) is not None and 0 <= j < len(nodes) and \
+                    isinstance(nodes[j], dict) else None         # (a joint out of range: a damaged skin, unnamed)
+                if not isinstance(nm, str) or not nm:
+                    bnames = None
+                    break
+                bnames.add(nm)
+            if bnames is None:
+                break
+        anims = doc.get("animations") if isinstance(doc.get("animations"), list) else []
+        cnames: Optional[set] = set()
+        for ai in sorted(moved | lost):
+            nm = anims[ai].get("name")
+            if not isinstance(nm, str) or not nm:
+                cnames = None
+                break
+            cnames.add(nm)
+        out["names"] = (None if bnames is None else frozenset(bnames), None if cnames is None else frozenset(cnames))
+    return out
+
+
+def _morph_meshes(doc: Any) -> int:
+    """How many of the meshes the reader builds have morph targets (shape keys), which it does not keep."""
+    nodes = doc.get("nodes") if isinstance(doc, dict) and isinstance(doc.get("nodes"), list) else []
+    meshes = doc.get("meshes") if isinstance(doc, dict) and isinstance(doc.get("meshes"), list) else []
+    found = set()
+    for ni in _imported_nodes(doc) if isinstance(doc, dict) else []:
+        mi = _index(nodes[ni].get("mesh"))
+        if mi is not None and 0 <= mi < len(meshes) and isinstance(meshes[mi], dict) and \
+                isinstance(meshes[mi].get("primitives"), list) and \
+                any(isinstance(p, dict) and isinstance(p.get("targets"), list) and p["targets"]
+                    for p in meshes[mi]["primitives"]):
+            found.add(mi)
+    return len(found)
+
+
+def _riders(doc: Any, skin_ids) -> List[int]:
+    """What a rigged file hangs on these skins' skeleton that the reader keeps only as objects of their own, still,
+    at rest (a sword in a hand, a camera on a head): the nodes it builds that hold a mesh (not a skinned one), a
+    camera or a light and are a joint of those skins, or a node of their skeleton that an animation moves, or hang
+    under one. In the reader's order."""
+    nodes = doc.get("nodes") if isinstance(doc, dict) and isinstance(doc.get("nodes"), list) else []
+    skins = doc.get("skins") if isinstance(doc, dict) and isinstance(doc.get("skins"), list) else []
+    built = _imported_nodes(doc) if isinstance(doc, dict) else []
+    inside = set(built)
+    parent: Dict[int, int] = {}
+    for ni in built:
+        ch = nodes[ni].get("children")
+        for c in ch if isinstance(ch, list) else []:
+            if _index(c) is not None and c in inside and c not in parent and c != ni:
+                parent[c] = ni
+    ids = [s for s in skin_ids if _index(s) is not None and 0 <= s < len(skins) and isinstance(skins[s], dict)
+           and isinstance(skins[s].get("joints"), list)]
+    moving = {j for s in ids for j in skins[s]["joints"] if _index(j) is not None and j in inside}
+    if not moving:
+        return []
+    keep = _skeleton_nodes(doc, ids)
+    anims = doc.get("animations") if isinstance(doc.get("animations"), list) else []
+    for an in anims:
+        for ch in an.get("channels") if isinstance(an, dict) and isinstance(an.get("channels"), list) else []:
+            tg = ch.get("target") if isinstance(ch, dict) else None
+            if isinstance(tg, dict) and tg.get("path") in ("translation", "rotation", "scale") and \
+                    _index(tg.get("node")) in keep:
+                moving.add(tg["node"])
+    out = []
+    for ni in built:
+        nd = nodes[ni]
+        ext = nd.get("extensions") if isinstance(nd.get("extensions"), dict) else {}
+        if not (("mesh" in nd and "skin" not in nd) or "camera" in nd or "KHR_lights_punctual" in ext):
+            continue
+        n: Optional[int] = ni
+        seen = set()
+        while n is not None and n not in seen:
+            if n in moving:
+                out.append(ni)
+                break
+            seen.add(n)
+            n = parent.get(n)
+    return out
+
+
+def _rider_name(doc: Any, ni: int) -> str:
+    """A rider's name as the import shows it: its node's name, else its mesh's, else what it is (one line, at most 60
+    characters: a file's names go into notes and the Studio's questions)."""
+    nd = doc["nodes"][ni]
+    meshes = doc.get("meshes") if isinstance(doc.get("meshes"), list) else []
+    mi = _index(nd.get("mesh"))
+    for nm in (nd.get("name"), meshes[mi].get("name") if mi is not None and 0 <= mi < len(meshes)
+               and isinstance(meshes[mi], dict) else None):
+        nm = " ".join(nm.split()) if isinstance(nm, str) else ""
+        if nm:
+            return nm if len(nm) <= 60 else nm[:59] + "\u2026"
+    return "a mesh" if "mesh" in nd else "a camera" if "camera" in nd else "a light"
+
+
+def _rig_note(bones: List[int], na: int, lost: int) -> str:
+    """The import note of the skeletons a file kept (bones: each one's; na: the file's animations they keep, which
+    copies of a skeleton share; lost: animations that also move what is not kept)."""
+    n, lo, hi = len(bones), min(bones), max(bones)
+    if n == 1:
+        sk = f"its skeleton ({hi} bone{'s' if hi != 1 else ''})"
+    else:
+        sk = f"its {n} skeletons ({hi} bone{'s' if hi != 1 else ''} each)" if lo == hi else \
+            f"its {n} skeletons ({lo} to {hi} bones)"
+    what = f"{sk} and {na} animation{'s' if na != 1 else ''} are kept" if na else \
+        f"{sk} {'is' if n == 1 else 'are'} kept"
+    return (f"rigged: {what}, in {'its' if n == 1 else 'their'} rest pose (.glb exports write "
+            f"{'them' if na or n > 1 else 'it'}; unrig makes {'it' if n == 1 else 'a mesh'} static)"
+            + (f"; {lost} animation{'s' if lost != 1 else ''} move{'s' if lost == 1 else ''} morph targets or "
+               f"other parts, which are not kept" if lost else ""))
 
 
 def compression_used(doc: dict) -> Optional[str]:
@@ -331,6 +532,20 @@ def local_ref(base_dir: str, uri: str, url: bool = True) -> Tuple[Optional[str],
     return None, "outside" if outside else "missing"
 
 
+def _influences(j: np.ndarray, w: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """A skinned vertex group's bone influences as a mesh keeps them: the first 4 joints (uint16) and their weights
+    (float32), negative or broken weights counted as 0 and each row scaled to sum to 1 (a row with none: all on its
+    first joint)."""
+    j = np.asarray(j, dtype=np.int64)[:, :4]
+    w = np.asarray(w, dtype=np.float64)[:, :4].copy()
+    w[~(np.isfinite(w) & (w > 0))] = 0.0
+    s = w.sum(axis=1)
+    bad = ~(s > 0)
+    w[bad] = (1.0, 0.0, 0.0, 0.0)
+    s[bad] = 1.0
+    return j.astype(np.uint16), (w / s[:, None]).astype(np.float32)
+
+
 class _Reader:
     def __init__(self, doc: dict, binc: Optional[bytes], base_dir: str, path: str, file_bytes: int = 0):
         self.doc, self.bin, self.base_dir, self.path = doc, binc, base_dir, path
@@ -343,6 +558,7 @@ class _Reader:
         self._img: Dict[int, Optional[str]] = {}
         self._mean: Dict[Tuple[int, bool], Optional[np.ndarray]] = {}
         self.sc = Scene()
+        self._named: set = set()                      # nodes whose first object took the node's name (name_in_file)
 
     def note(self, s: str) -> None:
         if s not in self.notes:
@@ -671,6 +887,12 @@ class _Reader:
             self.note("a damaged skin was ignored")
             return None
 
+    @staticmethod
+    def _normal_mats(skin: np.ndarray) -> np.ndarray:
+        """(K, 3, 3): each joint's normal matrix (the inverse transpose of its skin matrix's 3x3; scene.normal_matrix:
+        a joint of no size folds normals onto its flat side), for skinning normals (rig.normal_mats)."""
+        return np.stack([normal_matrix(mk) for mk in skin]) if len(skin) else np.zeros((0, 3, 3))
+
     def mesh_parts(self, mi: int):
         """-> (triangle groups [(attrs dict, faces, material index)], point prims, gaussian prims)"""
         mesh = self.doc["meshes"][mi]
@@ -763,6 +985,7 @@ class _Reader:
             any_uv = any("TEXCOORD_0" in a for a, _, _, _ in tri)
             all_n = all("NORMAL" in a for a, _, _, _ in tri)
             P, F, C, U, N, FM = [], [], [], [], [], []
+            SK: List[Optional[Tuple[np.ndarray, np.ndarray]]] = []      # each group's bone influences (rig.py)
             slots: List[str] = []
             slot_of: Dict[Any, int] = {}
             off = 0
@@ -771,21 +994,26 @@ class _Reader:
                 pos = self._attr(attrs, "POSITION")[:, :3]
                 n = len(pos)
                 nrm = self._attr(attrs, "NORMAL")
+                SK.append(None)
                 if skin is not None and "JOINTS_0" in attrs and "WEIGHTS_0" in attrs:
                     j = self.accessor(attrs["JOINTS_0"], normalize=False).astype(np.int64)
                     w = self._attr(attrs, "WEIGHTS_0")
                     ws = w.sum(axis=1, keepdims=True)
                     w = np.where(ws > 0, w / np.where(ws > 0, ws, 1), np.array([1.0, 0, 0, 0]))
                     j = np.clip(j, 0, len(skin) - 1)
+                    SK[-1] = _influences(j, w)
                     p_acc = np.zeros_like(pos)
                     n_acc = None if nrm is None else np.zeros((n, 3))
+                    # (normals by the blend of the joints' normal matrices, as the glTF Sample Viewer and Blender
+                    # shade them, and as rig.bind_mesh writes them: an uneven scale on a skeleton reads back right)
+                    nmats = None if nrm is None else self._normal_mats(skin)
                     for k in range(j.shape[1]):              # linear blend skinning, one influence at a time
                         if not (w[:, k] > 0).any():
                             continue
                         mk = skin[j[:, k]]
                         p_acc += w[:, k:k + 1] * (np.einsum("nij,nj->ni", mk[:, :3, :3], pos) + mk[:, :3, 3])
                         if n_acc is not None:
-                            n_acc += w[:, k:k + 1] * np.einsum("nij,nj->ni", mk[:, :3, :3], nrm[:, :3])
+                            n_acc += w[:, k:k + 1] * np.einsum("nij,nj->ni", nmats[j[:, k]], nrm[:, :3])
                     pos, nrm = p_acc, n_acc
                     lm = C4_TO_C3D
                 else:
@@ -830,12 +1058,15 @@ class _Reader:
                     sel = used
                 else:
                     sel = slice(None)
+                # (a skinned mesh keeps its influences when every part has them: rig_blobs keeps its skeleton)
+                whole = skin is not None and all(x is not None for x in SK)
                 mesh = Mesh(positions=positions[sel], faces=faces,
                             normals=np.concatenate(N)[sel] if all_n else None,
                             colors=np.concatenate(C)[sel] if any_col else None,
                             uvs=np.concatenate(U)[sel] if any_uv else None,
                             face_materials=np.concatenate(FM) if any_mat and len(slots) > 1 else None,
-                            smooth=all_n)
+                            smooth=all_n, joints=np.concatenate([x[0] for x in SK])[sel] if whole else None,
+                            weights=np.concatenate([x[1] for x in SK])[sel] if whole else None)
                 objs.append(Obj(name=name, kind="mesh", data=mesh, materials=slots if any_mat else []))
         if pts:
             P, C, NP, RR = [], [], [], []
@@ -1068,6 +1299,233 @@ class _Reader:
             obj.rotation = tuple(float(x) for x in matrix3_to_euler(rots[0]))
             self.anim_end = max(self.anim_end, f1)
 
+    # ---- skeletons (chimera3d/rig.py)
+    def rig_blobs(self, skinned: List[Tuple[int, Obj]], world: Dict[int, np.ndarray],
+                  parent: Dict[int, Optional[int]]) -> None:
+        """Keeps the skeletons of the skinned meshes this file gave (the ones that kept their influences): for each
+        skin, its joints, their ancestors up to the scene root and their descendants (end bones, sockets); skins
+        that meet under one scene root are one skeleton. Each goes into Scene.rigs as rig.py's glTF fragment: the
+        nodes as the file has them (names verbatim; a node that only held a mesh, camera or light and has no kept
+        child is left out), the skins with their inverse bind matrices, and every animation's translation, rotation
+        and scale channels on those nodes (keys as float32; an animation with none is left out). Each mesh gets
+        meta['rig'] {key, skin, inst 0, bones, animations, lost}; a skinned mesh it cannot keep stays static."""
+        from .. import rig as RG
+        nodes = self.doc.get("nodes", [])
+        skins = self.doc.get("skins") or []
+        partial = [o for _, o in skinned if o.kind == "mesh" and (o.data is None or o.data.joints is None)]
+        static: List[Obj] = []
+        by_skin: Dict[int, List[Obj]] = {}
+        for ni, o in skinned:
+            if o.kind == "mesh" and o.data is not None and o.data.joints is not None:
+                by_skin.setdefault(int(nodes[ni]["skin"]), []).append(o)
+        keep_of: Dict[int, set] = {}
+        tops: Dict[int, set] = {}
+        for s in list(by_skin):
+            joints = skins[s].get("joints") if isinstance(skins[s], dict) else None
+            if not isinstance(joints, list) or not joints or not all(isinstance(j, int) and j in world for j in joints):
+                static += by_skin.pop(s)                    # (joints outside the scene the file shows: not kept)
+                continue
+            keep_of[s] = _skeleton_nodes(self.doc, [s])
+            tops[s] = {n for n in keep_of[s] if parent.get(n) is None}
+        groups: List[List[int]] = []                        # skins under one scene root: one skeleton
+        for s in keep_of:
+            hit = [g for g in groups if any(tops[s] & tops[t] for t in g)]
+            merged = [s] + [t for g in hit for t in g]
+            groups = [g for g in groups if g not in hit] + [sorted(merged)]
+        keeps = [_skeleton_nodes(self.doc, g) for g in groups]
+        lost = lost_animations(self.doc, set().union(*keeps) if keeps else set())
+        stem = os.path.splitext(self.base)[0]
+        kept_bones: List[int] = []                          # each kept skeleton's bones (its biggest skin)
+        kept_clips: set = set()                             # the file's animations they keep (copies share them)
+        kept_skins: List[int] = []
+        for group, keep in zip(groups, keeps):
+            blob, binary, srcs = self._rig_blob(group, keep, stem)
+            rg = RG.read(blob, binary) if blob is not None else None
+            key = None
+            if rg is not None:
+                base = cv.safe_name(stem, "rig")
+                key, k = base, 2
+                while key in self.sc.rigs:
+                    key = f"{base}{k}"
+                    k += 1
+                self.sc.rigs[key] = (blob, binary)
+            n_clips = len(rg.animations) if rg is not None else 0
+            for pos, s in enumerate(group):
+                for o in by_skin[s]:
+                    if key is None:
+                        static.append(o)
+                        continue
+                    o.meta["rig"] = {"key": key, "skin": pos, "inst": 0, "bones": len(skins[s]["joints"]),
+                                     "animations": n_clips, "lost": lost}
+            if key:
+                kept_bones.append(max(len(skins[s]["joints"]) for s in group))
+                kept_clips |= set(srcs)
+                kept_skins += group
+        for o in static:
+            if o.kind == "mesh" and o.data is not None:
+                o.data.joints = o.data.weights = None
+        n_an = lost_animations(self.doc)                     # (all but camera moves: what a static mesh lost)
+        for why, objs in (("its skin misses JOINTS_0/WEIGHTS_0 on some parts", partial),
+                          ("its skeleton could not be read", static)):
+            if objs:
+                nb = max((int(o.meta["rig"].get("bones", 0)) for o in objs if isinstance(o.meta.get("rig"), dict)),
+                         default=0)
+                self.note(f"rigged, but {why}: a static mesh in its rest pose (its skeleton "
+                          f"({nb} bone{'s' if nb != 1 else ''})"
+                          + (f" and {n_an} animation{'s' if n_an != 1 else ''}" if n_an else "")
+                          + f" {'are' if n_an else 'is'} not kept)")
+        if kept_bones:
+            self.note(_rig_note(kept_bones, len(kept_clips), lost))
+        props = _riders(self.doc, kept_skins)
+        if props:                                           # (each comes in as an object of its own, at rest)
+            shown = [_rider_name(self.doc, n) for n in props[:3]]
+            shown += [f"{len(props) - 3} more"] if len(props) > 3 else []
+            shown = shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " and " + shown[-1]
+            one = len(props) == 1
+            self.note(f"{shown} {'hangs' if one else 'hang'} on its bones: {'it comes' if one else 'they come'} in on "
+                      f"{'its' if one else 'their'} own, at rest (the skeleton's animations do not move "
+                      f"{'it' if one else 'them'})")
+
+    def _rig_blob(self, group: List[int], keep: set, stem: str) -> Tuple[Optional[bytes], bytes, List[int]]:
+        """rig_blobs' fragment for one skeleton: (JSON bytes or None when it cannot be made, binary, the file's
+        animations it keeps, by index)."""
+        nodes = self.doc.get("nodes", [])
+        skins = self.doc.get("skins") or []
+        order = [i for i in _imported_nodes(self.doc) if i in keep]
+        idx = {i: k for k, i in enumerate(order)}
+        parts: List[bytes] = []
+        accs: List[Dict[str, Any]] = []
+        size = [0]
+        made: Dict[Any, int] = {}
+
+        def put(key: Any, arr: np.ndarray, typ: str, minmax: bool = False) -> int:
+            if key in made:
+                return made[key]
+            a = np.ascontiguousarray(np.asarray(arr, dtype=np.float32).reshape(-1))
+            entry: Dict[str, Any] = {"offset": size[0], "count": int(a.size // NCOMP[typ]), "type": typ}
+            if minmax and a.size:
+                entry["min"], entry["max"] = [float(a.min())], [float(a.max())]
+            parts.append(a.tobytes())
+            size[0] += a.nbytes
+            accs.append(entry)
+            made[key] = len(accs) - 1
+            return made[key]
+
+        out_nodes = []
+        for i in order:
+            nd = nodes[i]
+            item: Dict[str, Any] = {}
+            if isinstance(nd.get("name"), str):
+                item["name"] = nd["name"]
+            for k, n in (("matrix", 16), ("translation", 3), ("rotation", 4), ("scale", 3)):
+                v = nd.get(k)
+                if isinstance(v, list) and len(v) == n and all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                                                                and math.isfinite(x) for x in v):
+                    item[k] = [float(x) for x in v]
+            if isinstance(nd.get("extras"), dict) and _small_json(nd["extras"]) is not None:
+                item["extras"] = nd["extras"]
+            ch = nd.get("children") if isinstance(nd.get("children"), list) else []
+            ch = [idx[c] for c in ch if c in idx and c != i]
+            if ch:
+                item["children"] = ch
+            out_nodes.append(item)
+        has_parent = {c for it in out_nodes for c in it.get("children", [])}
+        roots = [k for k in range(len(order)) if k not in has_parent]
+        out_skins = []
+        for s in group:
+            sk = skins[s]
+            joints = sk["joints"]
+            if "inverseBindMatrices" in sk:
+                try:
+                    ib = np.asarray(self.accessor(sk["inverseBindMatrices"]), dtype=np.float64).reshape(-1, 16)
+                except (C3DError, KeyError, IndexError, TypeError, ValueError):
+                    return None, b"", []
+            else:
+                ib = np.tile(np.eye(4).reshape(1, 16), (len(joints), 1))
+            if len(ib) != len(joints) or not np.isfinite(ib).all():
+                return None, b"", []
+            item = {"joints": [idx[j] for j in joints], "ibm": put(("ibm", s), ib, "MAT4")}
+            if isinstance(sk.get("skeleton"), int) and sk["skeleton"] in idx:
+                item["skeleton"] = idx[sk["skeleton"]]
+            if isinstance(sk.get("name"), str):
+                item["name"] = sk["name"]
+            out_skins.append(item)
+        clips, srcs = [], []
+        anims = self.doc.get("animations") if isinstance(self.doc.get("animations"), list) else []
+        for ai, an in enumerate(anims):
+            if not isinstance(an, dict) or not isinstance(an.get("channels"), list):
+                continue
+            samplers = an.get("samplers") if isinstance(an.get("samplers"), list) else []
+            out_s: List[Dict[str, Any]] = []
+            s_of: Dict[Tuple[int, int], int] = {}
+            out_c = []
+            for ch in an["channels"]:
+                tg = ch.get("target") if isinstance(ch, dict) else None
+                if not isinstance(tg, dict) or tg.get("node") not in idx or \
+                        tg.get("path") not in ("translation", "rotation", "scale"):
+                    continue
+                si = ch.get("sampler")
+                nc = 4 if tg["path"] == "rotation" else 3
+                if (si, nc) not in s_of:
+                    try:
+                        smp = samplers[si]
+                        interp = smp.get("interpolation", "LINEAR")
+                        tin = np.asarray(self.accessor(smp["input"]), dtype=np.float64).reshape(-1)
+                        tout = np.asarray(self.accessor(smp["output"]), dtype=np.float64).reshape(-1)
+                    except (C3DError, KeyError, IndexError, TypeError, ValueError, AttributeError):
+                        self.note("a damaged animation channel was skipped")
+                        continue
+                    want = len(tin) * nc * (3 if interp == "CUBICSPLINE" else 1)
+                    if interp not in ("LINEAR", "STEP", "CUBICSPLINE") or not len(tin) or tout.size != want or \
+                            not (np.isfinite(tin).all() and np.isfinite(tout).all()):
+                        self.note("a damaged animation channel was skipped")
+                        continue
+                    s_of[(si, nc)] = len(out_s)
+                    out_s.append({"input": put(("in", smp["input"]), tin, "SCALAR", minmax=True),
+                                  "output": put(("out", smp["output"], nc), tout, "VEC4" if nc == 4 else "VEC3"),
+                                  "interpolation": interp})
+                out_c.append({"sampler": s_of[(si, nc)], "target": {"node": idx[tg["node"]], "path": tg["path"]}})
+            if out_c:
+                clip: Dict[str, Any] = {"samplers": out_s, "channels": out_c}
+                if isinstance(an.get("name"), str) and an["name"]:
+                    clip["name"] = an["name"]
+                clips.append(clip)
+                srcs.append(ai)
+        blob = {"version": 1, "source": self.base, "nodes": out_nodes, "roots": roots, "skins": out_skins,
+                "animations": clips, "accessors": accs}
+        try:
+            js = json.dumps(blob, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError):
+            return None, b"", []
+        return js, b"".join(parts), srcs
+    # ---- names from the file
+    def file_name(self, raw: Any) -> Optional[str]:
+        """A node's own name as the writer gives it back; None for no name (or one over MAX_FILE_NAME characters).
+        Chimera3D's older files (and the Mixxer profile's one node) put 'C3D_' before every node name: it is dropped
+        again, except before a name Mixxer reserves, which our names never were after it ('C3D_CAM_hero' is a
+        camera's own name). The files we write now say their names are as they are (asset.extras.c3d.names,
+        NAMES_AS_IS): there a C3D_ belongs to the name (another tool's C3D_cat stays C3D_cat on every save)."""
+        if not isinstance(raw, str) or not raw.strip() or len(raw) > MAX_FILE_NAME:
+            return None
+        asset = self.doc.get("asset") if isinstance(self.doc.get("asset"), dict) else {}
+        c3 = asset["extras"].get("c3d") if isinstance(asset.get("extras"), dict) else None
+        as_is = isinstance(c3, dict) and c3.get("names") == NAMES_AS_IS
+        ours = str(asset.get("generator") or "").startswith("Chimera3D") and not as_is
+        if ours and raw.startswith("C3D_") and len(raw) > 4 and not cv.is_reserved(raw[4:]):
+            raw = raw[4:]
+        return raw
+
+    def _keep_file_name(self, o: Obj, ni: int) -> None:
+        """The first object built from node ni keeps the node's own name in o.meta['name_in_file'] (io.load_file drops
+        it where the scene's name is the same): written back by cv.export_names, so a game finds its parts by the
+        names they had ('Wheel FL', not Wheel_FL; 'asset' after crate.glb opened as crate)."""
+        if ni in self._named:
+            return
+        self._named.add(ni)
+        raw = self.file_name(self.doc["nodes"][ni].get("name"))
+        if raw is not None:
+            o.meta["name_in_file"] = raw
+
     # ---- everything
     def build(self, name: Optional[str]) -> Scene:
         world, order, parent = self.world_matrices()
@@ -1075,6 +1533,7 @@ class _Reader:
         stem = os.path.splitext(self.base)[0]
         cam_nodes: Dict[int, Obj] = {}
         skinned_nodes = 0
+        skinned: List[Tuple[int, Obj]] = []          # (node, object) of every skinned mesh: rig_blobs below
         for ni in order:
             node = nodes[ni]
             nname = node.get("name") or ""
@@ -1090,21 +1549,25 @@ class _Reader:
                 skinned_nodes += skin is not None
                 for o in self.build_mesh(node["mesh"], wm, skin, oname):
                     if skin is not None:
-                        # what this file had that Chimera3D does not keep (shown by info and the agent's scene
-                        # summary, so a model knows the skeleton is gone rather than looking for it)
+                        # what this file had (a static mesh keeps these counts: info and the agent's scene summary say
+                        # the skeleton is gone; rig_blobs gives a mesh whose skeleton it keeps the rest)
                         o.meta["rig"] = {"bones": int(len(skin)), "animations": lost_animations(self.doc)}
+                        skinned.append((ni, o))
+                    self._keep_file_name(o, ni)
                     self.sc.add(o)
                 if "EXT_mesh_gpu_instancing" in (node.get("extensions") or {}):
                     self.note("GPU instances (EXT_mesh_gpu_instancing) imported once")
             if "camera" in node:
                 o = self.build_camera(int(node["camera"]), wm, cv.safe_name(nname or "camera", "camera"))
                 if o is not None:
+                    self._keep_file_name(o, ni)
                     self.sc.add(o)
                     cam_nodes[ni] = o
             lp = (node.get("extensions") or {}).get("KHR_lights_punctual")
             if lp is not None and "light" in lp:
                 o = self.build_light(int(lp["light"]), wm, cv.safe_name(nname or "light", "light"))
                 if o is not None:
+                    self._keep_file_name(o, ni)
                     self.sc.add(o)
         self.anim_end = 0
         self.camera_anims(cam_nodes, world, parent)
@@ -1114,12 +1577,7 @@ class _Reader:
                for m in self.doc.get("meshes", [])):
             self.note("morph targets ignored (base shape kept)")
         if skinned_nodes:
-            bones = max((int(o.meta["rig"]["bones"]) for o in self.sc.objects.values()
-                         if isinstance(o.meta, dict) and "rig" in o.meta), default=0)
-            n_an = lost_animations(self.doc)                 # (camera moves are kept: not among what is lost)
-            self.note(f"a rigged file: its skeleton ({bones} bone{'s' if bones != 1 else ''})"
-                      + (f" and {n_an} animation{'s' if n_an != 1 else ''}" if n_an else "")
-                      + f" {'are' if n_an else 'is'} not kept (Chimera3D keeps the mesh, in its rest pose)")
+            self.rig_blobs(skinned, world, parent)
         elif self.doc.get("animations") and not any(o.kind == "camera" and o.data.anim is not None
                                                     for o in self.sc.objects.values()):
             self.note("object animations ignored (first frame kept)")
@@ -1197,10 +1655,15 @@ class _Builder:
         self.doc: Dict[str, Any] = {"asset": {"version": "2.0", "generator": f"Chimera3D {__version__}"},
                                     "scene": 0, "scenes": [{"nodes": []}], "nodes": []}
         self.used: List[str] = []
+        self.required: List[str] = []
 
-    def use(self, ext: str) -> None:
+    def use(self, ext: str, required: bool = False) -> None:
+        """An extension the file uses; required=True also lists it in extensionsRequired (the file cannot be read
+        without it, e.g. a WebP texture with no fallback image)."""
         if ext not in self.used:
             self.used.append(ext)
+        if required and ext not in self.required:
+            self.required.append(ext)
 
     def _list(self, key: str) -> list:
         return self.doc.setdefault(key, [])
@@ -1247,6 +1710,8 @@ class _Builder:
             self.doc["buffers"] = [{"byteLength": len(self.bin)}]
         if self.used:
             self.doc["extensionsUsed"] = list(self.used)
+        if self.required:
+            self.doc["extensionsRequired"] = list(self.required)
         return self.doc, bytes(self.bin)
 
 
@@ -1330,8 +1795,11 @@ class _Writer:
         self.khr_splats, self.profile = khr_splats, profile
         self.b = _Builder()
         self._mat: Dict[str, int] = {}
-        self._tex: Dict[str, int] = {}
+        self._tex: Dict[str, Optional[int]] = {}             # (None: left out, noted once)
         self._anim: Optional[Dict[str, Any]] = None          # the one glTF animation all camera moves share
+        self._rig_clips: Dict[Tuple[str, int], Tuple[Any, List[int]]] = {}   # (rig, clip) -> (rig, copies' 1st nodes)
+        self._rig_accs: Dict[Tuple[str, int], int] = {}      # (rig, its accessor) -> the file's accessor
+        self.names: Dict[str, str] = {}                      # object -> node name (build_gltf: cv.export_names)
         self.info: Dict[str, Any] = {"verts": 0, "tris": 0, "points": 0, "splats": 0, "cameras": 0,
                                      "lights": 0, "objects": 0, "notes": []}
 
@@ -1340,23 +1808,150 @@ class _Writer:
         self.b.doc["scenes"][0]["nodes"].append(ni)
         return ni
 
+    def _obj_name(self, o: Obj) -> str:
+        """The name o's node (and its mesh, camera or light) gets: build_gltf's names map (the name it had in its
+        file, cv.export_names), else its own name (cv.export_name). A skinned mesh's node is named so too, and a
+        skeleton root this writer adds takes that name + '_rig'."""
+        return self.names.get(o.name) or cv.export_name(o.name)
+
+    # ---- skeletons (chimera3d/rig.py)
+    def rig_groups(self, items: List[Tuple[Obj, Mesh]]) -> set:
+        """Writes the meshes whose skeleton is kept (rig.plan), each copy of a skeleton with its nodes, skins and
+        meshes (their clips wait for flush_rigs). -> ids of the objects written so; the rest take the static path
+        (a group that cannot keep its skeleton too, with a note)."""
+        from .. import rig as RG
+        done: set = set()
+        for grp in RG.plan(self.sc, [o for o, _ in items]):
+            if grp.why:
+                self.info.setdefault("rig_notes", []).append(RG.static_note(grp))
+                continue
+            self._write_rig(grp, RG)
+            done.update(id(o) for o in grp.objs)
+        return done
+
+    def _write_rig(self, grp: Any, RG: Any) -> None:
+        rg, R = grp.rig, grp.R
+        nodes = self.b.doc["nodes"]
+        base = len(nodes)
+        for nd in rg.nodes:                           # the skeleton as its file had it (names verbatim)
+            item = {k: v for k, v in nd.items()
+                    if k in ("name", "matrix", "translation", "rotation", "scale", "extras")}
+            if nd.get("children"):
+                item["children"] = [base + c for c in nd["children"]]
+            self.b.add("nodes", item)
+        fold = rg.foldable_root()
+        put = RG.trs_of(R @ RG.node_matrix(rg.nodes[fold])) if fold is not None else None
+        if put is not None:                           # the transform on the skeleton's own root ('Armature')
+            node = nodes[base + fold]
+            node.pop("matrix", None)
+            node["translation"], node["rotation"], node["scale"] = put
+            self.b.doc["scenes"][0]["nodes"].append(base + fold)
+        elif np.allclose(R, np.eye(4), atol=1e-12):
+            self.b.doc["scenes"][0]["nodes"].extend(base + r for r in rg.roots)
+        else:
+            t, q, s = RG.trs_of(R)
+            self.node({"name": self._obj_name(grp.objs[0]) + "_rig", "translation": t, "rotation": q, "scale": s,
+                       "children": [base + r for r in rg.roots]})
+        skin_of = {}
+        for s in grp.skins:
+            sk = rg.skins[s]
+            item = {"joints": [base + j for j in sk["joints"]], "inverseBindMatrices": self._rig_acc(grp.key, rg,
+                                                                                                    sk["ibm"])}
+            if "skeleton" in sk:
+                item["skeleton"] = base + sk["skeleton"]
+            if sk.get("name"):
+                item["name"] = sk["name"]
+            skin_of[s] = self.b.add("skins", item)
+        flat = 0
+        for o in grp.objs:
+            s = int(self.sc.rig_of(o).get("skin", 0))
+            tmp, n_flat = RG.bind_mesh(self.sc, o, rg, R, s)
+            flat += n_flat
+            n_meshes = len(self.b.doc.get("meshes", []))
+            self.mesh_node(o, tmp, name=self._obj_name(o))
+            if len(self.b.doc.get("meshes", [])) == n_meshes:
+                continue
+            j, w = RG.pack(o.data.joints, o.data.weights, len(rg.skins[s]["joints"]))
+            ja = self.b.accessor(j, UBYTE if j.dtype == np.uint8 else USHORT, "VEC4", target=ARRAY_BUFFER)
+            wa = self.b.accessor(w, FLOAT, "VEC4", target=ARRAY_BUFFER)
+            for p in self.b.doc["meshes"][-1]["primitives"]:
+                p["attributes"]["JOINTS_0"], p["attributes"]["WEIGHTS_0"] = ja, wa
+            nodes[-1]["skin"] = skin_of[s]
+        if flat:
+            self.info.setdefault("rig_notes", []).append(
+                f"{flat:,} vertices of {grp.objs[0].name} sit on bones of no size: written where they stand")
+        for ai in range(len(rg.animations)):
+            self._rig_clips.setdefault((grp.key, ai), (rg, []))[1].append(base)
+        self.info["skeletons"] = self.info.get("skeletons", 0) + 1
+        self.info["bones"] = max([self.info.get("bones", 0)] + [len(rg.skins[s]["joints"]) for s in grp.skins])
+        self.info.setdefault("skeleton_bones", []).append(max(len(rg.skins[s]["joints"]) for s in grp.skins))
+
+    def _rig_acc(self, key: str, rg: Any, ai: int) -> int:
+        """A kept skeleton's accessor in this file (written once: its copies and clips share it)."""
+        if (key, ai) not in self._rig_accs:
+            a = rg.accessors[ai]
+            acc: Dict[str, Any] = {"bufferView": self.b.view(rg.data(ai)), "componentType": FLOAT,
+                                   "count": int(a["count"]), "type": a["type"]}
+            if a["type"] == "SCALAR" and a["count"]:          # (an animation's times: glTF wants their range)
+                v = rg.array(ai)
+                acc["min"], acc["max"] = [float(v.min())], [float(v.max())]
+            self._rig_accs[(key, ai)] = self.b.add("accessors", acc)
+        return self._rig_accs[(key, ai)]
+
+    def flush_rigs(self) -> None:
+        """The kept skeletons' clips, after the cameras' move (Blender plays only a file's first animation): one glTF
+        animation per clip, moving every copy of its skeleton (and the copies of that clip in other rigs the reader
+        split one animation into: rig.clip_sets)."""
+        from .. import rig as RG
+        sets = RG.clip_sets([(key, rg, ai) for (key, ai), (rg, _) in self._rig_clips.items()])
+        for members in sets:
+            key, rg, ai = members[0]
+            an = rg.animations[ai]
+            item: Dict[str, Any] = {
+                "samplers": [{"input": self._rig_acc(key, rg, s["input"]),
+                              "output": self._rig_acc(key, rg, s["output"]),
+                              "interpolation": s.get("interpolation", "LINEAR")} for s in an["samplers"]],
+                "channels": [{"sampler": c["sampler"], "target": {"node": b + c["target"]["node"],
+                                                                  "path": c["target"]["path"]}}
+                             for k, r, i in members for b in self._rig_clips[(k, i)][1]
+                             for c in r.animations[i]["channels"]]}
+            if an.get("name"):
+                item["name"] = an["name"]
+            self.b.add("animations", item)
+        self.info["clips"] = self.info.get("clips", 0) + len(sets)
+        self._rig_clips = {}
+
     # ---- materials
     def texture(self, key: str) -> Optional[int]:
+        """The glTF texture of scene image `key`, written with its own bytes (Scene.images are never edited in place,
+        so they are the file's own): PNG and JPEG as core images, WebP through EXT_texture_webp (required: no
+        fallback image is written). The bytes decide the type, not the mime the scene says. Any other type (GIF, BMP
+        from an OBJ or a .c3d) is written as PNG, and an image nothing can read is left out, each with a note (once:
+        an image several materials share is one texture). None when it is left out."""
         if key in self._tex:
             return self._tex[key]
-        blob, mime = self.sc.images[key]
-        if mime not in ("image/png", "image/jpeg"):
-            from .obj import _to_png
+        from .obj import _sniff_mime, _to_png
+        blob = self.sc.images[key][0]
+        mime = _sniff_mime(blob)
+        if mime is None:
             blob = _to_png(blob)
             if blob is None:
+                self.info["notes"].append(f"texture {key} could not be read: left out")
+                self._tex[key] = None
                 return None
             mime = "image/png"
+            self.info["notes"].append(f"texture {key} written as PNG")
         vi = self.b.view(blob)
         ii = self.b.add("images", {"bufferView": vi, "mimeType": mime, "name": cv.safe_name(key, "texture")})
         if "samplers" not in self.b.doc:
             self.b.add("samplers", {"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497})
-        ti = self.b.add("textures", {"source": ii, "sampler": 0})
+        if mime == "image/webp":
+            ti = self.b.add("textures", {"sampler": 0, "extensions": {"EXT_texture_webp": {"source": ii}}})
+            self.b.use("EXT_texture_webp", required=True)
+        else:
+            ti = self.b.add("textures", {"source": ii, "sampler": 0})
         self._tex[key] = ti
+        self.info["textures"] = sum(1 for t in self._tex.values() if t is not None)
         return ti
 
     def material(self, name: str) -> int:
@@ -1505,7 +2100,7 @@ class _Writer:
             self.info["index_type"] = "uint16" if ct == USHORT else "uint32"
             self.info["meshes"] = self.info.get("meshes", 0) + 1
         self.info["verts"] += m.n_verts
-        nm = name or cv.node_name(o.name)
+        nm = name or self._obj_name(o)
         mi = self.b.add("meshes", {"name": nm, "primitives": prims})
         self.node({"name": nm, "mesh": mi})
         self.info["objects"] += 1
@@ -1527,7 +2122,7 @@ class _Writer:
             # per-point radii (world: the points are baked) in an application attribute (glTF: '_' prefix)
             from .ply import point_radii
             attrs[RADIUS] = self.b.accessor(point_radii(p), FLOAT, "SCALAR", target=ARRAY_BUFFER)
-        nm = cv.node_name(o.name)
+        nm = self._obj_name(o)
         mi = self.b.add("meshes", {"name": nm, "primitives": [{"attributes": attrs, "mode": 0}],
                                    "extras": {"c3d": {"kind": "points", "point_size": _fin(p.point_size, 0.01)}}})
         self.node({"name": nm, "mesh": mi})
@@ -1564,7 +2159,7 @@ class _Writer:
                     k0 += cnt
             prim["extensions"] = {GS: {"kernel": "ellipse", "colorSpace": "srgb_rec709_display"}}
             self.b.use(GS)
-        nm = cv.node_name(o.name)
+        nm = self._obj_name(o)
         mi = self.b.add("meshes", {"name": nm, "primitives": [prim], "extras": {"c3d": {"kind": "splats"}}})
         self.node({"name": nm, "mesh": mi})
         self.info["splats"] += s.n_splats
@@ -1587,12 +2182,12 @@ class _Writer:
         lens, sensor = _lens(c.lens_mm), _lens(c.sensor_mm, 36.0)
         znear = max(_fin(c.clip_start, 0.05), 1e-4)
         zfar = max(_fin(c.clip_end, 500.0), znear + 1e-3)
-        cam = {"type": "perspective", "name": cv.safe_name(o.name, "camera"),
+        cam = {"type": "perspective", "name": self._obj_name(o),
                "perspective": {"yfov": yfov_from_lens(lens, aspect, sensor), "aspectRatio": aspect,
                                "znear": znear, "zfar": zfar},
                "extras": {"c3d": {"lens_mm": lens, "sensor_mm": sensor}}}
         ci = self.b.add("cameras", cam)
-        ni = self.node({"name": cv.node_name(o.name), "camera": ci, "translation": t, "rotation": q})
+        ni = self.node({"name": self._obj_name(o), "camera": ci, "translation": t, "rotation": q})
         self.info["cameras"] += 1
         if c.anim is not None and c.anim.n_frames > 0:
             self.camera_anim(o, ni, ci, aspect)
@@ -1636,7 +2231,7 @@ class _Writer:
         # animation of a file (the others become muted NLA tracks), so a second moving camera stood still
         an = self._anim
         if an is None:
-            an = self._anim = {"name": cv.safe_name(o.name, "camera"), "samplers": [], "channels": [],
+            an = self._anim = {"name": self._obj_name(o), "samplers": [], "channels": [],
                                "extras": {"c3d": {"fps": fps, "frame_start": f0, "cameras": []}}}
             self.b.add("animations", an)
         else:
@@ -1660,13 +2255,13 @@ class _Writer:
         mine = {"preset": a.preset, "params": json.loads(json.dumps(a.params, default=_jsonable))}
         if not c3["cameras"]:
             c3.update(mine)                    # (one camera: the file reads as it always did)
-        c3["cameras"].append(dict(node=ni, name=cv.node_name(o.name), **mine))
+        c3["cameras"].append(dict(node=ni, name=self._obj_name(o), **mine))
         self.info["anim_keys"] = self.info.get("anim_keys", 0) + int(len(times))
 
     def light_node(self, o: Obj) -> None:
         lt: Light = o.data
         col = [min(max(_fin(x, 1.0), 0.0), 1.0) for x in (list(lt.color) + [1.0] * 3)[:3]]
-        item: Dict[str, Any] = {"name": cv.safe_name(o.name, "light"), "color": col}
+        item: Dict[str, Any] = {"name": self._obj_name(o), "color": col}
         p = max(_fin(lt.power, 0.0), 0.0)
         angle, blend_in = _fin(lt.spot_angle, 45.0), _fin(lt.spot_blend, 0.15)
         if lt.kind == "sun":
@@ -1688,7 +2283,7 @@ class _Writer:
         lights.append(item)
         self.b.use("KHR_lights_punctual")
         t, q = self._pose(o)
-        self.node({"name": cv.node_name(o.name), "translation": t, "rotation": q,
+        self.node({"name": self._obj_name(o), "translation": t, "rotation": q,
                    "extensions": {"KHR_lights_punctual": {"light": len(lights) - 1}}})
         self.info["lights"] += 1
 
@@ -1716,8 +2311,12 @@ def build_gltf(scene: Scene, objs: List[Obj], target: str = "blender", normals: 
         for o, m in g["mesh"]:
             w.mesh_node(o, m, name=nm, force_material=mi)
     else:
+        w.names = _node_names(g)
+        w.b.doc["asset"]["extras"] = {"c3d": {"names": NAMES_AS_IS}}    # (read back as they are: _Reader.file_name)
+        rigged = w.rig_groups(g["mesh"])              # (meshes with a kept skeleton: written with it, rig.py)
         for o, m in g["mesh"]:
-            w.mesh_node(o, m)
+            if id(o) not in rigged:
+                w.mesh_node(o, m)
         for o, p in g["points"]:
             w.points_node(o, p)
         for o, s in g["splats"]:
@@ -1728,8 +2327,26 @@ def build_gltf(scene: Scene, objs: List[Obj], target: str = "blender", normals: 
             w.camera_node(o, aspect)
         for o in g["light"]:
             w.light_node(o)
+        w.flush_rigs()
     doc, binc = w.b.finish()
+    renamed = _renamed(w)
+    if renamed:
+        w.info["names"] = renamed
     return doc, binc, w.info
+
+
+def _node_names(g: Dict[str, list]) -> Dict[str, str]:
+    """cv.export_names for the objects one file gets (cv.gather's groups: (obj, data) pairs, cameras, lights)."""
+    return cv.export_names([x[0] if isinstance(x, tuple) else x
+                            for k in ("mesh", "points", "splats", "camera", "light") for x in g[k]])
+
+
+def _renamed(w: _Writer) -> Dict[str, str]:
+    """{object: its node's name} for the written nodes not called what their object is (a name from its file, or
+    'c3d_' before a name Mixxer reserves): info['names'], export's data['names']."""
+    written = {n.get("name") for n in w.b.doc.get("nodes", [])
+               if isinstance(n, dict) and isinstance(n.get("name"), str)}       # (a hand-edited list: never a name)
+    return {k: v for k, v in w.names.items() if v != k and v in written}
 
 
 def write_glb(scene: Scene, objs: List[Obj], stem: str, target: str = "blender", normals: Optional[bool] = None,

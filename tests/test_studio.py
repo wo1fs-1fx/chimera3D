@@ -188,9 +188,11 @@ def make_models(folder: Path) -> SimpleNamespace:
     return m
 
 
-def rigged_model(path: Path, animations: int = 2, skins_key: str = '"skins"') -> Path:
-    """A one-triangle mesh skinned to a 3-bone skeleton, with `animations` clips: a .glb, or a .gltf with its buffer
-    inside (by path). skins_key: how the JSON spells the key (an escape in it still names skins)."""
+def rigged_model(path: Path, animations: int = 2, skins_key: str = '"skins"',
+                 bones=("hips", "spine", "head")) -> Path:
+    """A one-triangle mesh skinned to a 3-bone skeleton (bones: its joints' names; other names make another
+    skeleton), with `animations` clips: a .glb, or a .gltf with its buffer inside (by path). skins_key: how the JSON
+    spells the key (an escape in it still names skins)."""
     from chimera3d.io import gltf as G
     blob = bytearray()
     doc = {"asset": {"version": "2.0"}, "bufferViews": [], "accessors": [], "scenes": [{"nodes": [0, 1, 2, 3]}],
@@ -211,8 +213,8 @@ def rigged_model(path: Path, animations: int = 2, skins_key: str = '"skins"') ->
              "JOINTS_0": acc(np.zeros((3, 4), np.uint8), 5121, "VEC4"), "WEIGHTS_0": acc(w, 5126, "VEC4")}
     ib = acc(np.tile(np.eye(4, dtype=np.float32).reshape(1, 16), (3, 1)), 5126, "MAT4")
     doc["meshes"] = [{"name": "body", "primitives": [{"attributes": attrs}]}]
-    doc["nodes"] = [{"name": "hips"}, {"name": "spine", "translation": [0, 1, 0]},
-                    {"name": "head", "translation": [0, 2, 0]}, {"name": "body", "mesh": 0, "skin": 0}]
+    doc["nodes"] = [{"name": bones[0]}, {"name": bones[1], "translation": [0, 1, 0]},
+                    {"name": bones[2], "translation": [0, 2, 0]}, {"name": "body", "mesh": 0, "skin": 0}]
     doc["skins"] = [{"joints": [0, 1, 2], "inverseBindMatrices": ib}]
     if animations:
         t = acc(np.array([0.0, 1.0], np.float32), 5126, "SCALAR")
@@ -232,7 +234,7 @@ def rigged_model(path: Path, animations: int = 2, skins_key: str = '"skins"') ->
 
 
 def gltf_skins(path: Path) -> int:
-    """How many skins a .glb on disk holds (0 after Chimera3D wrote it: it keeps meshes only)."""
+    """How many skins a .glb on disk holds (0 when Chimera3D wrote a static mesh there)."""
     data = path.read_bytes()
     n = struct.unpack_from("<I", data, 12)[0]
     return len(json.loads(data[20:20 + n]).get("skins") or [])
@@ -621,6 +623,25 @@ def test_the_page_and_everything_it_loads_is_served(api):
             for url in re.findall(r"""url\(\s*["']?([^"')]+)""", src):
                 if not re.match(r"^(?:[a-z]+:|#)", url, flags=re.I):
                     todo.append(os.path.normpath(base + "/" + url))
+
+
+def test_the_cut_panel_cuts_where_its_plane_is_shown(tmp_path):
+    """The Cut panel's line ends in --force: a typed 'cut <obj> z <small value>' on a model under the floor is refused
+    as 'meant from its bottom', and a plane on a slab's top moves just over it; a plane a person placed in the view is
+    where it cuts."""
+    src = (Path(S.STATIC) / "app.js").read_text(encoding="utf-8")
+    line = next(ln for ln in src.splitlines() if ln.strip().startswith("cut: (n, axis, value, keep, cap) =>"))
+    assert line.rstrip().endswith("${cap ? ' --cap' : ''} --force`,"), line
+    sc = Scene()
+    sc.add(Obj("box", "mesh", Mesh(positions=[[x, y, z] for x in (-.5, .5) for y in (-.5, .5) for z in (-.5, .5)],
+                                   faces=[[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7],
+                                          [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])))
+    path = str(tmp_path / "s.c3d")
+    sc.save(path)
+    ok, res = run_lines(["cut box z 0.03 above"], path)                  # typed: refused (it reads as 'from its bottom')
+    assert not ok and "not cut" in res[-1]["message"]
+    ok, res = run_lines(["cut box z 0.03 above --force"], path)          # as the panel writes it: cut where it is shown
+    assert ok and "kept above, the top 47% of it" in res[-1]["message"], res[-1]["message"]
 
 
 def test_a_nul_byte_in_the_path_gets_an_answer(api):
@@ -1311,12 +1332,110 @@ def test_a_mixxer_file_stays_a_mixxer_export(api, env):
     res = api.call("/api/save")
     assert res["ok"], res["message"]
     assert res["path"] == str(m.mixxer) and "for mixxer" in res["message"]
+    assert api.state()["history"][-1]["lines"] == [f"export {D.quote(m.mixxer)} --target mixxer --format glb"]
     assert sorted(os.listdir(m.folder)) == before, "written in place: no thing__mesh__mesh.glb"
     sc = load_file(str(m.mixxer))
     (saved,) = sc.objects.values()                                          # Mixxer takes one mesh
     assert saved.kind == "mesh" and saved.data.n_verts <= 65535
     lo, hi = sc.bounds()
     assert np.allclose(np.asarray(hi) - np.asarray(lo), size * 2, rtol=0.02)
+
+
+def crate_model(path: Path) -> bytes:
+    """A prop as Chimera's shelf has them (Blender's exporter, images as WebP): node, mesh and material 'asset', a
+    textured quad whose picture is a WebP through EXT_texture_webp, required. -> the WebP's bytes."""
+    import io
+    from PIL import Image, features
+    from chimera3d.io import gltf as G
+    if not features.check("webp"):
+        pytest.skip("this Pillow cannot write WebP")
+    px = np.random.default_rng(0).integers(0, 255, (96, 96, 3), dtype=np.uint8)       # (a PNG of it is ~27 KB)
+    buf = io.BytesIO()
+    Image.fromarray(px, "RGB").save(buf, format="WEBP", quality=80)
+    webp = buf.getvalue()
+    blobs = [np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], np.float32).tobytes(),
+             np.array([[0, 1], [1, 1], [1, 0], [0, 0]], np.float32).tobytes(),
+             np.array([0, 1, 2, 0, 2, 3], np.uint16).tobytes(), webp]
+    views, binc = [], b""
+    for b in blobs:
+        views.append({"buffer": 0, "byteOffset": len(binc), "byteLength": len(b)})
+        binc += b + b"\0" * (-len(b) % 4)
+    doc = {"asset": {"version": "2.0", "generator": "Khronos glTF Blender I/O v5.2.40"}, "scene": 0,
+           "scenes": [{"nodes": [0]}], "nodes": [{"name": "asset", "mesh": 0}],
+           "meshes": [{"name": "asset", "primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2,
+                                                         "material": 0}]}],
+           "accessors": [{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+                         {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2"},
+                         {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"}],
+           "bufferViews": views, "buffers": [{"byteLength": len(binc)}],
+           "materials": [{"name": "asset", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+           "textures": [{"sampler": 0, "extensions": {"EXT_texture_webp": {"source": 0}}}], "samplers": [{}],
+           "images": [{"bufferView": 3, "mimeType": "image/webp"}],
+           "extensionsUsed": ["EXT_texture_webp"], "extensionsRequired": ["EXT_texture_webp"]}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(G.glb_bytes(doc, binc))
+    return webp
+
+
+def test_a_chimera_prop_saves_back_as_it_came(api, env):
+    """Studio findings: Chimera's props are called 'asset' and carry a WebP picture. The model document's object takes
+    the file's name (crate; the state still says what the file calls it), a line that calls it asset still finds it,
+    and Save writes it back as it came: node 'asset', the same WebP bytes (EXT_texture_webp, required), about the
+    same size, and an answer that names no target."""
+    path = env.tmp / "models" / "crate.glb"
+    webp = crate_model(path)
+    size = path.stat().st_size
+    assert api.call("/api/open", {"path": str(path)})["ok"]
+    objs = api.objects()
+    assert list(objs) == ["crate"] and objs["crate"]["name_in_file"] == "asset"
+    res = api.run("scale asset 2")
+    assert res["ok"] and "scale crate x2" in msgs(res), msgs(res)
+    res = api.call("/api/save")
+    assert res["ok"] and res["message"].startswith("exported crate: glb") and "1 texture" in res["message"], res
+    assert "for blender" not in res["message"]
+    assert api.state()["history"][-1]["lines"] == [f"export {D.quote(path)} --format glb"]
+    data = path.read_bytes()
+    n = struct.unpack_from("<I", data, 12)[0]
+    doc, binc = json.loads(data[20:20 + n]), data[28 + n:]
+    assert [x["name"] for x in doc["nodes"]] == ["asset"] and doc["extensionsRequired"] == ["EXT_texture_webp"]
+    bv = doc["bufferViews"][doc["images"][0]["bufferView"]]
+    assert binc[bv["byteOffset"]:bv["byteOffset"] + bv["byteLength"]] == webp
+    assert len(data) <= size + 1024
+    assert api.call("/api/open", {"path": str(path)})["ok"] and list(api.objects()) == ["crate"]   # (and again)
+    res = api.run("rename crate box")                                  # a typed name goes into the file from now on
+    assert res["ok"] and "files you export now call it box, not asset" in msgs(res), msgs(res)
+    assert "name_in_file" not in api.objects()["box"]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node to run the page's script")
+def test_an_embedding_pages_select_finds_names_as_command_lines_do():
+    """Review finding: a page's select took a part's name in its file before an object's own name in another case
+    ('asset' picked crate, while 'scale asset 2' changes Asset), and missed own names in another case. The page
+    (app.js namesFromParent) looks names up in Scene.get's order: checked against Scene.get itself."""
+    src = (Path(S.STATIC) / "app.js").read_text(encoding="utf-8")
+    m = re.search(r"\nfunction namesFromParent\(names\) \{\n.*?\n\}\n", src, flags=re.S)
+    assert m, "app.js has namesFromParent"
+    crate = {"name": "crate", "name_in_file": "asset"}
+    cases = [([{"name": "Asset"}, crate], "asset"), ([crate], "CRATE"), ([crate], "ASSET"), ([crate], "crate"),
+             ([crate, {"name": "crate2", "name_in_file": "asset"}], "asset"),
+             ([{"name": "rock"}, {"name": "Rock2", "name_in_file": "Rock"}], "Rock"),
+             ([{"name": "Rock"}, {"name": "rock"}], "ROCK"), ([crate, {"name": "rock"}], "nope")]
+    script = ("let S;\n" + m.group(0) + f"const CASES = {json.dumps(cases)};\n"
+              "process.stdout.write(JSON.stringify(CASES.map(([objs, name]) => {\n"
+              "  S = { objects: new Map(objs.map((o) => [o.name, o])) };\n"
+              "  return namesFromParent([name])[0];\n})));\n")
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    tri = Mesh(np.eye(3), [[0, 1, 2]])
+    for (objs, name), got in zip(cases, json.loads(out.stdout)):
+        sc = Scene()
+        for o in objs:
+            sc.add(Obj(o["name"], "mesh", tri.copy(), meta={k: v for k, v in o.items() if k == "name_in_file"}))
+        try:
+            want = sc.get(name).name
+        except Exception:                                              # (no such object: the name as it came)
+            want = name
+        assert got == want, (objs, name)
 
 
 def test_open_errors_keep_the_document(api, env):
@@ -1889,22 +2008,42 @@ def test_chimera_results_keep_earlier_saves_and_recent_names_the_saved_file(stud
     assert api.call("/api/save", {"force": True})["ok"]
 
 
-def test_save_asks_before_writing_a_plain_mesh_over_a_rigged_file(studios, env):
-    # Chimera3D keeps meshes only: writing the file again loses its skeleton and animations for good (the Studio's
-    # Undo covers the scene, not the file), so Save asks first, even with no changes, and its Replace holds only for
-    # the file as the question saw it
+def test_save_writes_a_kept_skeleton_back_without_asking(studios, env):
+    # Chimera3D keeps a rigged model's skeleton and animations (rig.py): Save writes them back, so writing over the
+    # file loses nothing and nothing is asked, with or without changes
     model = rigged_model(env.tmp / "models" / "character.glb")
     api = studios()
     res = api.call("/api/open", {"path": str(model)})
-    assert res["ok"] and res["rig"] == {"bones": 3, "animations": 2}, res
-    assert "a skeleton (3 bones) and 2 animations" in res["message"] and "Save asks" in res["message"]
+    assert res["ok"] and res["rig"] == {"bones": 3, "animations": 2, "kept": {"bones": 3, "animations": 2}}, res
+    assert "with its skeleton (3 bones) and 2 animations" in res["message"] and "asks" not in res["message"]
+    res = api.call("/api/save")
+    assert res["ok"] and "conflict" not in res, res
+    assert gltf_skins(model) == 1
+    assert api.run("fit body 2")["ok"]
+    res = api.call("/api/save")
+    assert res["ok"] and "conflict" not in res, res
+    assert gltf_skins(model) == 1 and api.state()["doc"]["dirty"] is False
+    lo, hi = load_file(str(model)).bounds()
+    assert abs(float((hi - lo).max()) - 2.0) < 1e-5                    # (the size rides on the skeleton's root)
+
+
+def test_save_asks_before_writing_a_plain_mesh_over_a_rigged_file(studios, env):
+    # a skeleton the document no longer has (unrig made it static) is lost for good when the file is written (the
+    # Studio's Undo covers the scene, not the file), so Save asks first, and its Replace holds only for the file as
+    # the question saw it
+    model = rigged_model(env.tmp / "models" / "character.glb")
+    api = studios()
+    assert api.call("/api/open", {"path": str(model)})["ok"]
+    assert api.run("unrig body")["ok"]
     before = model.read_bytes()
     asked = api.call("/api/save")
-    assert asked["ok"] is False and asked["conflict"] == "rig" and asked["rig"] == {"bones": 3, "animations": 2}
-    assert asked["message"].startswith("character.glb has a skeleton (3 bones) and 2 animations"), asked["message"]
+    assert asked["ok"] is False and asked["conflict"] == "rig", asked
+    assert asked["rig"] == {"bones": 3, "animations": 2, "kept": None}
+    assert asked["message"].startswith("character.glb has a skeleton (3 bones) and 2 animations, which this version "
+                                       "does not have"), asked["message"]
     assert "plain mesh" in asked["message"] and asked["key"] == api.doc.key()
     assert asked["seen"] == D._seen_of(D._stamp(str(model))) and "again" not in asked
-    assert model.read_bytes() == before and api.state()["doc"]["dirty"] is False
+    assert model.read_bytes() == before and api.state()["doc"]["dirty"] is True
     res = api.call("/api/save", {"force": True})                         # (a force no question was behind)
     assert res["ok"] is False and res["conflict"] == "rig" and "again" not in res and model.read_bytes() == before
     res = api.call("/api/save", {"force": True, "seen": "1-2-3"})          # (not the file as it is now)
@@ -1918,6 +2057,63 @@ def test_save_asks_before_writing_a_plain_mesh_over_a_rigged_file(studios, env):
     assert api.state()["doc"]["dirty"] is False
 
 
+def test_save_asks_when_the_file_has_animations_chimera3d_does_not_keep(studios, env, tmp_path):
+    # a clip that moves morph targets is not kept (rig.py): writing the file loses it, so Save asks, and says the
+    # skeleton and the other animations stay
+    import rigkit
+    model = rigkit.rigged_glb(env.tmp / "models" / "hero.glb", morph=True)
+    api = studios()
+    res = api.call("/api/open", {"path": str(model)})
+    assert res["ok"] and res["rig"]["lost"] == 2 and res["rig"]["kept"] == {"bones": 3, "animations": 1}, res
+    assert "Chimera3D keeps 1 of them whole" in res["message"] and "Save asks" in res["message"]
+    asked = api.call("/api/save")
+    assert asked["ok"] is False and asked["conflict"] == "rig", asked
+    assert "it keeps the skeleton and 1 of the animations whole, and 2 lose what this version does not have" in \
+        asked["message"]
+    assert "plain mesh" not in asked["message"]
+    res = api.call("/api/save", {"force": True, "seen": asked["seen"]})
+    assert res["ok"] and gltf_skins(model) == 1
+
+
+def test_save_asks_before_it_drops_shape_keys_or_what_rides_the_bones(studios, env):
+    # Chimera3D keeps neither shape keys (morph targets) nor a mesh hung on a bone (it comes in still, at rest): a
+    # write keeps the skeleton and every animation, but those are lost for good, so Save asks first and says what
+    import rigkit
+    keys = rigkit.shape_keys_glb(env.tmp / "models" / "keys.glb")
+    api = studios()
+    res = api.call("/api/open", {"path": str(keys)})
+    assert res["ok"] and res["rig"] == {"bones": 3, "animations": 2, "morphs": 1,
+                                        "kept": {"bones": 3, "animations": 2}}, res
+    assert res["message"].endswith("It has a skeleton (3 bones) and 2 animations, and Chimera3D does not keep its "
+                                   "shape keys (morph targets): Save asks before it writes over the file"), \
+        res["message"]
+    asked = api.call("/api/save")
+    assert asked["ok"] is False and asked["conflict"] == "rig" and asked["rig"]["morphs"] == 1, asked
+    assert asked["message"].startswith("keys.glb has a skeleton (3 bones) and 2 animations; written over, it keeps "
+                                       "the skeleton and its animations, but its shape keys (morph targets) are lost "
+                                       "(Save As another name keeps keys.glb as it is)"), asked["message"]
+    assert "plain mesh" not in asked["message"] and gltf_skins(keys) == 1
+    res = api.call("/api/save", {"force": True, "seen": asked["seen"]})
+    assert res["ok"], res["message"]
+    doc, _ = rigkit.read(keys)
+    assert len(doc["skins"]) == 1 and not any(p.get("targets") for m in doc["meshes"] for p in m["primitives"])
+    res = api.call("/api/save")                                  # (nothing more to lose there now)
+    assert res["ok"] and "conflict" not in res, res
+    prop = rigkit.prop_glb(env.tmp / "models" / "prop.glb")
+    res = api.call("/api/open", {"path": str(prop)})
+    assert res["ok"] and res["rig"]["props"] == 1 and res["rig"]["prop_names"] == ["sword"], res
+    assert "Chimera3D does not keep sword on its bones (a still object here): Save asks" in res["message"]
+    asked = api.call("/api/save")
+    assert asked["ok"] is False and asked["conflict"] == "rig", asked
+    assert "it keeps the skeleton and its animations, but sword no longer moves with its bones" in asked["message"]
+    # an export over such a file from another document asks too (the bytes it writes hold neither)
+    other = rigkit.prop_glb(env.tmp / "other" / "prop.glb")
+    res = api.call("/api/run", {"lines": [f"export {D.quote(other)} --format glb"]})
+    assert res["ok"] is False and res["conflict"] == "rig" and res["rig"]["props"] == 1, res
+    assert "no longer moves with its bones" in res["message"] and res["message"].endswith(
+        "Replace it with this export?"), res["message"]
+
+
 def test_every_question_about_a_rigged_file_names_the_skeleton(studios, env):
     m = make_models(env.tmp / "models")
     api = studios()
@@ -1926,8 +2122,10 @@ def test_every_question_about_a_rigged_file_names_the_skeleton(studios, env):
     os.replace(rigged_model(env.tmp / "rigged.glb", animations=0), m.rock)     # an agent wrote a rigged model there
     api.doc.check_outside()
     res = api.call("/api/save")
-    assert res["ok"] is False and res["conflict"] == "changed" and res["rig"] == {"bones": 3, "animations": 0}
-    assert "changed on disk" in res["message"] and "a skeleton (3 bones), which Chimera3D cannot keep" in res["message"]
+    assert res["ok"] is False and res["conflict"] == "changed"
+    assert res["rig"] == {"bones": 3, "animations": 0, "kept": None}, res
+    assert "changed on disk" in res["message"] and "a skeleton (3 bones), which this version does not have" in \
+        res["message"]
     assert "it is lost" in res["message"] and gltf_skins(m.rock) == 1
     line = f"export {D.quote(m.rock)} --format glb"                        # typed in the command box
     res = api.call("/api/run", {"lines": [line]})
@@ -1936,12 +2134,18 @@ def test_every_question_about_a_rigged_file_names_the_skeleton(studios, env):
     res = api.call("/api/run", {"lines": [line], "force": True, "seen": res["seen"], "doc": api.doc.key()})
     assert res["ok"], res["message"]
     assert gltf_skins(m.rock) == 0
-    # the open file itself, unchanged on disk: the export's question ('open') names what it would lose too
+    # the open file itself, unchanged on disk: the export's question ('open') names what it would lose too, and a
+    # skeleton the export writes back whole is nothing lost
     model = rigged_model(env.tmp / "models" / "character.glb")
     assert api.call("/api/open", {"path": str(model)})["ok"]
     res = api.call("/api/export", {"target": "blender", "path": str(model), "format": "glb"})
-    assert res["ok"] is False and res["conflict"] == "open" and res["rig"] == {"bones": 3, "animations": 2}, res
-    assert "a skeleton (3 bones) and 2 animations" in res["message"] and gltf_skins(model) == 1
+    assert res["ok"] is False and res["conflict"] == "open" and "rig" not in res, res
+    assert "skeleton" not in res["message"] and gltf_skins(model) == 1
+    assert api.run("unrig body")["ok"]
+    res = api.call("/api/export", {"target": "blender", "path": str(model), "format": "glb"})
+    assert res["ok"] is False and res["conflict"] == "open" and res["rig"]["kept"] is None, res
+    assert "a skeleton (3 bones) and 2 animations, which this export does not have" in res["message"]
+    assert gltf_skins(model) == 1
 
 
 def test_save_as_onto_a_rigged_file_asks_even_after_a_save_panel_replace(studios, env):
@@ -1949,15 +2153,18 @@ def test_save_as_onto_a_rigged_file_asks_even_after_a_save_panel_replace(studios
     other = rigged_model(env.tmp / "models" / "other.gltf", animations=1)
     api = studios()
     assert api.call("/api/open", {"path": str(model)})["ok"]
+    assert api.run("unrig body")["ok"]                                       # (a plain mesh now: it would lose it)
     before = model.read_bytes()
     res = api.call("/api/save-as", {"path": str(model), "replace": True})    # (the Mac save panel asked only that)
-    assert res["ok"] is False and res["exists"] is True and res["rig"] == {"bones": 3, "animations": 2}, res
+    assert res["ok"] is False and res["exists"] is True
+    assert res["rig"] == {"bones": 3, "animations": 2, "kept": None}, res
     assert "already exists" in res["message"] and "skeleton" in res["message"] and model.read_bytes() == before
     res = api.call("/api/save-as", {"path": str(model), "replace": True, "seen": res["seen"]})
     assert res["ok"], res["message"]
     assert gltf_skins(model) == 0
     res = api.call("/api/save-as", {"path": str(other)})                     # asked without replace too
-    assert res["ok"] is False and res["exists"] is True and res["rig"] == {"bones": 3, "animations": 1}
+    assert res["ok"] is False and res["exists"] is True
+    assert res["rig"] == {"bones": 3, "animations": 1, "kept": None}, res
     res = api.call("/api/save-as", {"path": str(other), "replace": True, "seen": "1-2-3"})
     assert res["ok"] is False and res["again"] is True and res["seen"] not in ("1-2-3", None)
     assert "changed on disk again" in res["message"]
@@ -1979,17 +2186,35 @@ def test_save_as_onto_a_rigged_file_asks_even_after_a_save_panel_replace(studios
     assert api.call("/api/save-as", {"path": str(third), "replace": True, "seen": res["seen"]})["ok"]
 
 
-def test_a_rigged_chimera_result_saves_its_plain_mesh_into_out(studios, env):
+def test_save_as_over_a_file_of_the_same_skeleton_asks_only_that_it_exists(studios, env):
+    # a document that keeps its skeleton, saved over another file of that skeleton with fewer animations: it loses
+    # nothing there, so only the plain 'already exists' question (a save panel's Replace is enough)
+    model = rigged_model(env.tmp / "models" / "character.glb")
+    fewer = rigged_model(env.tmp / "models" / "fewer.gltf", animations=1)
+    api = studios()
+    assert api.call("/api/open", {"path": str(model)})["ok"]
+    res = api.call("/api/save-as", {"path": str(fewer)})
+    assert res["ok"] is False and res["exists"] is True and "rig" not in res, res
+    res = api.call("/api/save-as", {"path": str(fewer), "replace": True})
+    assert res["ok"], res["message"]
+    assert D._rig_at(str(fewer))[0]["animations"] == 2
+
+
+def test_a_rigged_chimera_result_saves_its_skeleton_into_out(studios, env):
     model = rigged_model(env.tmp / "character.glb")
     ref = add_chimera_chat(env.chimera / "sessions", "a1b2c3d4e5f6", "0123456789abcdef", model, "rigs")
     api = studios()
     res = api.call("/api/open", {"path": ref})
-    assert res["ok"] and "the file in Chimera keeps them" in res["message"], res["message"]
-    assert res["rig"] == {"bones": 3, "animations": 2}
+    assert res["ok"] and res["message"].endswith("It has a skeleton (3 bones) and 2 animations: Save keeps them"), \
+        res["message"]
+    assert res["rig"] == {"bones": 3, "animations": 2, "kept": {"bones": 3, "animations": 2}}
     res = api.call("/api/save")                       # (no file of that name in out: nothing there to lose)
     assert res["ok"], res["message"]
-    assert gltf_skins(env.data / "out" / "character.glb") == 0
+    assert gltf_skins(env.data / "out" / "character.glb") == 1
     assert gltf_skins(env.chimera / "sessions" / "files" / "a1b2c3d4e5f6" / "0123456789abcdef") == 1
+    assert api.run("unrig body")["ok"]               # (a plain mesh now: the file in out would lose it)
+    res = api.call("/api/save")
+    assert res["ok"] is False and res["conflict"] == "rig" and res["rig"]["kept"] is None, res
 
 
 def test_a_question_is_tied_to_the_file_it_describes(studios, env, monkeypatch):
@@ -2048,14 +2273,25 @@ def test_save_never_writes_over_a_file_that_comes_while_it_is_written(studios, e
 
 
 def test_an_export_never_writes_over_another_rigged_file_unasked(studios, env):
-    # in any document: an export's default name, or a path typed, that holds a rigged glTF is asked about first
+    # in any document: an export's default name, or a path typed, that holds a rigged glTF the export would lose some
+    # of is asked about first; one it writes back whole is not
     out = env.data / "out"
     body = rigged_model(out / "body.glb")
     api = studios()                                               # (the agents' scene)
     assert api.run(f"import {D.quote(body)}")["ok"]
     res = api.call("/api/export", {"target": "blender", "format": "glb", "doc": api.doc.key()})
+    assert res["ok"], res                                         # (its own skeleton, written back whole)
+    assert gltf_skins(body) == 1
+    other = rigged_model(env.tmp / "other.glb", bones=("pelvis", "chest", "skull"))
+    res = api.call("/api/run", {"lines": [f"export {D.quote(other)} --obj body --format glb"]})
+    assert res["ok"] is False and res["conflict"] == "rig" and res["rig"]["kept"]["other"] is True, res
+    assert "of its own; written over, it gets this export's skeleton instead" in res["message"]
+    assert gltf_skins(other) == 1
+    assert api.run("unrig body")["ok"]                            # (a plain mesh now: body.glb would lose it)
+    res = api.call("/api/export", {"target": "blender", "format": "glb", "doc": api.doc.key()})
     assert res["ok"] is False and res["conflict"] == "rig" and res["path"].endswith("body.glb"), res
-    assert res["rig"] == {"bones": 3, "animations": 2} and res["message"].endswith("Replace it with this export?")
+    assert res["rig"] == {"bones": 3, "animations": 2, "kept": None}
+    assert res["message"].endswith("Replace it with this export?") and "plain mesh" in res["message"]
     assert gltf_skins(body) == 1
     res = api.call("/api/export", {"target": "blender", "format": "glb", "doc": api.doc.key(), "force": True,
                                    "seen": res["seen"]})
@@ -2080,7 +2316,7 @@ def test_one_command_over_several_protected_files_asks_about_each_once(studios, 
     # each Replace answers its own question and keeps the ones before (the server gives them back, a file the command
     # already wrote over as it left it), so the command finishes; nothing is said to have 'changed again'
     model = rigged_model(env.tmp / "models" / "character.glb")
-    walk = rigged_model(env.tmp / "models" / "walk.glb")
+    walk = rigged_model(env.tmp / "models" / "walk.glb", bones=("pelvis", "chest", "skull"))   # (another skeleton)
     assert " " not in str(env.tmp)
     api = studios()
     assert api.call("/api/open", {"path": str(model)})["ok"]
@@ -2091,18 +2327,18 @@ def test_one_command_over_several_protected_files_asks_about_each_once(studios, 
     answers = {**res.get("answers", {}), res["path"]: res["seen"]}
     res = api.call("/api/run", {"lines": [line], "force": True, "seen": res["seen"], "answers": answers, "doc": key})
     assert res["ok"] is False and res["conflict"] == "rig" and res["path"] == str(walk) and "again" not in res, res
-    assert gltf_skins(model) == 0 and gltf_skins(walk) == 1
+    assert gltf_skins(model) == 1 and D._rig_at(str(walk))[0]["names"][0] == {"pelvis", "chest", "skull"}
     answers = {**res["answers"], res["path"]: res["seen"]}             # (character.glb: as that run left it)
     res = api.call("/api/run", {"lines": [line], "force": True, "seen": res["seen"], "answers": answers, "doc": key})
     assert res["ok"], res["message"]
-    assert gltf_skins(walk) == 0
+    assert D._rig_at(str(walk))[0]["names"][0] == {"hips", "spine", "head"}          # (this export's skeleton)
 
 
 def test_answers_follow_a_file_under_another_spelling_of_its_path(studios, env):
     # (the open model reached through a linked folder: the command writes it by the link, the answer names it by its
     # own path; both are the same file, so the run's own write is no 'changed again')
     model = rigged_model(env.tmp / "real" / "character.glb")
-    walk = rigged_model(env.tmp / "real" / "walk.glb")
+    walk = rigged_model(env.tmp / "real" / "walk.glb", bones=("pelvis", "chest", "skull"))    # (another skeleton)
     if not symlink(env.tmp / "real", env.tmp / "linked"):
         pytest.skip("no symbolic links here")
     api = studios()
@@ -2110,7 +2346,7 @@ def test_answers_follow_a_file_under_another_spelling_of_its_path(studios, env):
     key = api.doc.key()
     line = f'ask "export {env.tmp / "linked" / "character.glb"} --format glb, export {walk} --format glb"'
     res = api.call("/api/run", {"lines": [line]})
-    assert res["conflict"] == "open", res
+    assert res["conflict"] == "open" and "rig" not in res, res          # (its skeleton, written back whole)
     answers = {**res.get("answers", {}), res["path"]: res["seen"]}
     res = api.call("/api/run", {"lines": [line], "force": True, "answers": answers, "doc": key})
     assert res["conflict"] == "rig" and "again" not in res, res
@@ -2144,10 +2380,10 @@ def test_a_check_reads_the_file_again_when_it_changed_while_it_was_read(studios,
     api = studios()                                               # (the agents' scene)
     assert api.run(f"import {D.quote(src)}")["ok"]
     body = {"target": "blender", "format": "glb", "doc": api.doc.key()}
-    assert api.call("/api/export", body)["ok"]                    # out/body.glb: a plain mesh now
+    assert api.call("/api/export", body)["ok"]                    # out/body.glb: written with its skeleton
     out = env.data / "out" / "body.glb"
     real = D._gltf_json
-    late = rigged_model(env.tmp / "late.glb")
+    late = rigged_model(env.tmp / "late.glb", bones=("pelvis", "chest", "skull"))   # (another skeleton: it loses it)
 
     def landing(fh):
         if late.exists():
@@ -2234,8 +2470,10 @@ def test_ask_naming_its_files_asks_the_write_check_first(tmp_path):
 def test_the_skeleton_is_read_from_the_file_itself(env, tmp_path):
     glb = rigged_model(tmp_path / "a.glb")
     rig, st = D._rig_at(str(glb))
-    assert rig == {"bones": 3, "animations": 2} and st == D._stamp(str(glb))
-    assert D._rig_at(str(rigged_model(tmp_path / "b.gltf", animations=0)))[0] == {"bones": 3, "animations": 0}
+    assert rig == {"bones": 3, "animations": 2, "names": ({"hips", "spine", "head"}, {"clip0", "clip1"})}
+    assert st == D._stamp(str(glb))
+    assert D._rig_at(str(rigged_model(tmp_path / "b.gltf", animations=0)))[0] == \
+        {"bones": 3, "animations": 0, "names": ({"hips", "spine", "head"}, frozenset())}
     escaped = rigged_model(tmp_path / "c.gltf", skins_key='"sk\\u0069ns"')     # (JSON may escape any letter)
     assert b'"skins"' not in escaped.read_bytes() and D._rig_at(str(escaped))[0]["bones"] == 3
     m = make_models(tmp_path / "models")
@@ -2250,6 +2488,49 @@ def test_the_skeleton_is_read_from_the_file_itself(env, tmp_path):
     assert D._rig_at(str(tmp_path / "folder.glb"))[0] is None
     if symlink(glb, tmp_path / "link.glb"):
         assert D._rig_at(str(tmp_path / "link.glb"))[0] is None              # never read through a link
+
+
+def test_a_skin_with_a_joint_out_of_range_reads_as_damaged(studios, env, monkeypatch):
+    # A4: a joint index under 0 past the node count (-100) made rig_summary's bone names raise IndexError, so the
+    # Studio failed to open the file (HTTP 500) while the CLI imported it ('a damaged skin was ignored'); -1 quietly
+    # named the last node. Its bones are unnamed now, so Save asks before it writes over the file, as at 795de6a
+    from chimera3d.io import gltf as G
+    good = rigged_model(env.tmp / "models" / "good.glb")
+    for bad in (-100, -1):
+        model = env.tmp / "models" / f"neg{-bad}.glb"
+        doc, binc = G.load_doc(good.read_bytes(), str(good))
+        doc["skins"][0]["joints"].append(bad)
+        model.write_bytes(G.glb_bytes(doc, binc))
+        rig, _ = D._rig_at(str(model))
+        assert rig["bones"] == 4 and rig["names"][0] is None, rig
+        api = studios()
+        res = api.call("/api/open", {"path": str(model)})
+        assert res["ok"] and res["rig"]["kept"] is None and "Save asks" in res["message"], res
+    # skins it cannot count at all (an error no check foresaw): read as a skeleton it would lose, never as none
+    monkeypatch.setattr(D, "rig_summary", lambda *a, **k: [][1])
+    assert D._rig_at(str(good))[0] == D.UNREADABLE_RIG and not D._covers({"bones": 9, "animations": 9},
+                                                                       D.UNREADABLE_RIG)
+    assert D._skeleton_in(good.read_bytes()) is None
+
+
+def test_save_as_over_a_rigged_file_from_a_hand_edited_scene_asks(studios, env):
+    # A6: a scene whose kept rig was edited by hand (an accessor type that is a list) made Save As over a rigged file
+    # fail with an internal error (HTTP 500): the rig reads as damaged, so the write holds no skeleton and it asks
+    import json
+    from chimera3d import run
+    model = rigged_model(env.tmp / "models" / "character.glb")
+    scene = env.tmp / "hand.c3d"
+    ok, _ = run(f"new; import {model} character", scene=str(scene))
+    sc = Scene.load(str(scene))
+    key = next(iter(sc.rigs))
+    doc = json.loads(sc.rigs[key][0])
+    doc["accessors"][0]["type"] = []
+    sc.rigs[key] = (json.dumps(doc).encode(), sc.rigs[key][1])
+    sc.save(str(scene))
+    api = studios()
+    assert ok and api.call("/api/open", {"path": str(scene)})["ok"]
+    res = api.call("/api/save-as", {"path": str(model), "replace": True})
+    assert res["ok"] is False and res["rig"] == {"bones": 3, "animations": 2, "kept": None}, res
 
 
 def test_a_missing_data_folder_changes_nothing(studios, env, monkeypatch):
@@ -2425,6 +2706,19 @@ def test_state_tells_the_page_about_photo_colours_and_own_colour_looks(studios, 
     assert st["choices"]["material_presets_own_color"] == ["chrome", "gold"]
     objs = {o["name"]: o for o in st["scene"]["objects"]}
     assert [objs[n]["has_colors"] for n in ("scan", "flat", "bare")] == [True, False, False]
+
+
+def test_a_look_with_its_own_colour_takes_a_texture_off(api, env):
+    """R5: gold and chrome replace an image texture (the page's Look menu asks first); other looks keep it."""
+    from PIL import Image
+    Image.new("RGB", (8, 8), (150, 90, 40)).save(env.tmp / "wood.png")
+    assert api.run("add cube crate", f'texture crate "{env.tmp / "wood.png"}"', "material crate glossy")["ok"]
+    mats = {m["name"]: m for m in api.state()["scene"]["materials"]}
+    assert mats["crate_mat"]["texture"] == "wood" and mats["crate_mat"]["preset"] == "glossy"
+    res = api.run("material crate gold")
+    assert res["ok"] and "texture removed" in json.dumps(res), res
+    mats = {m["name"]: m for m in api.state()["scene"]["materials"]}
+    assert mats["crate_mat"]["texture"] is None and mats["crate_mat"]["preset"] == "gold"
 
 
 def test_the_out_folder_is_there_for_save_as(api, env):
@@ -3467,3 +3761,48 @@ def test_a_model_opened_through_a_link_is_saved_where_it_lives(studios, env):
     assert res["ok"] and api.state()["doc"]["source"] == os.path.realpath(m.rock)
     assert api.run("add cone")["ok"] and api.call("/api/save")["ok"]
     assert os.path.islink(link) and len(load_file(str(m.rock)).objects) == 3
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node to load the page's modules")
+def test_the_views_turn_pivot_and_floor_button_match_the_commands(tmp_path):
+    """The view previews a turn about the point `rotate` turns one object about (viewer.js turnPivot mirrors
+    transform.default_pivot: its origin when that lies on its box and is off its centre, else the box centre), so a
+    released ring drag lands where it showed; the Floor button grounds a part resting on another too (--force)."""
+    from chimera3d.ops import transform as T
+    rng = np.random.default_rng(3)
+    cases = []
+    for _ in range(300):
+        c = rng.normal(size=3) * 2
+        d = np.abs(rng.normal(size=3)) + 0.01
+        loc = c + (rng.random(3) - 0.5) * d * rng.choice([0.0, 0.9, 1.02, 1.3, 3.0])
+        lo, hi = c - d / 2, c + d / 2
+        pts = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]) - loc
+        sc = Scene()
+        o = sc.add(Obj("m", "mesh", Mesh(positions=pts, faces=[[0, 1, 2]]), location=tuple(loc)))
+        b = T.world_bounds(sc, [o])
+        piv, _ = T.default_pivot(sc, [o], b)
+        cases.append({"bounds": [b[0].tolist(), b[1].tolist()], "origin": [float(x) for x in loc],
+                      "pivot": [float(x) for x in piv]})
+    data = tmp_path / "cases.json"
+    data.write_text(json.dumps(cases))
+    static = Path(S.STATIC)
+    script = tmp_path / "check.mjs"
+    script.write_text(
+        f"import {{ readFileSync }} from 'fs';\n"
+        f"import {{ turnPivot }} from {json.dumps((static / 'viewer.js').as_uri())};\n"
+        f"import {{ cmd }} from {json.dumps((static / 'app.js').as_uri())};\n"
+        f"const cases = JSON.parse(readFileSync({json.dumps(str(data))}, 'utf8'));\n"
+        "let bad = 0;\n"
+        "for (const c of cases) {\n"
+        "  const w = new Float64Array(16); w[0] = w[5] = w[10] = w[15] = 1;\n"
+        "  w[12] = c.origin[0]; w[13] = c.origin[1]; w[14] = c.origin[2];\n"
+        "  const p = turnPivot(c.bounds, w);\n"
+        "  if (p.some((v, i) => Math.abs(v - c.pivot[i]) > 1e-9)) bad++;\n"
+        "}\n"
+        "console.log(JSON.stringify({ bad, n: cases.length, ground: cmd.ground('body 2') }));\n")
+    out = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr[-2000:]
+    got = json.loads(out.stdout.strip().splitlines()[-1])
+    assert got["bad"] == 0 and got["n"] == 300
+    assert got["ground"] == "ground 'body 2' --force"
+    assert sum(1 for c in cases if c["pivot"] == c["origin"]) > 50       # (the origin case is well covered)

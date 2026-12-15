@@ -2,21 +2,27 @@
 
 Commands: color, material, gradient, texture, world.
 Helpers other ops use: safe_name(), object_name(), own_material(), slot_materials(), apply_color(),
-GEOM_KINDS. Multi-material meshes keep their slots: colour, look and texture go to every slot.
+apply_preset(), GEOM_KINDS. Multi-material meshes keep their slots: colour, look and texture go to every slot.
 
 Rules kept here: vertex colours are LINEAR float RGBA, splat colours are sRGB, user hex
 colours are sRGB. Material and image names never start with Mixxer's reserved prefixes.
+A colour replaces an image texture, and the answer says so: color, material with a colour, the looks
+with a colour of their own (chrome, gold) and gradient. --keep-texture (color, material) keeps it, tinted
+by the colour; a look alone keeps it; 'texture <obj> none' takes it off and leaves the colour.
+'--no-texture' and its kin typed on color or material are answered that a colour takes it off already
+(registry OPTION_HINTS, filled here): a near-miss reading would offer --keep-texture, the opposite. A bare
+'--texture' (none or keep: the hint never sees the value) is answered both ways.
 """
 from __future__ import annotations
 
 import io
 import os
 import shlex
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from ..registry import Arg, C3DError, Result, command
+from ..registry import OPTION_HINTS, Arg, C3DError, Result, command
 from ..scene import (NAMED_COLORS, Material, Obj, Scene, color_to_hex, fmt_num, linear_to_srgb, parse_color,
                      srgb_to_linear)
 
@@ -177,11 +183,14 @@ def _hex(rgba) -> str:
 
 def _targets(scene: Scene, obj: Optional[str], kinds=GEOM_KINDS, allow_lights: bool = False,
              retry: str = "") -> List[Obj]:
-    """The objects a colour command works on ('all' = every object of the kinds). retry: the command line
-    with '{obj}' where the object goes; a name that names no object, in a scene with one object of the
+    """The objects a colour command works on ('all' = every object of the kinds; a list, range or wildcard: those
+    objects, as 'all' takes them, a light typed by name too where a light may be: Scene.group). retry: the command
+    line with '{obj}' where the object goes; a name that names no object, in a scene with one object of the
     kinds, gets '. like: <the line with that object>' after the error."""
     if obj in ALL_WORDS:
         return scene.select("all", kinds)
+    if scene.is_group(obj) and scene.names_any(obj):    # (one that names nothing: the lookup below, as any word)
+        return scene.group(obj, kinds, named=(tuple(kinds) + ("light",)) if allow_lights else kinds)
     try:
         o = scene.get(obj, (tuple(kinds) + ("light",)) if allow_lights else kinds) if obj else \
             scene.get(None, kinds)
@@ -194,28 +203,36 @@ def _targets(scene: Scene, obj: Optional[str], kinds=GEOM_KINDS, allow_lights: b
     return [o]
 
 
-def apply_color(scene: Scene, o: Obj, color) -> str:
-    """Paint one object a single colour. Returns a short note ('' if nothing to say)."""
+def apply_color(scene: Scene, o: Obj, color, keep_texture: bool = False) -> str:
+    """Paint one object a single colour. Returns a short note ('' if nothing to say): 'texture removed' (the
+    colour replaces an image texture), 'texture kept' (keep_texture: the colour tints it), 'vertex colors off'."""
     rgba = _rgba(color)
     keep_alpha = not explicit_alpha(color)
     notes = []
     if o.kind == "mesh":
         had_vc = o.data is not None and o.data.colors is not None
-        tex_gone = vc_off = False
+        tex_gone = tex_kept = vc_off = False
+        cleared = False
         for m in slot_materials(scene, o):    # every slot: multi-material meshes keep their parts
             a = float(m.color[3]) if keep_alpha else rgba[3]
             m.color = (rgba[0], rgba[1], rgba[2], a)
             if m.preset in ("emissive", "neon", "unlit"):
                 m.emission = rgba[:3]
-            if m.texture:
+            if m.texture and keep_texture:
+                tex_kept = tex_kept or scene.texture_of(m) is not None
+            elif m.texture:
+                tex_gone = tex_gone or scene.texture_of(m) is not None    # (a key naming no image showed nothing)
                 m.texture = None
-                tex_gone = True
+                cleared = True
             if had_vc and m.use_vertex_colors:
                 vc_off = True
             m.use_vertex_colors = False
-        if tex_gone:
+        if cleared:
             prune_images(scene)
+        if tex_gone:
             notes.append("texture removed")
+        if tex_kept:
+            notes.append("texture kept")
         if vc_off:
             notes.append("vertex colors off")
     elif o.kind == "points":
@@ -234,18 +251,57 @@ def apply_color(scene: Scene, o: Obj, color) -> str:
 # color
 # --------------------------------------------------------------------------
 
+def _counted(by_note: Dict[str, List[str]], one: bool) -> List[str]:
+    """Notes per object ({'texture removed': [names]}) -> the answer's notes. On several objects each says on how
+    many ('texture removed on 2'). A removed texture says how it would have stayed under the colour (with
+    --keep-texture), a kept one what the colour does to it."""
+    out = []
+    for n, who in by_note.items():
+        on, it = ("", "it") if one else (f" on {len(who)}", "them")
+        if n == "texture removed":
+            out.append(f"texture removed{on}; --keep-texture keeps {it}, tinted")
+        elif n == "texture kept":
+            out.append(f"texture kept{on}: the colour tints {it}")
+        else:
+            out.append(n + on)
+    return out
+
+
+# 'no texture' typed as an option (--no-texture, --remove-texture): the near-miss reading of an unknown option
+# would offer --keep-texture, the opposite. A colour (and gold, chrome) takes the texture off already.
+NO_TEXTURE_OPTIONS = tuple(p + s for p in ("no_", "no", "remove_", "drop_", "delete_", "strip_", "clear_", "without_",
+                                          "lose_", "reset_") for s in ("texture", "textures")) + (
+    "untextured", "texture_off", "textures_off", "no_tex", "notex")
+OPTION_HINTS.update({("color", k): "a colour takes the image texture off already: type the line without it"
+                     for k in NO_TEXTURE_OPTIONS})
+OPTION_HINTS.update({("material", k): "a colour, gold or chrome takes the image texture off already: type the line "
+                     "without it (a look alone keeps it: texture <obj> none takes it off)" for k in NO_TEXTURE_OPTIONS})
+# '--texture none' and '--texture keep' alike: the hint never sees the value, so it says both ways
+TEXTURE_OPTIONS = ("texture", "textures", "tex", "image", "images", "map", "maps", "texture_map", "image_texture")
+OPTION_HINTS.update({("color", k): "a colour takes the image texture off already: type the line without it; to keep "
+                     "it under the colour, tinted: --keep-texture" for k in TEXTURE_OPTIONS})
+OPTION_HINTS.update({("material", k): "a colour, gold or chrome takes the image texture off already: type the line "
+                     "without it (a look alone keeps it: texture <obj> none takes it off); to keep it under the colour, "
+                     "tinted: --keep-texture" for k in TEXTURE_OPTIONS})
+
+
 @command("color", group="color", summary="paint an object one colour: color cube red",
          args=[Arg("obj", "obj", "object or light name, or all (objects)", kinds=GEOM_KINDS),
-               Arg("color", "color", "a name like red, or hex like ff0044")],
+               Arg("color", "color", "a name like red, or hex like ff0044"),
+               Arg("keep-texture", "bool", "keep its image texture: the colour tints it (else it goes)",
+                   default=False, flag=True)],
          example="color cube ff0044", aliases=["colour", "paint", "recolor"])
-def color_cmd(scene: Scene, obj, color):
-    objs = _targets(scene, obj, allow_lights=True, retry=f"color {{obj}} {shlex.quote(str(color))}")
+def color_cmd(scene: Scene, obj, color, **kw):
+    keep = bool(kw.get("keep-texture", kw.get("keep_texture", False)))
+    objs = _targets(scene, obj, allow_lights=True, retry=f"color {{obj}} {shlex.quote(str(color))}" +
+                    (" --keep-texture" if keep else ""))
     hx = _hex(_rgba(color))
-    by_note = {}
+    by_note: Dict[str, List[str]] = {}
     for o in objs:
-        n = apply_color(scene, o, color)
-        if n:
-            by_note.setdefault(n, []).append(o.name)
+        for n in apply_color(scene, o, color, keep_texture=keep).split(", "):
+            if n:
+                by_note.setdefault(n, []).append(o.name)
+    notes = _counted(by_note, len(objs) == 1)
     if len(objs) == 1:
         o = objs[0]
         if o.kind == "mesh":
@@ -257,10 +313,9 @@ def color_cmd(scene: Scene, obj, color):
             what = f"{o.data.n_splats:,} splats"
         else:
             what = f"{o.data.kind} light"
-        extra = ", ".join(x for x in [what] + list(by_note) if x)
+        extra = ", ".join(x for x in [what, "; ".join(notes)] if x)
         msg = f"color {o.name}: {hx}" + (f" ({extra})" if extra else "")
     else:
-        notes = [f"{n} on {len(v)}" for n, v in by_note.items()]
         msg = f"color {len(objs)} objects: {hx}" + (f" ({'; '.join(notes)})" if notes else "")
     return Result(msg, data={"objects": [o.name for o in objs], "hex": hx})
 
@@ -287,15 +342,18 @@ PRESETS = {
 PRESET_NAMES = list(PRESETS)
 
 
-def apply_preset(scene: Scene, o: Obj, preset: str, color=None) -> str:
+def apply_preset(scene: Scene, o: Obj, preset: str, color=None, keep_texture: bool = False) -> str:
     """Set a material look on every material slot of a mesh (each slot keeps its own colour
-    unless a colour is given). Returns a note."""
+    unless a colour is given). A colour, or a look with a colour of its own (chrome, gold), replaces
+    an image texture, as color does ('texture removed'), unless keep_texture (the colour tints it
+    then); a look alone keeps the texture. Returns a note."""
     metallic, rough, glow, alpha, fixed, default = PRESETS[preset]
     existed = [n in scene.materials for n in o.materials]
     mats = slot_materials(scene, o)
     if len(existed) != len(mats):
         existed = [False] * len(mats)
     notes = []
+    cleared = False
     for m, had in zip(mats, existed):
         if color is not None:
             rgba = _rgba(color)
@@ -319,9 +377,18 @@ def apply_preset(scene: Scene, o: Obj, preset: str, color=None) -> str:
         else:
             m.emission, m.emission_strength = (0.0, 0.0, 0.0), 0.0
         if color is not None or fixed is not None:
+            if m.texture and not keep_texture:          # (the colour replaces the picture, as color does)
+                if scene.texture_of(m):
+                    notes.append("texture removed")
+                m.texture = None
+                cleared = True
             if o.data is not None and getattr(o.data, "colors", None) is not None and m.use_vertex_colors:
                 notes.append("vertex colors off")
             m.use_vertex_colors = False
+        if glow > 0 and preset != "unlit" and scene.texture_of(m):    # (unlit shows the picture as it is)
+            notes.append(f"it glows {color_to_hex(m.color)} all over the texture")
+    if cleared:
+        prune_images(scene)
     return ", ".join(dict.fromkeys(notes))
 
 
@@ -332,6 +399,8 @@ PRESET_SYNONYMS = {
     "shiny": "glossy", "gloss": "glossy", "polished": "glossy", "lacquer": "glossy", "wet": "glossy",
     "lacquered": "glossy", "varnished": "glossy", "glazed": "glossy", "enamel": "glossy", "ceramic": "glossy",
     "porcelain": "glossy", "pearl": "glossy", "marble": "glossy", "silk": "glossy",
+    "car-paint": "glossy", "carpaint": "glossy", "car paint": "glossy", "clearcoat": "glossy", "clear-coat": "glossy",
+    "automotive": "glossy",
     "wood": "matte", "wooden": "matte", "stone": "matte", "paper": "matte", "fabric": "matte", "cloth": "matte",
     "velvet": "matte", "leather": "plastic", "fire": "emissive",
     "mirror": "chrome", "silver": "chrome", "reflective": "chrome", "chromed": "chrome", "mirrored": "chrome",
@@ -354,8 +423,10 @@ PRESET_SYNONYMS = {
 
 
 # Finish words that only qualify a look named next to them: 'shiny chrome' and 'chrome shiny' are chrome, 'polished
-# gold' is gold (alone, 'shiny' is still glossy; 'shiny red' is glossy red).
-FINISH_WORDS = ("shiny", "glossy", "gloss", "polished", "metallic", "reflective", "brushed", "mirrored")
+# gold' is gold (alone, 'shiny' is still glossy; 'shiny red' is glossy red). 'paint' too: 'matte paint' is matte and
+# 'glossy red paint' glossy red ('car paint', 'car-paint' and 'clearcoat' are synonyms of glossy; 'paint' alone is no
+# look of its own: wall paint is matte).
+FINISH_WORDS = ("shiny", "glossy", "gloss", "polished", "metallic", "reflective", "brushed", "mirrored", "paint")
 
 
 def _resolve_preset(word: str) -> Optional[str]:
@@ -394,9 +465,12 @@ def _kept_look(scene: Scene, o: Obj) -> Optional[str]:
          args=[Arg("obj", "obj", "mesh name or 'all'", kinds=("mesh",)),
                Arg("preset", "choice", "the look (left out: keeps the look, sets the colour)", default=None,
                    choices=PRESET_NAMES, synonyms=PRESET_SYNONYMS, modifiers=FINISH_WORDS),
-               Arg("color", "color", "colour like red or ff0044 (left out: keeps the colour)", default=None)],
+               Arg("color", "color", "colour like red or ff0044 (left out: keeps the colour)", default=None),
+               Arg("keep-texture", "bool", "keep its image texture: the colour tints it instead", default=False,
+                   flag=True)],
          example="material ring gold", aliases=["mat", "look", "shader"])
-def material_cmd(scene: Scene, obj, preset=None, color=None):
+def material_cmd(scene: Scene, obj, preset=None, color=None, **kw):
+    keep = bool(kw.get("keep-texture", kw.get("keep_texture", False)))
     notes = []
     look = None
     if preset is not None and str(preset).strip():
@@ -415,25 +489,43 @@ def material_cmd(scene: Scene, obj, preset=None, color=None):
                        f"example: material ball glossy red")
     if color is not None and not _is_color(color):
         raise C3DError(f"bad color '{color}'. Use a name like red, gold, cyan or hex like ff0044")
-    retry = "material {obj}" + (f" {look}" if look else "") + (f" {shlex.quote(str(color))}" if color else "")
+    retry = "material {obj}" + (f" {look}" if look else "") + (f" {shlex.quote(str(color))}" if color else "") + (
+        " --keep-texture" if keep else "")
     objs = _targets(scene, obj, kinds=("mesh",), retry=retry)
     kept = []
+    by_note: Dict[str, List[str]] = {}
     for o in objs:
         lk = look
         if lk is None:                       # a colour alone: every object keeps its own look
             had = _kept_look(scene, o)
             kept.append(had)
             lk = had or "matte"
-        n = apply_preset(scene, o, lk, color)
-        if n:
-            notes.append(n)
+        for n in apply_preset(scene, o, lk, color, keep_texture=keep).split(", "):
+            if n:
+                by_note.setdefault(n, []).append(o.name)
+    notes += _counted(by_note, len(objs) == 1)
     if look is None:
         if len(kept) == 1:
             notes.insert(0, f"no look given, kept the {kept[0]} look" if kept[0] else "no look given, used matte")
         else:
             notes.insert(0, "no look given, each object kept its look")
     m = scene.materials[objs[0].materials[0]]
-    desc = f"{m.preset} {_hex(m.color)} metal {fmt_num(m.metallic)} rough {fmt_num(m.roughness)}"
+    # a texture still on a slot (or object) the answer does not describe: say so ('texture kept on body: the colour
+    # tints it'); the slot described names its own texture (material_text)
+    tints = color is not None or (look is not None and PRESETS[look][4] is not None)
+    if len(objs) == 1:
+        more = [n for n in dict.fromkeys(objs[0].materials[1:]) if n != objs[0].materials[0] and
+                scene.texture_of(scene.materials.get(n))]
+        if more:
+            notes.append(f"texture kept on {', '.join(more[:3])}{', ...' if len(more) > 3 else ''}" +
+                         (": the colour tints it" if tints else ""))
+    else:
+        has = [o for o in objs if any(scene.texture_of(scene.materials.get(n)) for n in o.materials)]
+        if any(scene.texture_of(scene.materials.get(n)) for o in objs for n in o.materials
+               if o is not objs[0] or n != objs[0].materials[0]):
+            notes.append(f"texture kept on {len(has)}" + (": the colour tints them" if tints else ""))
+    # (a texture still on says so: 'glossy, texture poster tinted #e01b24, metal 0 ...')
+    desc = f"{scene.material_text(m)} metal {fmt_num(m.metallic)} rough {fmt_num(m.roughness)}"
     if m.emission_strength:
         desc += f" glow {fmt_num(m.emission_strength)}"
     if m.color[3] < 0.999:
@@ -441,7 +533,7 @@ def material_cmd(scene: Scene, obj, preset=None, color=None):
     if len(objs) == 1 and len(objs[0].materials) > 1:
         desc += f" on all {len(objs[0].materials)} materials"
     who = objs[0].name if len(objs) == 1 else f"{len(objs)} objects"
-    extra = f" ({', '.join(dict.fromkeys(notes))})" if notes else ""
+    extra = f" ({'; '.join(dict.fromkeys(notes))})" if notes else ""
     return Result(f"material {who}: {desc}{extra}",
                   data={"objects": [o.name for o in objs], "preset": look or m.preset, "metallic": m.metallic,
                         "roughness": m.roughness, "emission_strength": m.emission_strength})
@@ -528,7 +620,9 @@ def gradient_cmd(scene: Scene, obj, color1, color2, axis="z", mode="linear"):
                     notes.append("material colour set to white so the ramp shows")
                 mm.color = (1.0, 1.0, 1.0, mm.color[3])
                 mm.use_vertex_colors = True
-                if mm.texture:
+                if mm.texture:                    # (the ramp's vertex colours replace the picture)
+                    if scene.texture_of(mm):
+                        notes.append("texture removed")
                     mm.texture = None
                     prune_images(scene)
         elif o.kind == "points":
@@ -640,15 +734,48 @@ def project_uvs(scene: Scene, o: Obj, mode: str) -> int:
     return me.n_verts
 
 
+TEXTURE_OFF_WORDS = ("none", "off", "remove", "no", "nothing", "clear")    # texture <obj> none: take it off
+
+
+def _take_off(scene: Scene, objs: List[Obj]) -> Result:
+    """texture <obj> none: the image texture comes off every slot (the colour stays, so the answer says what
+    shows now). A material other objects share is copied first, so they keep theirs."""
+    took: Dict[str, List[str]] = {}
+    for o in objs:
+        for i in range(len(o.materials)):
+            key = scene.texture_of(scene.materials.get(o.materials[i]))
+            if key is None:                                  # (no picture, or a key naming none: it shows nothing)
+                continue
+            private_slot(scene, o, i).texture = None
+            took.setdefault(o.name, [])
+            if key not in took[o.name]:
+                took[o.name].append(key)
+    prune_images(scene)
+    data = {"objects": [o.name for o in objs], "removed": took}
+    if len(objs) == 1:
+        o = objs[0]
+        if not took:
+            return Result(f"texture {o.name}: it has no texture (nothing to take off)", data=data)
+        hexes = list(dict.fromkeys(_hex(scene.materials[n].color) for n in o.materials if n in scene.materials))
+        shows = f"its colour {hexes[0]}" if len(hexes) == 1 else "the colours of its materials"
+        return Result(f"texture {o.name}: took off {', '.join(took[o.name])}; it shows {shows} now", data=data)
+    n = sum(len(v) for v in took.values())
+    if not n:
+        return Result(f"texture {len(objs)} meshes: none of them has a texture (nothing to take off)", data=data)
+    return Result(f"texture {len(objs)} meshes: took off {n} texture{'s' if n != 1 else ''}", data=data)
+
+
 @command("texture", group="color", summary="put an image on a mesh: texture box poster.png",
          args=[Arg("obj", "obj", "mesh name or 'all'", kinds=("mesh",)),
-               Arg("image", "path", "image file (.png .jpg .webp)"),
+               Arg("image", "path", "image file (.png .jpg .webp), or none to take it off"),
                Arg("project", "choice", "front (as the camera sees it), box (6 sides), top, or uv (keep the "
                    "mesh's own uvs)", default="front", choices=["front", "box", "top", "uv"], flag=True)],
          example="texture box poster.png --project box", aliases=["tex"])
 def texture_cmd(scene: Scene, obj, image, project="front", session=None):
     targets = _targets(scene, obj, kinds=("mesh",), retry=f"texture {{obj}} {shlex.quote(str(image))}" +
                        (f" --project {project}" if project != "front" else ""))
+    if str(image).strip().lower() in TEXTURE_OFF_WORDS:          # 'texture car none': take it off
+        return _take_off(scene, targets)
     objs = [o for o in targets if o.data is not None and o.data.n_verts > 0]
     if not objs:
         raise C3DError(f"'{targets[0].name}' has no vertices to put an image on" if len(targets) == 1

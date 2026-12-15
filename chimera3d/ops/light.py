@@ -14,6 +14,7 @@ temperatures like 3200k (black body, linear RGB).
 from __future__ import annotations
 
 import math
+import shlex
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -300,8 +301,181 @@ def make_light(scene: Scene, name: str, kind: str, pos, target, power: float, co
         L.spot_angle = float(angle) if angle is not None else float(
             np.clip(math.degrees(2.0 * math.atan(1.25 * r / max(dist, 1e-6))), 15.0, 120.0))
     o = Obj(name=name, kind="light", data=L, location=tuple(float(x) for x in pos),
-            rotation=aim_euler(pos, target), meta={"aim": aim_meta})
+            rotation=aim_euler(pos, target), meta={"aim": aim_meta, "aim_at": [float(x) for x in target]})
     return scene.add(o)
+
+
+GEOMETRY = ("mesh", "points", "splats")
+
+
+def box_around(scene: Scene, p) -> Optional[Tuple[Obj, np.ndarray, np.ndarray]]:
+    """The visible part whose world box holds point p (its faces too: a light at a ball's lowest point, 0,0,0, is in
+    it), the smallest if several -> (it, lo, hi): a light or a camera put inside a mesh. Never a flat part (a floor
+    plane's box has no thickness) and never for a point outside every box."""
+    p = np.asarray(p, dtype=np.float64)
+    best = None
+    for o in scene.objects.values():
+        if not o.visible or o.kind not in GEOMETRY:
+            continue
+        b = scene.bounds(o)
+        if b is None:
+            continue
+        lo, hi = np.asarray(b[0], dtype=np.float64), np.asarray(b[1], dtype=np.float64)
+        ext = hi - lo
+        eps = 1e-9 * max(1.0, float(ext.max()))
+        if float(ext.min()) <= 1e-6 * max(1.0, float(ext.max())) or \
+                not (np.all(p >= lo - eps) and np.all(p <= hi + eps)):
+            continue
+        vol = float(np.prod(ext))
+        if best is None or vol < best[0]:
+            best = (vol, o, lo, hi)
+    return None if best is None else best[1:]
+
+
+def z_span(lo, hi) -> str:
+    """'z 0..0.6': the heights a box spans, for a note."""
+    return f"z {fmt_num(float(lo[2]), 2)}..{fmt_num(float(hi[2]), 2)}"
+
+
+def _aim_distance(scene: Scene, o: Obj) -> Optional[float]:
+    """How far a light is from where a command last aimed it (meta['aim_at']; else, from older files, stored_target),
+    or None when nothing is stored."""
+    pos = np.asarray(scene.world_matrix(o)[:3, 3], dtype=np.float64)
+    a = o.meta.get("aim_at") if isinstance(o.meta, dict) else None
+    try:
+        target = np.asarray(a, dtype=np.float64) if isinstance(a, (list, tuple)) and len(a) == 3 else None
+    except (TypeError, ValueError):
+        target = None
+    if target is None or not np.all(np.isfinite(target)):
+        got = stored_target(scene, o)
+        if got is None:
+            return None
+        target = got[0]
+    return float(np.linalg.norm(pos - target))
+
+
+def auto_share(scene: Scene, o: Obj) -> Optional[float]:
+    """The share of auto_power a light has when light picked its power on its own (no --power typed) for how far it
+    is from where it was aimed: 1, or its role's (an auto-placed fill gets half) -> that share, so a line that
+    re-places it gives it the power for there (repower). None for a power that was typed, a rig's (lights) and a sun
+    (its strength has no distance)."""
+    if o.kind != "light" or o.data is None or o.data.kind not in DEFAULT_POWER or o.data.kind == "sun":
+        return None
+    d = _aim_distance(scene, o)
+    if d is None or not math.isfinite(d):
+        return None
+    role = o.meta.get("role") if isinstance(o.meta, dict) else None
+    power = float(o.data.power)
+    for f in [1.0] + [r[4] for r in AUTO_ROLES if r[0] == role and r[4] != 1.0]:
+        auto = auto_power(o.data.kind, d, f)
+        if abs(power - auto) <= 1e-6 * max(1.0, auto):
+            return f
+    return None
+
+
+def repower(scene: Scene, o: Obj, share: Optional[float]) -> Optional[str]:
+    """After a light whose power light picked on its own (share: auto_share before the change) was re-placed or
+    re-aimed: the power for how far it is from its target now (a light added there gets it) -> its words ('627W'),
+    None when that is the power it has (or share is None: a power typed stays)."""
+    if share is None or o.kind != "light" or o.data is None or o.data.kind == "sun":
+        return None
+    d = _aim_distance(scene, o)
+    if d is None or not math.isfinite(d):
+        return None
+    new = auto_power(o.data.kind, d, share)
+    if abs(new - float(o.data.power)) <= 1e-6 * max(1.0, new):
+        return None
+    o.data.power = new
+    return _power_words(o.data.kind, new)
+
+
+def inside_note(scene: Scene, o: Obj) -> Optional[str]:
+    """A light (not a sun: it has no place, only a way) whose point is inside a part's box: 'main is inside product
+    (z 0..0.6): it lights it from inside. above it: light spot main --at 0,0,2.6 --aim product' (2 m over its top,
+    aimed at it: the line re-places the light, and one whose power light picked gets the power for there: repower).
+    None when it is outside every box."""
+    if o.kind != "light" or o.data is None or o.data.kind == "sun":
+        return None
+    hit = box_around(scene, scene.world_matrix(o)[:3, 3])
+    if hit is None:
+        return None
+    x, lo, hi = hit
+    at = np.array([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, float(hi[2]) + 2.0])
+    line = f"light {o.data.kind} {shlex.quote(o.name)} --at {_v3(at)} --aim {shlex.quote(x.name)}"
+    return f"{o.name} is inside {x.name} ({z_span(lo, hi)}): it lights it from inside. above it: {line}"
+
+
+def stored_target(scene: Scene, o: Obj) -> Optional[Tuple[np.ndarray, str]]:
+    """Where a light or a camera was aimed (meta['aim']: an object, whose centre may have moved since, a point, or
+    'scene', a light's scene centre) -> (the point, words: "'product' (0,0,0.3)"), else None."""
+    a = o.meta.get("aim") if isinstance(o.meta, dict) else None
+    if isinstance(a, (list, tuple)) and len(a) == 3:
+        try:
+            p = np.asarray(a, dtype=np.float64)
+        except (TypeError, ValueError):
+            return None
+        return (p, _v3(p)) if np.all(np.isfinite(p)) else None
+    if isinstance(a, str) and a in scene.objects and a != o.name:
+        if o.kind == "camera":
+            from .camera import _aim_point                  # (a camera aims at a part's middle, low)
+            p = _aim_point(scene, a)
+        else:
+            b = scene.bounds(scene.objects[a], geometry_only=False)
+            if b is None:
+                return None
+            p = (b[0] + b[1]) / 2.0
+        return np.asarray(p, dtype=np.float64), f"'{a}' ({_v3(p)})"
+    if a == "scene" and o.kind == "light":
+        p = scene_frame(scene)[0]
+        return p, _v3(p)
+    return None
+
+
+def aimed_at(scene: Scene, o: Obj, target, tol_deg: float = 2.0) -> bool:
+    """A light or camera points at target (its own -z, the way both look, within tol_deg)."""
+    m = scene.world_matrix(o)
+    d = np.asarray(target, dtype=np.float64) - m[:3, 3]
+    f = m[:3, :3] @ np.array([0.0, 0.0, -1.0])
+    n = float(np.linalg.norm(d)) * float(np.linalg.norm(f))
+    return n > 1e-12 and float(np.dot(d, f)) / n >= math.cos(math.radians(tol_deg))
+
+
+def aim_before(scene: Scene, o: Obj) -> Optional[Tuple[np.ndarray, str]]:
+    """Before a light or a still camera moves: what it was aimed at, when it points there now -> (the point to aim at
+    after the move: the object's centre now, or the point; words). It points where a command last aimed it
+    (meta['aim_at']; else, from older files, stored_target). None when nothing is stored, it was turned away since
+    (it keeps its turn), it is a camera with a camera move, or a parented one."""
+    if o.kind not in ("light", "camera") or o.parent or o.data is None or \
+            (o.kind == "camera" and getattr(o.data, "anim", None) is not None):
+        return None
+    got = stored_target(scene, o)
+    a = o.meta.get("aim_at") if isinstance(o.meta, dict) else None
+    try:
+        last = np.asarray(a, dtype=np.float64) if isinstance(a, (list, tuple)) and len(a) == 3 else None
+    except (TypeError, ValueError):
+        last = None
+    if last is not None and np.all(np.isfinite(last)):
+        if not aimed_at(scene, o, last):
+            return None
+        named = isinstance(o.meta.get("aim"), str) and o.meta.get("aim") in scene.objects
+        return got if got is not None and named else (last, _v3(last))
+    return got if got is not None and aimed_at(scene, o, got[0]) else None
+
+
+def reaim(scene: Scene, o: Obj, target) -> bool:
+    """After a move: turn a light or a camera to look at target again from where it is now (False when it sits on
+    it)."""
+    pos = np.asarray(scene.world_matrix(o)[:3, 3], dtype=np.float64)
+    target = np.asarray(target, dtype=np.float64)
+    if float(np.linalg.norm(target - pos)) < 1e-6:
+        return False
+    if o.kind == "camera":
+        from .camera import _place
+        _place(scene, o, pos, target)
+    else:
+        o.rotation = aim_euler(pos, target)
+    o.meta["aim_at"] = [float(v) for v in target]
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -458,15 +632,21 @@ def light_cmd(scene: Scene, kind, name=None, power="auto", color=WHITE, at=AT_AU
         msg += f", {clabel + ' ' if clabel else ''}{color_to_hex(rgb)}"
     if notes:
         msg += f" ({'; '.join(notes)})"
+    inside = inside_note(scene, o)
+    if inside:
+        msg += f". {inside}"
     return Result(msg, data={"name": o.name, "kind": kind, "power": pw, "location": [float(x) for x in pos],
                              "target": [float(x) for x in target], "role": role})
 
 
 def _edit_light(scene, o, kind, pw_val, pw_rel, rgb, clabel, at, aim, size, angle, ctr, notes):
-    """Change only what was typed. Everything is checked before the light is touched."""
+    """Change only what was typed. Everything is checked before the light is touched. A light re-placed or re-aimed
+    whose power light picked on its own gets the power for how far it is now ('627W for its new distance': repower);
+    a power typed stays."""
     L = o.data
     changes: List[str] = []
     kind_changed = kind != L.kind
+    share = auto_share(scene, o)                # (before anything moves: was its power light's own?)
     pos = np.asarray(at if at is not None else o.location, dtype=np.float64)
     if aim is not None:
         target, tdesc, meta = _resolve_aim(scene, aim, ctr)
@@ -488,6 +668,7 @@ def _edit_light(scene, o, kind, pw_val, pw_rel, rgb, clabel, at, aim, size, angl
         o.meta["aim"] = meta
     if reaim:
         o.rotation = aim_euler(pos, target)
+        o.meta["aim_at"] = [float(x) for x in target]
         changes.append(f"aimed at {tdesc}")
     if pw_val is not None:
         L.power = _nice(min(MAX_POWER, L.power * pw_val)) if pw_rel else _clamp_power(pw_val)
@@ -495,6 +676,10 @@ def _edit_light(scene, o, kind, pw_val, pw_rel, rgb, clabel, at, aim, size, angl
     elif kind_changed:                  # 500 W means nothing to a sun: re-default for the new kind
         L.power = auto_power(L.kind, dist)
         changes.append(_power_words(L.kind, L.power))
+    elif reaim:                         # (light's own power, picked for where it was: the one for here now)
+        now = repower(scene, o, share)
+        if now:
+            changes.append(f"{now} for its new distance")
     if rgb is not None:
         L.color = tuple(float(x) for x in rgb)
         changes.append(f"{clabel + ' ' if clabel else ''}{color_to_hex(L.color)}")
@@ -509,6 +694,9 @@ def _edit_light(scene, o, kind, pw_val, pw_rel, rgb, clabel, at, aim, size, angl
                       f"Give --power, --color, --at or --aim to change it", changed=False,
                       data={"name": o.name})
     extra = f" ({'; '.join(notes)})" if notes else ""
+    inside = inside_note(scene, o) if at is not None else None      # (re-placed: said where it went)
+    if inside:
+        extra += f". {inside}"
     return Result(f"light '{o.name}': {', '.join(changes)}{extra}",
                   data={"name": o.name, "kind": L.kind, "power": L.power,
                         "location": [float(x) for x in o.location]})

@@ -44,7 +44,7 @@ def line(c) -> str:
     (help <command> lists them), and the whole summary."""
     pos = [a for a in c.args if not a.flag]
     head = " ".join([c.name] + [_usage(a) for a in pos])
-    if len(pos) < len(c.args):
+    if any(a.flag and not a.hidden for a in c.args):          # (hidden flags are read, never listed)
         head += " .."
     return f"{head} - {c.summary}"
 

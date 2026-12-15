@@ -32,6 +32,7 @@ import traceback
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import registry
+from . import rig as _rig
 from .registry import (C3DError, Result, find_command, object_hint, parse, parse_ex, split_line,  # noqa: F401
                        split_script)
 from .scene import Scene, copy_mode
@@ -248,6 +249,7 @@ class Session:
         dirty_before = self.dirty
         snap = sc.copy() if (dirty_before and cmd.mutates and sc is not None) else None
         self._replaced = None
+        tracked = _rig.before(sc) if (cmd.mutates and sc is not None) else None   # (kept skeletons: rig.py)
         try:
             out = cmd.fn(sc, **kwargs) if cmd.needs_scene else cmd.fn(**kwargs)
         except C3DError as e:
@@ -262,9 +264,12 @@ class Session:
             notes.append(self._replaced)
             self._replaced = None
         res = out if isinstance(out, Result) else Result(str(out) if out is not None else f"ok {cmd.name}")
+        rig_notes, rig_changed = _rig.after(sc, tracked, cmd.name) if tracked and self._scene is sc else ([], False)
+        notes += rig_notes
         if notes:
             res = dataclasses.replace(res, message=_with_notes(res.message, notes))
         changed = cmd.mutates if res.changed is None else res.changed
+        changed = changed or rig_changed
         if changed:
             self.dirty = True
         return res

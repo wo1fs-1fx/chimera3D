@@ -684,3 +684,122 @@ def test_lowpoly_clusters_the_rest_when_seams_lock_it(tmp_path):
     assert ok and "so the rest was clustered" in res[-1]["message"], res[-1]["message"]
     m = Scene.load(path).objects["ball"].data
     assert m.n_faces <= 153 and not m.smooth
+
+
+# ----------------------------------------------------------------------------- bone influences (rig.py, R5)
+
+import rigkit                       # noqa: E402  (tests/rigkit.py: rigged glTF files; pytest puts tests/ on the path)
+
+
+def _median_edge(P, F):
+    P = np.asarray(P, np.float64)
+    return float(np.median(np.linalg.norm(P[F[:, 1]] - P[F[:, 0]], axis=1)))
+
+
+@pytest.mark.parametrize("mode", ["collapse", "cluster"])
+def test_keep_source_names_an_input_vertex_near_each_output_vertex(mode):
+    P, F = icosphere(5)
+    r = S.simplify(P, F, len(F) // 4, mode=mode, keep_source=True)
+    assert r.source is not None and r.source.shape == (len(r.positions),)
+    assert r.source.min() >= 0 and r.source.max() < len(P)
+    d = np.linalg.norm(r.positions - P[r.source], axis=1)
+    assert d.max() < 3 * _median_edge(P, F), d.max() / _median_edge(P, F)
+    assert S.simplify(P, F, len(F) // 4, mode=mode).source is None            # (only when asked)
+
+
+def test_keep_source_through_cluster_then_collapse_and_never_the_accelerator(monkeypatch):
+    P, F = icosphere(5)
+    monkeypatch.setattr(S, "COLLAPSE_MAX", 4000)
+    monkeypatch.setattr(S, "_accelerated", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no accelerator")))
+    r = S.simplify(P, F, 2000, keep_source=True)
+    assert r.info.get("pre_cluster") and len(r.faces) <= 2000 * 1.02 + 2
+    d = np.linalg.norm(r.positions - P[r.source], axis=1)
+    assert d.max() < 6 * _median_edge(P, F)
+    same = S.simplify(P, F, len(F) + 5, keep_source=True)                    # (nothing to do: each vertex itself)
+    assert np.array_equal(same.source, np.arange(len(P)))
+
+
+def test_decimate_keeps_a_rig_through_its_survivors(tmp_path, c3d):
+    src = rigkit.rigged_glb(tmp_path / "r.glb", rings=40, seg=24)
+    assert c3d(f"import {src} character")[0]
+    before = c3d.load().objects["character"].data
+    ok, res = c3d(f"decimate character 0.25; export {tmp_path / 'o.glb'}")
+    assert ok and "; skeleton and 2 animations kept" in res[0]["message"], res[0]["message"]
+    sc = c3d.load()
+    o = sc.objects["character"]
+    m = o.data
+    assert sc.rig_of(o) is not None and m.n_faces <= 0.25 * before.n_faces + 2
+    rows = {tuple(r) for r in np.hstack([before.joints, before.weights])}
+    assert all(tuple(r) in rows for r in np.hstack([m.joints, m.weights]))        # (every row an original's)
+    assert int(m.joints.max()) < 3 and np.allclose(m.weights.sum(axis=1), 1.0, atol=1e-6)
+    doc, _ = rigkit.read(tmp_path / "o.glb")
+    assert len(doc["skins"]) == 1 and len(doc["animations"]) == 2
+    from chimera3d.io import load_file
+    back = load_file(str(tmp_path / "o.glb"))
+    assert np.abs(back.objects["body"].data.positions - sc.world_positions64(o)).max() < 1e-5   # (its file's name)
+    ok, res = c3d("lowpoly character 200")
+    assert ok and res[-1]["message"].endswith("; skeleton and 2 animations kept"), res[-1]["message"]
+
+
+def test_survivors_never_take_the_bones_of_a_part_close_by():
+    # two tubes 1 mm apart, each on its own bone: a survivor keeps its own tube's bone (the nearest vertex of the
+    # other tube may be closer than one of its own after a collapse)
+    n, seg = 30, 16
+    a = np.linspace(0, 2 * np.pi, seg, endpoint=False)
+    rings = []
+    for x0 in (0.0, 0.201):
+        for i in range(n):
+            rings.append(np.stack([x0 + 0.1 * np.cos(a), 0.1 * np.sin(a), np.full(seg, i / (n - 1))], 1))
+    P = np.concatenate(rings)
+    F = []
+    for t in range(2):
+        for i in range(n - 1):
+            for k in range(seg):
+                p, q = t * n * seg + i * seg + k, t * n * seg + i * seg + (k + 1) % seg
+                F += [[p, q, p + seg], [q, q + seg, p + seg]]
+    F = np.array(F)
+    tube = np.repeat([0, 1], n * seg)
+    J = np.zeros((len(P), 4), np.uint16)
+    J[:, 0] = tube
+    m = Mesh(positions=P, faces=F, joints=J, weights=np.tile([[1.0, 0, 0, 0]], (len(P), 1)))
+    out, _ = S.simplify_mesh(m, len(F) // 6)
+    side = (out.positions[:, 0] > 0.1).astype(int)          # (which tube each output vertex is on)
+    assert np.array_equal(out.joints[:, 0], side)
+
+
+def test_a_split_seam_keeps_each_sides_bones():
+    # A1: a tube of two rigid pieces whose rings at z 0.5 lie on one spot, the upper piece's on bone 1 and the lower's
+    # on bone 0 (no uvs to tell them apart): welding by position gave both rings one side's bones
+    n, seg = 21, 12
+    a = np.linspace(0, 2 * np.pi, seg, endpoint=False)
+    P = np.concatenate([np.stack([0.1 * np.cos(a), 0.1 * np.sin(a), np.full(seg, i / (n - 1))], 1) for i in range(n)])
+    F = np.array([f for i in range(n - 1) for k in range(seg) for f in
+                  ([i * seg + k, i * seg + (k + 1) % seg, (i + 1) * seg + k],
+                   [i * seg + (k + 1) % seg, (i + 1) * seg + (k + 1) % seg, (i + 1) * seg + k])])
+    mid = 10 * seg
+    P = np.concatenate([P, P[mid:mid + seg]])                   # (the upper piece's own ring on the same spot)
+    up = F.min(axis=1) >= mid
+    twin = np.arange(len(P))
+    twin[mid:mid + seg] = n * seg + np.arange(seg)
+    F[up] = twin[F[up]]
+    J = np.zeros((len(P), 4), np.uint16)
+    J[np.unique(F[up]), 0] = 1
+    m = Mesh(positions=P, faces=F, joints=J, weights=np.tile([[1.0, 0, 0, 0]], (len(P), 1)))
+    assert len(np.unique(S.bone_groups(m.joints, m.weights))) == 2
+    for mode in ("collapse", "cluster"):
+        for target in (len(F) // 2, len(F) // 5):
+            out, _ = S.simplify_mesh(m, target, mode=mode)
+            jf = out.joints[:, 0][out.faces]
+            assert out.n_faces <= target + 2 and not (jf != jf[:, :1]).any(), mode   # (no face on both pieces)
+            if mode == "collapse":                       # (and each on its own side: clustering moves the points)
+                zc = out.positions[out.faces][:, :, 2].mean(axis=1)
+                assert (jf[:, 0] == (zc > 0.5)).all()
+
+
+def test_recipe_lowpoly_keeps_the_skeleton_in_its_file(tmp_path, c3d):
+    src = rigkit.rigged_glb(tmp_path / "r.glb", rings=40, seg=24)
+    ok, res = c3d(f"import {src} character; recipe lowpoly character tris=300")
+    assert ok, res[-1]["message"]
+    out = [f for r in res for f in (r.get("files") or []) if f.endswith(".glb")][0]
+    doc, _ = rigkit.read(out)
+    assert len(doc["skins"]) == 1 and [a["name"] for a in doc["animations"]] == ["walk", "idle"]

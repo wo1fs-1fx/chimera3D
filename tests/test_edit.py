@@ -471,7 +471,9 @@ def test_clean_reports_and_removes(tmp_path):
     assert "degenerate" in msg and "duplicate" in msg and "unused verts" in msg
     assert np.all(np.isfinite(out.positions)) and aligned(out)
     assert out.n_faces == s.n_faces + 12
-    assert "already clean" in go(path, "clean junk")
+    msg = go(path, "clean junk")
+    assert "already clean" in msg
+    assert "; 1 small loose piece remains (12 tris, 0.017m across): clean junk --bits removes it" in msg, msg
 
 
 def test_clean_removes_tiny_specks(tmp_path):
@@ -521,6 +523,70 @@ def test_solidify_outward_and_plane(tmp_path):
     t = mesh_of(path, "tube")
     assert mu.signed_volume(t.positions, t.faces) > 0 and np.linalg.norm(t.positions[:, :2], axis=1).max() > 0.54
     assert "non-zero" in fail(path, "solidify plane 0")
+
+
+@pytest.mark.parametrize("setup,normal", [
+    ("add plane floor 1; size floor 4,4", (0, 0, 1)),                                     # scale 4,4,1
+    ("add plane floor 1; size floor 3,0.5; rotate floor x 30", (0, -0.5, 0.75 ** 0.5)),   # uneven and tilted
+    ("add plane floor 1 --upright; size floor 2,-,0.25", (0, -1, 0)),                     # standing, scale 2,1,0.25
+    ("add plane floor 1; scale floor -2,1,1", (0, 0, 1)),                                 # mirrored
+])
+def test_cm7_solidify_is_world_metres_on_a_stretched_object(tmp_path, setup, normal):
+    """CM7: solidify divided the thickness by the mean scale and offset along the object's own normals, so after
+    'add plane floor 1; size floor 4,4' 'solidify floor -0.1' made a 0.04 m slab and said '0.1m thick'. It measures
+    across the surface as it stands in the world now: the real slab is the metres asked, on any scale or turn."""
+    path = str(tmp_path / "s.c3d")
+    ok, res = run(f"{setup}; solidify floor -0.1", scene=path)
+    assert ok and res[-1]["message"].startswith("solidify floor: 0.1m thick (outward)"), res[-1]["message"]
+    sc = Scene.load(path)
+    o = sc.objects["floor"]
+    m = sc.world_matrix(o)
+    p = np.asarray(o.data.positions, float) @ m[:3, :3].T + m[:3, 3]
+    d = p @ np.asarray(normal, float)
+    assert np.isclose(d.max() - d.min(), 0.1, atol=1e-6), d.max() - d.min()
+    assert d.min() > -1e-6                                  # (outward: from the face up, as it shows)
+
+
+@pytest.mark.parametrize("setup,t", [
+    ("add cube box 1; scale box 2,1,0.5", -0.05),
+    ("add cube box 1; scale box 10,1,1", -0.05),
+    ("add cube box 1; scale box 2,1,0.5; rotate box z 30", -0.05),     # (measured along its own sides)
+    ("add cube box 1", -0.1),                                          # (a unit cube was 1.22x1.27x1.22 too)
+    ("add cube box 1; scale box 2,1,0.5", 0.05),                       # (inward: the inner walls)
+])
+def test_f12_solidify_gives_each_wall_of_a_box_the_thickness_asked(tmp_path, setup, t):
+    """Review F12: solidify said '0.05m thick', but a box scaled 2,1,0.5 grew 0.023, 0.062 and 0.091 m on its sides
+    (corner normals weighted by face area). Each face plane around a corner now moves by the thickness asked, so every
+    wall of a box, stretched, turned or not, is the metres the answer says."""
+    path = str(tmp_path / "s.c3d")
+    ok, res = run(f"{setup}; solidify box {t}", scene=path)
+    assert ok and res[-1]["message"].startswith(f"solidify box: {abs(t):g}m thick"), res[-1]["message"]
+    sc = Scene.load(path)
+    o = sc.objects["box"]
+    m = sc.world_matrix(o)
+    p = np.asarray(o.data.positions, float) @ m[:3, :3].T + m[:3, 3]
+    turn = np.radians(30 if "rotate" in setup else 0)
+    axes = np.array([[np.cos(turn), np.sin(turn), 0], [-np.sin(turn), np.cos(turn), 0], [0, 0, 1]])
+    side = [float(v) for v in setup.split("scale box ")[1].split(";")[0].split(",")] if "scale" in setup else [1, 1, 1]
+    n = len(p) // 2                                       # (the first half is the surface it had, the rest the offset)
+    d = p @ axes.T
+    outer, inner = (d[n:], d[:n]) if t < 0 else (d[:n], d[n:])
+    assert np.allclose(outer.max(0) - outer.min(0), np.asarray(side) + 2 * abs(t) * (t < 0), atol=1e-6), \
+        outer.max(0) - outer.min(0)
+    assert np.allclose(inner.max(0) - inner.min(0), np.asarray(side) - 2 * abs(t) * (t > 0), atol=1e-6), \
+        inner.max(0) - inner.min(0)
+
+
+def test_cm7_sizes_flat_note_line_runs_as_written_on_a_stretched_object(tmp_path):
+    """CM7: size's note for a stretched flat object gave 'apply plate; solidify plate -0.05' (solidify measured along
+    its own axes); with world metres the line is solidify alone, and it makes what the note says."""
+    path = str(tmp_path / "s.c3d")
+    ok, res = run("add disc plate 1; material plate gold; size plate 2,1,0.05", scene=path)
+    msg = res[-1]["message"]
+    assert ok and msg.endswith("to make it 0.05m thick: solidify plate -0.05)") and "apply" not in msg, msg
+    ok, res = run("solidify plate -0.05", scene=path)
+    lo, hi = Scene.load(path).bounds("plate")
+    assert ok and np.allclose(lo, [-1, -0.5, 0], atol=1e-6) and np.allclose(hi, [1, 0.5, 0.05], atol=1e-6), (lo, hi)
 
 
 # ---------------------------------------------------------------- cut
@@ -627,7 +693,9 @@ def test_mirror_no_copy_flips_in_place(tmp_path):
 # ---------------------------------------------------------------- robustness
 
 @pytest.mark.parametrize("line", ["merge {n}", "normals {n}", "smooth {n}", "subdivide {n}", "fill-holes {n}",
-                                  "clean {n}", "solidify {n} 0.01", "noise {n}", "mirror {n}", "normals {n} flip"])
+                                  "clean {n}", "solidify {n} 0.01", "noise {n}", "mirror {n}", "normals {n} flip",
+                                  "cut {n} bottom 0.01", "clean {n} --slab", "cut {n} z 0.001", "info {n}",
+                                  "cut {n} bottom 10% below", "cut {n} x 50% both", "clean {n} --bits --slab"])
 def test_degenerate_inputs_do_not_crash(tmp_path, line):
     empty = Mesh(positions=np.zeros((0, 3)), faces=np.zeros((0, 3)))
     single = Mesh(positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]], faces=[[0, 1, 2]])
@@ -826,7 +894,10 @@ def test_clean_bits_removes_floating_bits_and_keeps_bigger_pieces(c3d):
     assert ok, res[-1]
     before = c3d.load().objects["ball"].data.n_faces
     ok, res = c3d("clean ball")                          # plain clean: these are no specks (too many triangles)
-    assert ok and "loose bits" not in res[-1]["message"]
+    msg = res[-1]["message"]
+    assert ok and "loose bits" not in msg
+    assert "3 small loose pieces remain (" in msg and "clean ball --bits removes them" in msg, msg   # (bench R5:
+    assert c3d.load().objects["ball"].data.n_faces == before          # tree-bits) ... said, and still there
     ok, res = c3d("clean ball --bits")
     msg = res[-1]["message"]
     assert ok and "3 loose bits" in msg and "kept 1 loose piece too big to be bits" in msg, msg
@@ -844,9 +915,544 @@ def test_clean_bits_leaves_one_piece_alone(c3d):
 
 
 def test_cut_says_where_along_the_object_it_cut(c3d):
-    # a cut meant 3 cm up from a model's bottom, typed from z=0 on a model that starts at z=-0.5, shows as the top half
-    ok, res = c3d("add cube box 1 --at 0,0,-0.5; cut box z 0.03 above")
+    # a cut meant 3 cm up from a model's bottom, typed from z=0 on a model that starts at z=-0.5, is refused now
+    # (test_cut_refuses_a_floor_height_meant_from_its_bottom); typed with --force it shows as the top half
+    ok, res = c3d("add cube box 1 --at 0,0,-0.5; cut box z 0.03 above --force")
     msg = res[-1]["message"]
     assert ok and "(it spanned z -0.5..0.5): kept above, the top 47% of it" in msg, msg
     ok, res = c3d("add cube slab 1; cut slab z 0.9 below")
     assert ok and "kept below, the bottom 90% of it" in res[-1]["message"]
+
+
+# ---------------------------------------------------------------- bone influences (rig.py) through mesh edits
+
+def _rigged_mesh(unused=True):
+    """A strip of 2x10 quads with bone rows by x, plus (optionally) 3 vertices no face uses: what clean removes."""
+    xs = np.linspace(0, 1, 11)
+    p = [[x, y, 0.0] for y in (0.0, 0.1) for x in xs]
+    f = [[i, i + 1, i + 12] for i in range(10)] + [[i, i + 12, i + 11] for i in range(10)]
+    if unused:
+        p += [[5, 5, 5], [5.001, 5, 5], [5, 5.001, 5]]
+    p = np.array(p)
+    j = np.zeros((len(p), 4), np.uint16)
+    j[:, 0] = np.minimum((p[:, 0] * 3).astype(int), 2)
+    j[:, 1] = 3
+    w = np.zeros((len(p), 4), np.float32)
+    w[:, 0], w[:, 1] = 0.75, 0.25
+    return Mesh(positions=p, faces=np.array(f), joints=j, weights=w)
+
+
+def test_take_vertices_keep_faces_and_concat_carry_bone_rows_by_index():
+    m = _rigged_mesh()
+    k = mu.keep_faces(m, np.arange(18))
+    assert k.n_verts == 22 and np.array_equal(k.joints, m.joints[:22]) and np.array_equal(k.weights, m.weights[:22])
+    c = mu.concat_meshes([k, k])
+    assert np.array_equal(c.joints, np.concatenate([k.joints, k.joints]))
+    bare = Mesh(positions=k.positions, faces=k.faces)
+    assert mu.concat_meshes([k, bare]).joints is None                        # (only when every part has them)
+    assert "joints" not in mu.VERT_ATTRS and set(mu.skin_attrs(m)) == {"joints", "weights"}
+
+
+def test_merge_keeps_shared_rows_and_blends_different_ones_to_the_top_four():
+    m = Mesh(positions=[[0, 0, 0], [0, 0, 0], [1, 0, 0], [1, 0, 0]], faces=[[0, 2, 3]],
+             joints=[[1, 2, 0, 0], [1, 2, 0, 0], [3, 0, 0, 0], [4, 5, 6, 7]],
+             weights=[[0.6, 0.4, 0, 0], [0.6, 0.4, 0, 0], [1, 0, 0, 0], [0.4, 0.3, 0.2, 0.1]])
+    out, _ = mu.merge_vertex_groups(m, np.array([0, 0, 1, 1]), 2, drop_bad_faces=False)
+    assert out.joints[0].tolist() == [1, 2, 0, 0] and out.weights[0].tolist() == m.weights[0].tolist()   # (exact)
+    assert out.joints[1].tolist() == [3, 4, 5, 6]                            # (7 has the least: left out)
+    assert np.allclose(out.weights[1], np.array([1.0, 0.4, 0.3, 0.2]) / 1.9) and abs(out.weights[1].sum() - 1) < 1e-6
+
+
+def test_clean_and_merge_keep_a_rigged_mesh_rows(tmp_path):
+    sc = Scene()
+    o = sc.add(Obj("strip", "mesh", _rigged_mesh()))
+    o.meta["rig"] = {"key": "r", "skin": 0, "inst": 0, "bones": 4, "animations": 0}
+    sc.rigs["r"] = (b"{}", b"")
+    path = str(tmp_path / "s.c3d")
+    sc.save(path)
+    ok, res = run("clean strip", scene=path)
+    assert ok, res[-1]["message"]
+    m = Scene.load(path).objects["strip"].data
+    assert m.n_verts == 22 and np.array_equal(m.joints, _rigged_mesh().joints[:22])
+    ok, res = run("merge strip 0.5", scene=path)        # (welds the strip down to a few vertices: rows follow)
+    m = Scene.load(path).objects["strip"].data
+    assert ok and m.joints is not None and np.allclose(m.weights.sum(axis=1), 1.0, atol=1e-6)
+
+
+def test_cut_both_gives_each_piece_the_characters_skeleton(tmp_path, c3d):
+    # (cut ... both makes the piece below a new object: it is part of the same character, as separate's pieces are,
+    # so both pieces keep the skeleton, each vertex with its nearest original's rows; never a silent static half)
+    import rigkit
+    src = rigkit.rigged_glb(tmp_path / "r.glb")
+    assert c3d(f"import {src} character")[0]
+    before = c3d.load().objects["character"].data
+    rows = {tuple(r) for r in np.hstack([before.joints, before.weights.round(6)])}
+    ok, res = c3d("cut character z 0.9 both; info")
+    assert ok, res[-1]["message"]
+    sc = c3d.load()
+    up, down = sc.objects["character"], sc.objects["character_below"]
+    assert sc.rig_of(up) is not None and sc.rig_of(down) is not None
+    assert (up.meta["rig"]["key"], up.meta["rig"]["inst"]) == (down.meta["rig"]["key"], down.meta["rig"]["inst"])
+    assert res[-1]["message"].count("rigged (3 bones, 2 animations)") == 2, res[-1]["message"]
+    for m in (up.data, down.data):                    # (every row an original vertex's)
+        assert all(tuple(r) in rows for r in np.hstack([m.joints, m.weights.round(6)]))
+    out = tmp_path / "o.glb"
+    assert c3d(f"export {out}")[0]
+    doc, _ = rigkit.read(out)
+    assert len(doc["skins"]) == 1 and [doc["nodes"][i]["skin"] for i in rigkit.mesh_nodes(doc)] == [0, 0]
+
+
+def test_a_rigged_character_on_a_slab_keeps_its_skeleton_through_the_slab_edits(tmp_path, c3d):
+    """Where the rig and edit workstreams meet: a generator's character fused to its slab, rigged and textured. Its
+    summary line reads size, centre and bottom, the slab, its origin, its look and the skeleton last; clean --slab,
+    cut bottom and decimate keep the skeleton (each new vertex with an original vertex's rows), and the export writes
+    the skin and both clips."""
+    import rigkit
+    from PIL import Image
+    src = rigkit.rigged_glb(tmp_path / "robot_on_slab.glb", slab=True)
+    Image.new("RGB", (16, 16), (200, 120, 40)).save(tmp_path / "wood.png")
+    assert c3d(f"import {src} robot; texture robot {tmp_path / 'wood.png'}")[0]
+    sc = c3d.load()
+    line = sc.describe_object(sc.objects["robot"])
+    assert line == ("robot        mesh   444 tris size 1.20x1.20x1.83m center 0,0,0.88 bottom z=-0.03 on a 3 cm slab "
+                    "1.20x1.20m (part of the mesh) origin 0,0,0 mat skin(textured matte) rigged (3 bones, "
+                    "2 animations)"), line
+    stage = sc.add(Obj(name="stage", kind="empty"))             # (turned, hidden, parented: the skeleton still last)
+    o = sc.objects["robot"]
+    o.rotation, o.visible, o.parent = (0.0, 0.0, 30.0), False, stage.name
+    tail = sc.describe_object(o).split("mat skin(textured matte) ", 1)[1]
+    assert tail == "rot 0,0,30 hidden parent stage rigged (3 bones, 2 animations)", tail
+    sc = c3d.load()
+    before = sc.objects["robot"].data
+    rows = {tuple(r) for r in np.hstack([before.joints, before.weights.round(6)])}
+    for edit, says in (("clean robot --slab", "clean robot: cut off a 3 cm slab 1.20x1.20m (12 tris)"),
+                       ("cut robot bottom 0.03", "cut robot 3 cm off its bottom"),
+                       ("decimate robot 50%", "decimate robot: 444 -> 222 tris (50%); skeleton and 2 animations kept")):
+        ok, res = c3d(edit)
+        assert ok and res[-1]["message"].startswith(says) and "static" not in res[-1]["message"], res[-1]["message"]
+        sc = c3d.load()
+        o = sc.objects["robot"]
+        assert sc.rig_of(o) is not None and o.meta["rig"]["animations"] == 2, edit
+        assert all(tuple(r) in rows for r in np.hstack([o.data.joints, o.data.weights.round(6)])), edit
+        if edit != "decimate robot 50%":
+            assert mu.slab_of(sc, o) is None and abs(sc.bounds(o)[0][2]) < 0.005, edit       # the slab is gone
+        out = tmp_path / "o.glb"
+        assert c3d(f"export {out} --obj robot")[0]
+        doc, _ = rigkit.read(out)
+        assert len(doc["skins"]) == 1 and len(doc["animations"]) == 2 and doc.get("textures"), edit
+        assert c3d("undo")[0]
+
+
+# ================================================================ bench R5: a generator's slab, cuts from the bottom, bits
+# (slab-robot: 'cut robot z 0.03' on a robot spanning z -0.28..0.28 kept its top 44%, 'delete robot_on_slab.glb' and
+# 'separate robot' found nothing; tree-bits: plain 'clean tree' left 12 floating pieces without a word)
+
+def slab_robot(levels=3):
+    """A 3D generator's robot on its floor: a 2 x 2 m slab 3 cm thick (subdivided, as generators make them dense)
+    under a 0.4 x 0.3 x 0.5 m box standing on it; z -0.28..0.25."""
+    from chimera3d.ops.edit import subdivide_once
+    slab = box(2, 2, 0.03, center=(0, 0, -0.265))
+    for _ in range(levels):
+        slab = subdivide_once(slab, False)
+    return mu.concat_meshes([slab, box(0.4, 0.3, 0.5)])
+
+
+def turned_z(m, deg):
+    a = np.radians(deg)
+    r = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
+    return Mesh(positions=m.positions @ r.T, faces=m.faces)
+
+
+def xy_size(m):
+    lo, hi = mu.bbox(m.positions)
+    return (hi - lo)[:2]
+
+
+def scene_in(tmp_path, sub, objs):
+    """make_scene in a folder of its own (several scenes in one test)."""
+    (tmp_path / sub).mkdir()
+    return make_scene(tmp_path / sub, objs)
+
+
+def test_base_slab_finds_a_generator_floor():
+    m = slab_robot()
+    s = mu.base_slab(m.positions, m.faces)
+    assert s is not None and abs(s["thickness"] - 0.03) < 0.002, s
+    assert abs(s["width"] - 2) < 0.01 and abs(s["depth"] - 2) < 0.01 and abs(s["bottom"] + 0.28) < 1e-6
+    assert abs(s["rest_w"] - 0.4) < 0.02 and abs(s["rest_d"] - 0.3) < 0.02 and abs(s["rest_h"] - 0.5) < 0.01
+    assert abs(s["top"] + 0.25) < 1e-6 and s["top"] < s["plane"] < -0.247
+    assert mu.slab_words(s) == "a 3 cm slab 2.00x2.00m"
+    assert mu.base_slab(m.positions, m.faces) == s                       # the same every time (a fixed seed)
+    assert mu.base_slab(turned_z(m, 45).positions, m.faces)["thickness"] == pytest.approx(0.03, abs=0.002)
+    low = mu.concat_meshes([box(2, 2, 0.03, center=(0, 0, -0.265)), box(0.4, 0.3, 0.5)])   # an 8-corner slab
+    assert mu.base_slab(low.positions, low.faces)["thickness"] == pytest.approx(0.03, abs=0.002)
+    table = mu.concat_meshes([box(1.2, 0.8, 0.05, center=(0, 0, 0.725))] +
+                             [box(0.05, 0.05, 0.7, center=(x * 0.55, y * 0.35, 0.35)) for x in (-1, 1) for y in (-1, 1)])
+    statue = mu.concat_meshes([uv_sphere(64, 128), box(2, 2, 0.3, center=(0, 0, -1.2)), box(2, 2, 2, center=(4, 0, 0))])
+    wall = grid(10)
+    wall.positions = wall.positions[:, [0, 2, 1]] + np.float32([0, 0.5, 0.5])          # standing at y=0.5, z 0..1
+    for name, x in [("sphere", uv_sphere()), ("cube", box()), ("plate", box(2, 2, 0.03)), ("grid", grid(10)),
+                    ("tube", open_cylinder()), ("table", table), ("statue", statue),
+                    ("floor and wall", mu.concat_meshes([grid(10), wall]))]:
+        assert mu.base_slab(x.positions, x.faces) is None, name
+    for bad in (np.zeros((0, 3)), np.full((5, 3), np.nan), np.zeros((4, 3))):          # never an error
+        assert mu.base_slab(bad, np.zeros((0, 3), int)) is None
+
+
+def test_slab_of_is_kept_on_the_mesh_until_its_arrays_or_place_change():
+    sc = Scene()
+    o = sc.add(Obj(name="robot", kind="mesh", data=slab_robot()))
+    s = mu.slab_of(sc, o)
+    memo = o.data._slab_memo
+    assert s["tris"] == 770 and mu.slab_of(sc, o) == s and o.data._slab_memo is memo      # read again: kept
+    s["thickness"] = 9.0                                                  # (a copy: the kept answer stays)
+    assert mu.slab_of(sc, o)["thickness"] == pytest.approx(0.03, abs=0.002)
+    assert sc.copy().summary() == sc.summary()                            # a copy reads the same
+    o.location = (0.0, 0.0, 1.0)                                          # moved: found again, in world z
+    assert mu.slab_of(sc, o)["bottom"] == pytest.approx(0.72) and o.data._slab_memo is not memo
+    o.data.positions = o.data.positions * np.float32(2)                    # new arrays: found again
+    assert mu.slab_of(sc, o)["thickness"] == pytest.approx(0.06, abs=0.004)
+    o.data.faces = o.data.faces[-12:]                    # new faces: the box alone (the slab's vertices unused)
+    assert mu.slab_of(sc, o) is None
+    assert mu.slab_of(sc, sc.add(Obj(name="pts", kind="points", data=None))) is None
+
+
+def test_cut_bottom_and_top_measure_from_the_object(c3d):
+    ok, res = c3d("add cube box 1 --at 0,0,-0.5; cut box bottom 0.1")
+    assert ok and "cut box 10 cm off its bottom (at z=-0.4; it spanned z -0.5..0.5): kept above" in res[-1]["message"]
+    lo, hi = c3d.load().bounds("box")
+    assert np.isclose(lo[2], -0.4) and np.isclose(hi[2], 0.5)
+    ok, res = c3d("add cube b2 1; cut b2 top 0.25")                     # top keeps what is below by default
+    assert ok and "kept below, the bottom 75% of it" in res[-1]["message"]
+    assert np.allclose(c3d.load().bounds("b2")[1][2], 0.75)
+    ok, res = c3d("add cube b3 1; cut b3 top 0.25 above")                 # ... unless keep is typed
+    assert ok and np.allclose([c3d.load().bounds("b3")[0][2], c3d.load().bounds("b3")[1][2]], [0.75, 1])
+    ok, res = c3d("cut box bottom 2")
+    assert not ok and "give a height inside it (it is 0.9m tall), like: cut box bottom 0.03" in res[-1]["message"]
+    ok, res = c3d("cut all base 0.1")                                     # 'base' = bottom; 'all': each its own
+    assert ok and len(res[-1]["message"].splitlines()) == 3
+    sc = c3d.load()
+    assert [round(float(sc.bounds(n)[0][2]), 3) for n in ("box", "b2", "b3")] == [-0.3, 0.1, 0.85]
+
+
+def test_cut_bottom_takes_a_slab_off_cleanly(tmp_path):
+    path = make_scene(tmp_path, {"robot": slab_robot()})
+    msg = go(path, "cut robot bottom 0.03")
+    m = mesh_of(path, "robot")
+    assert np.allclose(xy_size(m), [0.4, 0.3], atol=1e-4)                # the robot alone: no sheet of the slab
+    assert -0.2499 <= m.positions[:, 2].min() <= -0.247
+    assert "just above its slab's top so none of the slab is left" in msg and "its slab (2.00x2.00m, 770 tris) is gone" \
+        in msg, msg
+    path2 = scene_in(tmp_path, "b", {"robot": slab_robot()})
+    msg = go(path2, "cut robot z -0.25")                                   # right on its top: moved just over it
+    assert np.allclose(xy_size(mesh_of(path2, "robot")), [0.4, 0.3], atol=1e-4) and "is gone" in msg
+    path3 = scene_in(tmp_path, "c", {"robot": slab_robot()})
+    msg = go(path3, "cut robot z -0.25 --force")                           # exactly as typed: its top face stays
+    assert np.allclose(xy_size(mesh_of(path3, "robot")), [2, 2]) and "may be left as a thin sheet" in msg
+
+
+def test_cut_says_a_slab_layer_is_left(tmp_path):
+    path = make_scene(tmp_path, {"robot": slab_robot()})
+    msg = go(path, "cut robot bottom 0.01 --cap")
+    assert "a 2 cm layer of its slab is left: clean robot --slab cuts it off" in msg and "capped" in msg, msg
+    assert "found no slab" not in go(path, "clean robot --slab")          # (the layer left reads as a slab)
+    assert np.allclose(xy_size(mesh_of(path, "robot")), [0.4, 0.3], atol=1e-4)
+
+
+def test_cut_bottom_both_splits_off_the_slab(tmp_path):
+    path = make_scene(tmp_path, {"robot": slab_robot()})
+    msg = go(path, "cut robot bottom 0.03 both --cap")
+    sc = Scene.load(path)
+    assert np.allclose(xy_size(sc.objects["robot"].data), [0.4, 0.3], atol=1e-4)
+    assert np.allclose(xy_size(sc.objects["robot_below"].data), [2, 2])
+    assert "robot_below holds its slab (2.00x2.00m)" in msg and aligned(sc.objects["robot_below"].data)
+
+
+def test_cut_refuses_a_floor_height_meant_from_its_bottom(c3d, tmp_path):
+    ok, res = c3d("add cube box 1 --at 0,0,-0.5; cut box z 0.03 above")
+    msg = res[-1]["message"]
+    assert not ok and "cut box: not cut. z=0.03 is 0.53m above its bottom (it spans z -0.5..0.5), so only its top " \
+                      "47% would stay" in msg, msg
+    assert "to cut 3 cm off its bottom: cut box bottom 0.03; to cut at world z=0.03 anyway: cut box z 0.03 --force" in msg
+    m = c3d.load().objects["box"].data
+    lo, hi = c3d.load().bounds("box")
+    assert m.n_faces == 12 and np.isclose(lo[2], -0.5) and np.isclose(hi[2], 0.5)       # nothing changed
+    ok, res = c3d("cut box z 0.03 --cap")
+    assert not ok and "cut box bottom 0.03 --cap;" in res[-1]["message"] and "z 0.03 --cap --force" in res[-1]["message"]
+    path = make_scene(tmp_path, {"robot": slab_robot()})                 # on a slab: it names clean --slab too
+    msg = fail(path, "cut robot z 0.03")
+    assert "it stands on a 3 cm slab 2.00x2.00m (part of its mesh): clean robot --slab cuts that off; " \
+           "cut robot bottom 0.03 cuts 3 cm off its bottom; to cut at world z=0.03 anyway: cut robot z 0.03 --force" \
+           in msg, msg
+    assert mesh_of(path, "robot").n_faces == slab_robot().n_faces
+
+
+def test_cut_guard_leaves_world_cuts_alone(tmp_path, c3d):
+    path = make_scene(tmp_path, {"ball": uv_sphere()})                      # z -1..1: 0.3 is a world height
+    assert "capped" in go(path, "cut ball z 0.3 --cap")
+    ok, res = c3d("add cube g 1; cut g z 0.05")                             # on the floor: z is its height already
+    assert ok and "kept above, the top 95% of it" in res[-1]["message"]
+    ok, res = c3d("new; add cube a 1 --at 0,0,-0.5; add cube b 1 --at 3,0,-0.5; cut all z 0.03")   # across many
+    assert ok and len(res[-1]["message"].splitlines()) == 2
+    for line in ("cut a z 0.03 both", "cut a z 0.03 below", "cut a x 0.03", "cut a z 0", "cut a z -0.2",
+                 "cut a z 0.2"):                                            # (0.2: past 10% of its height)
+        ok, res = c3d("new; add cube a 1 --at 0,0,-0.5; " + line)
+        assert ok and "not cut" not in res[-1]["message"], (line, res[-1]["message"])
+
+
+def test_cut_on_a_floating_model_names_the_bottom_form(c3d):
+    ok, res = c3d("add cube box 1 --at 0,0,2; cut box z 0.03")
+    msg = res[-1]["message"]
+    assert ok and "nothing to cut, it is all above z=0.03 (z 2..3); its bottom is at z=2: to cut 3 cm off its " \
+                  "bottom: cut box bottom 0.03" in msg, msg
+    assert c3d.load().objects["box"].data.n_faces == 12
+
+
+def test_clean_slab_cuts_off_the_floor_and_caps(tmp_path, c3d):
+    path = make_scene(tmp_path, {"robot": with_attrs(slab_robot())})
+    msg = go(path, "clean robot --slab")
+    m = mesh_of(path, "robot")
+    assert np.allclose(xy_size(m), [0.4, 0.3], atol=1e-4) and -0.2495 < m.positions[:, 2].min() < -0.247
+    assert open_edges(m) == (0, 0) and aligned(m)
+    assert msg.startswith("clean robot: cut off a 3 cm slab 2.00x2.00m (770 tris) at z=-0.249, capped (+6 tris); ")
+    assert "780 -> 20 tris, now 0.40x0.30x0.50m, bottom z=-0.25" in msg, msg
+    assert "no slab" not in msg and "loose piece" not in msg
+    sc = Scene()
+    sc.add(Obj(name="robot", kind="mesh", data=slab_robot()))
+    sc.add(Obj(name="ball", kind="mesh", data=uv_sphere(center=(5, 0, 0))))
+    sc.save(c3d.scene_path)
+    assert c3d("clean robot --slab")[0] and c3d.load().objects["robot"].data.n_faces == 20
+    ok, res = c3d("undo")
+    assert ok and c3d.load().objects["robot"].data.n_faces == 780          # one undo point
+    ok, res = c3d("clean ball --slab")
+    assert not ok and "clean ball --slab: found no slab at its bottom (a thin layer much wider than the rest); nothing " \
+                      "was changed. to cut a height off its bottom: cut ball bottom 0.03" in res[-1]["message"]
+    ok, res = c3d("clean all --slab")
+    msg = res[-1]["message"]
+    assert ok and "cut off robot's 3 cm slab 2.00x2.00m (770 tris)" in msg and "; no slab under ball" in msg, msg
+    sc = c3d.load()
+    assert sc.objects["ball"].data.n_faces == uv_sphere().n_faces and sc.objects["robot"].data.n_faces == 20
+    ok, res = c3d("clean all --slab")
+    assert not ok and "clean all --slab: found no slab under any mesh (robot, ball); nothing was changed" in \
+        res[-1]["message"]
+
+
+def test_clean_slab_then_names_bits_left_or_takes_them(tmp_path):
+    from chimera3d.ops.edit import subdivide_once
+    robot = box(0.4, 0.3, 0.5)
+    for _ in range(3):                                   # 768 tris: a 12-triangle bit is under 5% of them
+        robot = subdivide_once(robot, False)
+    slab = mu.keep_faces(slab_robot(), np.arange(768))  # (the slab alone)
+    bot = mu.concat_meshes([slab, robot, box(0.02, 0.02, 0.02, center=(0.5, 0, 0.1))])   # + a bit floating over it
+    path = make_scene(tmp_path, {"robot": bot})
+    msg = go(path, "clean robot --slab")
+    assert msg.endswith("; 1 small loose piece remains (12 tris, 0.035m across): clean robot --bits removes it"), msg
+    path = scene_in(tmp_path, "b", {"robot": bot})
+    msg = go(path, "clean robot --slab --bits")
+    assert "removed 1 loose bits (12 tris" in msg and "cut off a 3 cm slab" in msg and "remains" not in msg, msg
+    assert np.allclose(xy_size(mesh_of(path, "robot")), [0.4, 0.3], atol=1e-4)
+
+
+def test_clean_slab_cuts_again_when_a_sheet_is_left(tmp_path, monkeypatch):
+    """A plane that misses the slab's top (a detector off by a few mm) leaves a sheet as wide as the slab: clean cuts
+    again one margin higher (twice at most), and says so when it is still wide."""
+    real = mu.mesh_slab
+
+    def low(m, wm, drop=0.003):
+        s = real(m, wm)
+        if s is not None:
+            s.update(plane=s["top"] - drop, margin=0.002)
+        return s
+    monkeypatch.setattr(mu, "mesh_slab", low)
+    path = make_scene(tmp_path, {"robot": slab_robot()})
+    msg = go(path, "clean robot --slab")
+    assert np.allclose(xy_size(mesh_of(path, "robot")), [0.4, 0.3], atol=1e-4) and "at z=-0.249" in msg, msg
+    monkeypatch.setattr(mu, "mesh_slab", lambda m, wm: low(m, wm, drop=0.02))
+    path = scene_in(tmp_path, "b", {"robot": slab_robot()})
+    msg = go(path, "clean robot --slab")
+    assert "; a thin sheet of its slab may be left (it is still 1.97x1.97m wide): clean robot --slab once more cuts it off" \
+        in msg, msg
+    assert "at z=-0.266" in msg                                           # (cut again twice: 2 mm higher each)
+
+
+def test_slab_on_a_noisy_top_and_turned(tmp_path):
+    m = slab_robot(levels=4)
+    p = m.positions.copy()
+    top = (np.abs(p[:, 2] + 0.25) < 1e-6) & ((np.abs(p[:, 0]) > 0.21) | (np.abs(p[:, 1]) > 0.16))
+    p[top, 2] += np.random.default_rng(1).uniform(-0.003, 0.003, top.sum()).astype(np.float32)   # a rough top
+    path = make_scene(tmp_path, {"robot": Mesh(positions=p, faces=m.faces), "turned": turned_z(slab_robot(), 30)})
+    go(path, "move turned 5,0,0; clean all --slab")
+    sc = Scene.load(path)
+    assert np.allclose(xy_size(sc.objects["robot"].data), [0.4, 0.3], atol=1e-3)
+    lo, hi = sc.bounds("turned")
+    assert np.all(hi[:2] - lo[:2] < 0.52)                                # (0.4 x 0.3 turned 30 degrees: 0.5 x 0.46)
+
+
+def test_summary_has_the_slab_and_nothing_for_plain_meshes(tmp_path):
+    sc = Scene()
+    sc.add(Obj(name="robot", kind="mesh", data=slab_robot()))
+    for name, m in (("ball", uv_sphere()), ("cube", box()), ("tree", mu.concat_meshes([open_cylinder(), uv_sphere(
+            center=(0, 0, 1.5))]))):
+        sc.add(Obj(name=name, kind="mesh", data=m))
+    lines = sc.summary().splitlines()
+    assert lines[1].endswith("bottom z=-0.28 on a 3 cm slab 2.00x2.00m (part of the mesh)"), lines[1]
+    assert not any("slab" in ln for ln in lines[2:]) and sc.summary() == sc.summary()
+
+
+def test_slab_speed(tmp_path):
+    m = slab_robot(levels=6)                                              # 49,164 tris, the slab 49,152 of them
+    t0 = time.perf_counter()
+    assert mu.base_slab(m.positions, m.faces) is not None
+    assert time.perf_counter() - t0 < 0.1
+    big = _big_sphere()                                                   # no slab: the quick exit
+    t0 = time.perf_counter()
+    assert mu.base_slab(big.positions, big.faces) is None
+    assert time.perf_counter() - t0 < 0.05
+    path = make_scene(tmp_path, {"robot": m})
+    t0 = time.perf_counter()
+    go(path, "clean robot --slab")
+    assert time.perf_counter() - t0 < 3.0 and mesh_of(path, "robot").n_faces == 20
+
+
+def test_plain_clean_names_floating_bits_for_all(tmp_path):
+    def with_bits(n, at):
+        return mu.concat_meshes([uv_sphere(32, 64, center=at)] + [box(0.02, 0.02, 0.02, center=(at[0] + 1.3, 0.2 * i, 0))
+                                                                  for i in range(n)])
+    path = make_scene(tmp_path, {"tree": with_bits(3, (0, 0, 0)), "rock": with_bits(2, (5, 0, 0)), "ball": uv_sphere()})
+    msg = go(path, "clean all")
+    assert msg == "clean all (3 meshes): already clean (8,956 tris); small loose pieces remain on tree (3), rock (2): " \
+                  "clean all --bits removes them", msg
+    assert sum(o.data.n_faces for o in Scene.load(path).objects.values()) == 8_956       # nothing removed
+    msg = go(path, "clean tree")
+    assert msg.endswith("; 3 small loose pieces remain (36 tris, the biggest 0.035m across): clean tree --bits removes "
+                        "them"), msg
+    assert go(path, "clean ball") == "clean ball: already clean (960 tris)"             # one piece: no note
+    msg = go(path, "clean all --bits")
+    assert "5 loose bits" in msg and "remain" not in msg
+
+
+def test_length_words_read_as_a_model_reads_them():
+    assert [mu.length_words(t) for t in (0.0005, 0.004, 0.03, 0.0349, 0.3, 0.999, 1.99, 2.0, 1500.0)] == \
+        ["0.5 mm", "4 mm", "3 cm", "3 cm", "30 cm", "1 m", "1.99 m", "2 m", "1,500 m"]
+
+
+# ---------------------------------------------------------------- review fixes: bits on a slab, slices kept, %, snaps
+
+def model_on_slab(bits=0):
+    """A model that is a piece of its own (not welded) on a dense generator slab: the slab holds 98% of the triangles
+    and is far wider, so measured against it the 0.3 m model reads as a bit; plus small boxes floating by it."""
+    from chimera3d.ops.edit import subdivide_once
+    slab = box(2, 2, 0.03, center=(0, 0, -0.265))
+    for _ in range(5):
+        slab = subdivide_once(slab, False)                         # 12,288 tris
+    ball = uv_sphere(8, 16, r=0.15, center=(0.013, 0.007, -0.11))  # 224 tris, sunk 1 cm into the slab
+    return mu.concat_meshes([slab, ball] + [box(0.02, 0.02, 0.02, center=(0.3, 0.1 * i, 0.0)) for i in range(bits)])
+
+
+def test_bits_on_a_slab_are_measured_against_the_model_on_it(tmp_path):
+    """Plain clean named the model itself as a loose piece (the slab was the main piece), and the line it gave,
+    clean <obj> --bits, removed the model and kept the slab. On a slab, pieces are measured by what stands on it."""
+    from chimera3d.ops.edit import remove_bits
+    m = model_on_slab()
+    assert remove_bits(m)[1]["bits"] == 1                          # (measured against the slab: the model is a bit)
+    path = make_scene(tmp_path, {"robot": m})
+    assert go(path, "clean robot") == "clean robot: already clean (12,512 tris)"
+    assert go(path, "clean robot --bits") == "clean robot: already clean (12,512 tris)"
+    assert mesh_of(path, "robot").n_faces == 12_512                # the model is still there
+    path = scene_in(tmp_path, "b", {"robot": model_on_slab(bits=3)})
+    msg = go(path, "clean robot")                                   # floating bits by the model are still named ...
+    assert msg.endswith("; 3 small loose pieces remain (36 tris, the biggest 0.035m across): clean robot --bits "
+                        "removes them"), msg
+    msg = go(path, "move robot 0,0,2; clean robot --bits")          # ... and taken, and only they (world z: moved)
+    assert "removed 3 loose bits (36 tris" in msg, msg
+    m = mesh_of(path, "robot")
+    assert m.n_faces == 12_512 and np.isclose(m.positions[:, 2].max(), 0.04, atol=1e-4)
+    msg = go(path, "clean robot --slab")
+    assert np.allclose(xy_size(mesh_of(path, "robot")), [0.3, 0.3], atol=0.02) and "loose piece" not in msg, msg
+
+
+def test_cut_that_keeps_the_measured_slice_says_so(c3d, tmp_path):
+    """'cut robot bottom 0.03 below' answered '3 cm off its bottom ... kept below', and only the slab was left. A cut
+    that keeps the slice it measured says so first; one that would keep little but a slab is refused (no undo)."""
+    ok, res = c3d("add cube box 1; cut box top 0.25 above")
+    assert ok and res[-1]["message"] == "cut box 25 cm down from its top (at z=0.75; it spanned z 0..1): kept above, " \
+                                        "only its top 25 cm (25% of its height), 12 -> 14 tris; all of it below that " \
+                                        "is gone", res[-1]["message"]
+    ok, res = c3d("add cube b2 1; cut b2 bottom 0.25 below --cap")
+    assert ok and "cut b2 25 cm up from its bottom (at z=0.25; " in res[-1]["message"] and \
+        "kept below, only its bottom 25 cm (25% of its height), 12 -> " in res[-1]["message"] and \
+        ", capped (+" in res[-1]["message"] and res[-1]["message"].endswith(" tris); all of it above that is gone")
+    ok, res = c3d("add cube b3 1; cut b3 z 0.75 bottom")                 # bottom/top where keep goes: that side
+    assert ok and "kept below" in res[-1]["message"] and np.isclose(c3d.load().bounds("b3")[1][2], 0.75)
+    path = make_scene(tmp_path, {"robot": slab_robot()})
+    for line in ("cut robot bottom 0.03 below", "cut robot z -0.25 bottom", "cut robot top 0.5"):
+        msg = fail(path, line)
+        assert "cut robot: not cut. under z=-0.25 there is little but its slab (3 cm thick, 2.00x2.00m, part of its " \
+               "mesh), so keeping below would leave that and drop the model standing on it. to keep the model: " in \
+               msg and "clean robot --slab cuts off just the slab; to keep the slab anyway: " in msg, (line, msg)
+    assert msg.endswith("to keep the model: cut robot top 0.5 above, or clean robot --slab cuts off just the slab; "
+                        "to keep the slab anyway: cut robot top 0.5 below --force"), msg
+    assert mesh_of(path, "robot").n_faces == 780                        # nothing changed
+    assert go(path, "cut robot z -0.1 below").startswith("cut robot at z=-0.1")   # (the model's lower part stays)
+    path = scene_in(tmp_path, "b", {"robot": slab_robot()})
+    msg = go(path, "cut robot bottom 0.03 below --force")
+    assert msg.startswith("cut robot 3 cm up from its bottom (at z=-0.25; it spanned z -0.28..0.25): kept below, only "
+                          "its bottom 3 cm (6% of its height)") and \
+        msg.endswith("; what is left is little but its slab (2.00x2.00m): the model on it is gone"), msg
+    assert np.allclose(xy_size(mesh_of(path, "robot")), [2, 2])
+    path = scene_in(tmp_path, "c", {"robot": slab_robot(), "crate": box(center=(4, 0, 0.5))})
+    msg = go(path, "cut all bottom 0.03 below")                          # (several: said, not refused)
+    assert "what is left is little but its slab (2.00x2.00m): the model on it is gone" in msg, msg
+
+
+def test_cut_moves_only_a_plane_on_a_slab_top_never_into_a_pedestal(tmp_path):
+    """The snap window was a quarter of the slab's thickness: on a 25 cm pedestal, a cut 5 cm under its top meant to
+    keep 5 cm of it was moved over it, and the whole pedestal went. It is at most 1 cm now."""
+    statue = mu.concat_meshes([uv_sphere(r=0.3, center=(0, 0, 0.3)), uv_sphere(r=0.25, center=(0, 0, 0.95)),
+                               box(1.2, 1.2, 0.25, center=(0, 0, -0.125))])
+    path = make_scene(tmp_path, {"statue": statue})
+    msg = go(path, "cut statue bottom 0.2")
+    assert np.isclose(mesh_of(path, "statue").positions[:, 2].min(), -0.05, atol=1e-6)
+    assert "just above" not in msg and "a 5 cm layer of its slab is left: clean statue --slab cuts it off" in msg, msg
+    path = scene_in(tmp_path, "b", {"statue": statue})
+    msg = go(path, "cut statue bottom 0.245")                            # 5 mm under its top: onto it
+    assert "(at z=0.003, just above its slab's top so none of the slab is left;" in msg and "is gone" in msg, msg
+    assert np.allclose(xy_size(mesh_of(path, "statue")), [0.6, 0.6], atol=0.01)
+
+
+def test_cut_reads_a_percent_as_a_share_of_its_own_size(tmp_path):
+    """'cut robot bottom 10%' cut 10 cm whatever its height: a percent is a share of each object's own size now."""
+    path = make_scene(tmp_path, {"tall": box(1, 1, 2, center=(0, 0, 1)), "low": box(1, 1, 1, center=(3, 0, -0.5))})
+    msg = go(path, "cut tall bottom 10%")
+    assert msg.startswith("cut tall 10% of its height (20 cm) off its bottom (at z=0.2; it spanned z 0..2): kept above")
+    assert np.isclose(Scene.load(path).bounds("tall")[0][2], 0.2)
+    msg = go(path, "cut all top 10%")                                     # each its own height
+    sc = Scene.load(path)
+    assert np.isclose(sc.bounds("tall")[1][2], 1.82) and np.isclose(sc.bounds("low")[1][2], -0.1), msg
+    msg = go(path, "cut low z 5%")                  # (z under the floor, yet a share is no world height: not refused)
+    assert "(5% of its height from its bottom; it spanned z -1..-0.1)" in msg, msg
+    assert np.isclose(Scene.load(path).bounds("low")[0][2], -0.955)
+    msg = go(path, "cut tall x 25% both")
+    assert "at x=-0.25 (25% of its width from its left;" in msg, msg
+    assert np.isclose(Scene.load(path).bounds("tall")[0][0], -0.25)
+    assert "give one between 0% and 100%, like: cut tall bottom 10%" in fail(path, "cut tall bottom 150%")
+    msg = go(path, "cut tall top 10% above")
+    assert "kept above, only its top 10% (" in msg, msg
+    ok, res = run("ask 'cut tall bottom 12.5%' --dry", scene=path)     # (ask's own line keeps it a percent)
+    assert ok and res[-1]["data"]["lines"] == ["cut tall bottom 12.5%"], res[-1]
+
+
+def test_clean_slab_with_no_slab_names_the_line_without_it(tmp_path):
+    """--slab with no slab refused everything, the --bits typed with it too, and offered only a cut."""
+    tree = mu.concat_meshes([uv_sphere(32, 64)] + [box(0.02, 0.02, 0.02, center=(1.3, 0.2 * i, 0)) for i in range(3)])
+    path = make_scene(tmp_path, {"tree": tree})
+    msg = fail(path, "clean tree --bits --slab")
+    assert msg.endswith("clean tree --slab: found no slab at its bottom (a thin layer much wider than the rest); "
+                        "nothing was changed. without --slab, clean tree --bits removes 3 loose bits (36 tris); to cut "
+                        "a height off its bottom: cut tree bottom 0.03"), msg
+    assert fail(path, "clean all --slab --bits").endswith(
+        "found no slab under any mesh (tree); nothing was changed. without --slab, clean all --bits removes 3 loose "
+        "bits (36 tris)")
+    assert "nothing was changed; 3 small loose pieces remain (36 tris, the biggest 0.035m across): clean tree --bits " \
+           "removes them; to cut a height off its bottom: cut tree bottom 0.03" in fail(path, "clean tree --slab")
+    assert mesh_of(path, "tree").n_faces == tree.n_faces

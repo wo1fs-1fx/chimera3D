@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import difflib
 import os
-from typing import Dict, List, Optional
+import shlex
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
 from ..registry import Arg, C3DError, Result, command
-from ..scene import Obj, Scene
+from ..scene import Obj, Scene, range_note
 from .. import io as c3dio
 from ..io import convert as cv
 
@@ -185,7 +186,19 @@ def _load(file: str, session, name: Optional[str], frame: str):
     used = used_note(file, path)
     if used:
         c3dio.add_note(sc, used)
+    _mark_file(sc, path)
     return path, sc
+
+
+def _mark_file(sc: Scene, path: str) -> None:
+    """Each object read from a model file keeps that file's name in meta['file'] (a .c3d scene's objects keep
+    their own), so a command given the file name for an object says which object came from it."""
+    if path.lower().endswith(".c3d"):
+        return
+    for o in sc.objects.values():
+        if not isinstance(o.meta, dict):
+            o.meta = {}
+        o.meta["file"] = os.path.basename(path)
 
 
 # --------------------------------------------------------------------------
@@ -206,6 +219,7 @@ def open_cmd(scene: Scene, file: str, frame: str = "auto", session=None):
         session.replace_scene(sc)
     else:                                   # direct Python use: replace in place
         scene.objects, scene.materials, scene.images = sc.objects, sc.materials, sc.images
+        scene.rigs = sc.rigs
         scene.fps, scene.frame_start, scene.frame_end = sc.fps, sc.frame_start, sc.frame_end
         scene.active_camera, scene.meta, scene.world = sc.active_camera, sc.meta, sc.world
     objs = list(sc.objects.values())
@@ -257,8 +271,14 @@ def save_cmd(scene: Scene, file: Optional[str] = None, session=None):
     ext = os.path.splitext(path)[1].lower()
     if ext and ext != ".c3d" and ext in [".glb", ".gltf", ".obj", ".ply", ".stl", ".splat", ".spz"]:
         res = c3dio.save_file(scene, path, fmt=ext.lstrip("."))
-        return Result(f"saved as {ext.lstrip('.')} {_size(res['bytes'])} (save writes .c3d; 'export' has more "
-                      f"options)", data={k: res[k] for k in ("path", "format", "bytes")}, files=res["files"])
+        notes = _rig_notes(scene, c3dio.resolve_objects(scene, None), "blender", res["format"], [res["info"]],
+                           os.path.splitext(os.path.basename(res["path"]))[0])       # (a skeleton it did not write)
+        msg = f"saved as {ext.lstrip('.')} {_size(res['bytes'])} (save writes .c3d; 'export' has more options)"
+        data = {k: res[k] for k in ("path", "format", "bytes", "files")}
+        if notes:
+            msg += "\n" + _notes_line(notes)
+            data["notes"] = notes
+        return Result(msg, data=data, files=res["files"])
     if ext != ".c3d":
         path = path + ".c3d"
     path = os.path.abspath(path)
@@ -268,6 +288,7 @@ def save_cmd(scene: Scene, file: Optional[str] = None, session=None):
     tmp = Scene(fps=scene.fps, frame_start=scene.frame_start, frame_end=scene.frame_end, world=scene.world,
                 active_camera=scene.active_camera, meta={k: v for k, v in scene.meta.items() if k != "io_notes"})
     tmp.objects, tmp.materials, tmp.images = scene.objects, scene.materials, scene.images
+    tmp.rigs = scene.rigs
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp.save(path)
@@ -275,7 +296,7 @@ def save_cmd(scene: Scene, file: Optional[str] = None, session=None):
         raise C3DError(f"cannot write {path}: {e.strerror or e}. pick another folder")
     s = scene.stats()
     return Result(f"saved a copy: {s['objects']} objects, {_size(os.path.getsize(path))}",
-                  data={"path": path, "bytes": os.path.getsize(path)}, files=[path])
+                  data={"path": path, "bytes": os.path.getsize(path), "files": [path]}, files=[path])
 
 
 @command("export", group="file", summary="write a file for Blender, Mixxer or the web",
@@ -283,31 +304,44 @@ def save_cmd(scene: Scene, file: Optional[str] = None, session=None):
                Arg("target", "choice", "who opens it", default="blender", choices=list(c3dio.TARGETS)),
                Arg("format", "choice", "file type; auto writes the smallest that fits", default="auto",
                    choices=FORMAT_CHOICES, flag=True),
-               Arg("obj", "obj", "object name or all", default="all", flag=True),
+               Arg("obj", "obj", "object name, a list like a,b (or a..c, a*), or all", default="all", flag=True,
+                   many=True),                         # ('--obj crate lantern': both)
                Arg("frame", "choice", "axes for 3DGS .ply/.splat (auto = opencv)", default="auto", choices=FRAMES,
                    flag=True),
                Arg("draco", "bool", "also try a Draco GLB made by Blender (slower)", default=False, flag=True)],
          mutates=False, example="export rock mixxer", aliases=["write"])
 def export_cmd(scene: Scene, file: Optional[str] = None, format: str = "auto", target: str = "blender",
-               obj: str = "all", frame: str = "auto", draco: bool = False, session=None):
+               obj: str = "all", frame: str = "auto", draco: bool = False, session=None, given=frozenset()):
     target = c3dio.normalize_target(target)
+    named = "target" in given or target != "blender"     # the answer names a target only when one was asked for
     fmt = c3dio.normalize_format(format)
-    names: Optional[List[str]] = None if (obj or "all").lower() in ("all", "*", "everything") else [obj]
-    notes: List[str] = []
+    passed: List[Tuple[str, str]] = []                       # (what a range passed over: a rail among posts)
+    names: Optional[List[str]] = None if (obj or "all").lower() in ("all", "*", "everything") else \
+        [o.name for o in scene.pick(obj, skipped=passed)]     # (a list, a range or a wildcard: crate,crate_2)
+    if file and names is None and _names_objects(file):       # 'export crate,box' / crate..box / crate*: those
+        try:                                                   # objects (as --obj reads them), not a file name
+            names, file = [o.name for o in scene.pick(file, skipped=passed)], None
+        except C3DError:
+            pass                                               # (a part that names nothing: a file name after all)
+    notes: List[str] = [range_note(passed)] if passed else []
     filler = None
     # near-misses in the file slot: 'export all', 'export rock' (an object), 'export for mixxer' (a filler
     # word: no file name), 'export mixxer' (a target), 'export glb' (a format)
     if file and not os.path.splitext(file)[1] and "/" not in file and os.sep not in file:
         word = file.strip().lower()
         hit = {n.lower(): n for n in scene.objects}.get(word)
+        if hit is None and scene.by_file_name(word) is not None:     # (a part as its file calls it, as Scene.get)
+            hit = scene.by_file_name(word).name
         if word in ("all", "*", "everything"):
             file = None
         elif hit and names is None:
             names, file = [hit], None
+        elif hit and hit not in names:                         # 'export crate --obj lantern': a file named crate
+            notes.append(f"{hit} is an object, but here it names the file: for both, export --obj {obj},{hit}")
         elif hit is None and word in FILLER:
             filler, file = word, None
         elif hit is None and word in c3dio.TARGETS + ("mixer",) and target == "blender":
-            target, file = c3dio.normalize_target(word), None
+            target, file, named = c3dio.normalize_target(word), None, True
         elif hit is None and word in c3dio.FORMATS and word != "c3d" and fmt is None:
             fmt, file = word, None
     objs = c3dio.resolve_objects(scene, names)
@@ -320,11 +354,6 @@ def export_cmd(scene: Scene, file: Optional[str] = None, format: str = "auto", t
             shown = ", ".join(o.name for o in clouds[:3]) + (f" +{len(clouds) - 3} more" if len(clouds) > 3 else "")
             notes.append(f"left out {shown}: Mixxer takes one mesh; export them for blender")
     geo = [o for o in objs if o.kind in cv.GEOMETRY]
-    rigged = [o.name for o in geo if isinstance(o.meta, dict) and isinstance(o.meta.get("rig"), dict)]
-    if rigged:
-        # (the file had a skeleton: what is written is the static mesh, which a request to keep the rig should know)
-        notes.append(f"{', '.join(rigged[:3])}: a static mesh, without the skeleton and animations its file had "
-                     f"(Chimera3D does not keep rigs)")
     if len(objs) == 1 or len(geo) == 1:
         stem = cv.slugify((geo or objs)[0].name)
     else:
@@ -368,7 +397,7 @@ def export_cmd(scene: Scene, file: Optional[str] = None, format: str = "auto", t
         side = set(c3dio.extra_files(info))            # the mixxer photo is listed on its own line
         main = [f for f in res["files"] if os.path.basename(f) not in side]
         side_bytes = int((info.get("photo") or {}).get("bytes", 0)) if side else 0
-        line = f"exported {what} for {target}: {res['format']} {_size(res['total_bytes'] - side_bytes)}"
+        line = f"exported {what}{_for(target, named)}: {res['format']} {_size(res['total_bytes'] - side_bytes)}"
         if len(main) > 1:
             line += f" in {len(main)} files"
         if swapped:
@@ -382,11 +411,13 @@ def export_cmd(scene: Scene, file: Optional[str] = None, format: str = "auto", t
             notes.append("no Draco for web (Chimera's chat viewer shows plain GLB only)")
         elif draco:
             notes.append(f"Draco is tried with the automatic format only: export {stem} --draco")
+        notes += _rig_notes(scene, objs, target, res["format"], [info], stem)
         lines = [line, _details(info, target), _photo_line(info), _notes_line(notes), _size_note(main, objs, target)]
         lines = [x for x in lines if x]
         return Result("\n".join(lines), data={"path": res["path"], "format": res["format"], "bytes": res["bytes"],
                                               "candidates": [{"format": res["format"], "bytes": res["bytes"]}],
-                                              "target": target, "notes": notes}, files=res["files"])
+                                              "target": target, "files": list(res["files"]), "notes": notes,
+                                              **_names_data([info])}, files=res["files"])
     res = c3dio.export_smallest(scene, base_path, objects=[o.name for o in objs], target=target,
                                 allow_blender=bool(draco), **opts)
     groups = res["groups"]
@@ -395,7 +426,7 @@ def export_cmd(scene: Scene, file: Optional[str] = None, format: str = "auto", t
         win = g["format"] + ("+draco" if g.get("variant") == "draco" else "")
         who = what if len(groups) == 1 else (", ".join(g["objects"][:3]) +
                                              (f" +{len(g['objects']) - 3}" if len(g["objects"]) > 3 else ""))
-        line = f"exported {who} for {target}: {win} {_size(g['bytes'])}"
+        line = f"exported {who}{_for(target, named)}: {win} {_size(g['bytes'])}"
         cands = [c for c in g["candidates"] if c.get("bytes") is not None]
         more = []
         if len(cands) > 1:
@@ -407,9 +438,9 @@ def export_cmd(scene: Scene, file: Optional[str] = None, format: str = "auto", t
             line += " (" + "; ".join(more) + ")"
         for c in g["candidates"]:
             why = c.get("skipped")
-            if why == "off" and gi == 0:
+            if why == "off" and gi == 0:               # (only when Draco could be tried: no rig, no camera move)
                 line += "; add --draco to try a smaller Draco GLB"
-            elif why in DRACO_SKIPPED:
+            elif why in DRACO_SKIPPED and draco:       # (why not: only to an export that asked for it)
                 line += DRACO_SKIPPED[why]
         lines.append(line)
         if gi == 0 and det:
@@ -419,6 +450,7 @@ def export_cmd(scene: Scene, file: Optional[str] = None, format: str = "auto", t
             lines.append(ph)
     if swapped:
         notes.append(f".{swapped} cannot be written; wrote .{res['format']} (Blender and Mixxer read it)")
+    notes += _rig_notes(scene, objs, target, res["format"], [g["info"] for g in groups], stem)
     nl = _notes_line(notes)
     side = {f for g in groups for f in c3dio.extra_files(g["info"])}      # (the Mixxer photo: not the mesh)
     big = _size_note([f for f in res["files"] if os.path.basename(f) not in side], objs, target)
@@ -426,14 +458,80 @@ def export_cmd(scene: Scene, file: Optional[str] = None, format: str = "auto", t
     tail = [x for x in (nl, big) if x]                 # never cut off by the line limit
     lines = lines[:keep - len(tail)] + tail
     data = {"path": res["path"], "format": res["format"], "bytes": res["bytes"], "candidates": res["candidates"],
-            "target": target, "files": res["files"], "notes": notes}
+            "target": target, "files": res["files"], "notes": notes, **_names_data([g["info"] for g in groups])}
     return Result("\n".join(lines), data=data, files=res["files"])
 
 
+def _for(target: str, named: bool) -> str:
+    """' for mixxer' in export's answer when a target was asked for (typed, or a target word in the file slot);
+    nothing for the default (data['target'] still says which rules were used)."""
+    return f" for {target}" if named else ""
+
+
+def _names_data(infos: List[Dict]) -> Dict[str, Dict[str, str]]:
+    """{'names': {object: node name}} for the written glTF nodes not called what their object is (the name it had in
+    its file, gltf info['names']), for a harness that maps the scene's names to the file's; {} when there are none."""
+    names: Dict[str, str] = {}
+    for info in infos:
+        got = info.get("names") if isinstance(info, dict) else None
+        if isinstance(got, dict):
+            names.update(got)
+    return {"names": names} if names else {}
+
+
 FILLER = ("for", "to", "as", "the", "it", "please", "a", "my", "this")     # 'export for mixxer': no file name
+
+
+def _names_objects(word: str) -> bool:
+    """A word in export's file slot written as a list, range or wildcard of objects (crate,box / crate..box / crate*
+    / crate?): no folder in it and no model file's extension (os.path.splitext reads 'crate..box' as '.box')."""
+    w = str(word or "").strip()
+    ext = os.path.splitext(w)[1].lower().lstrip(".")
+    return bool(w) and "/" not in w and os.sep not in w and (ext not in c3dio.FORMATS and ext not in NO_WRITE) \
+        and w.lower() not in ("all", "*", "everything") and any(s in w for s in (",", "..", "*", "?"))
+
+
 DRACO_SKIPPED = {"no blender": "; Draco skipped (no Blender found)", "failed": "; Draco via Blender failed",
                  "camera animation": "; no Draco (it would lose the camera animation)",
+                 "rig": "; no Draco (Blender would re-sample its animations)",
                  "web": "; no Draco for web (Chimera's chat viewer shows plain GLB only)"}
+
+
+def _rig_notes(scene: Scene, objs: List[Obj], target: str, fmt: str, infos: List[Dict], stem: str) -> List[str]:
+    """What an export or save did with skeletons (rig.py), when it did not write them all: a format or target that
+    holds none (.obj .ply .stl, Mixxer), the writer's own notes (a skewed object, an unreadable rig), and meshes from
+    a rigged file written static because their skeleton was not kept on import, was lost, or a command dropped it
+    (not unrig: that one was asked for)."""
+    kept = [o for o in objs if scene.rig_of(o) is not None]
+    out: List[str] = [n for info in infos for n in (info.get("rig_notes") or [])]
+    out += _static_notes(scene, objs)
+    if not kept:
+        return out
+    nb, na = kept[0].rig_counts() or (0, 0)          # (hand-edited counts read as 0, never an error)
+    who = kept[0].name if len(kept) == 1 else ", ".join(o.name for o in kept[:3])
+    anims = f" and {na} animation{'s' if na != 1 else ''}" if na else ""
+    if target == "mixxer":
+        out.append(f"Mixxer takes a still mesh: {who} goes in without its skeleton{anims}")
+    elif fmt not in ("glb", "gltf", "c3d"):     # (a line that runs as written: save's stem, 'my char', in quotes)
+        out.append(f"{who}'s skeleton ({nb} bone{'s' if nb != 1 else ''}){anims} {'are' if na else 'is'} not in a "
+                   f".{fmt}: only .glb and .gltf hold {'them' if na else 'it'} (export {shlex.quote(stem + '.glb')} "
+                   f"keeps {'them' if na else 'it'})")
+    return out
+
+
+def _static_notes(scene: Scene, objs: List[Obj]) -> List[str]:
+    """'character is static: its skeleton of 3 bones and 2 animations were not kept on import' for the meshes written
+    without the skeleton their file had (as info says it; unrig's are left out: asked for), the first two."""
+    out: List[str] = []
+    for o in objs:
+        rig = o.meta.get("rig") if isinstance(o.meta, dict) else None
+        if o.kind != "mesh" or o.rig_counts() is None or scene.rig_of(o) is not None or rig.get("dropped") == "unrig":
+            continue
+        words = scene._rig_words(o)                   # ('(static: join dropped its skeleton of 3 bones ...)')
+        if words.startswith("(static: ") and words.endswith(")"):
+            out.append(f"{o.name} is static: {words[len('(static: '):-1]}")
+    more = len(out) - 2
+    return out[:2] + ([f"{more} more static mesh{'es' if more != 1 else ''}"] if more > 0 else [])
 
 
 CHIMERA_FILE_LIMIT = 30 * 1024 * 1024     # Chimera carries 32 MB a file; keep a little room
@@ -476,6 +574,15 @@ def _details(info: Dict, target: str = "") -> str:
         if info.get("index_type") and info.get("meshes", 1) == 1:
             s += f", {info['index_type']} indices"
         parts.append(s)
+    if info.get("skeletons"):                          # (kept skeletons written with their meshes: rig.py)
+        n, nb, na = int(info["skeletons"]), int(info.get("bones", 0)), int(info.get("clips", 0))
+        each = [int(x) for x in info.get("skeleton_bones") or [nb]]
+        lo = min(each + [nb])
+        bones = f"{nb} bone{'s' if nb != 1 else ''}" if lo == nb else f"{lo} to {nb} bones"
+        parts.append((f"skeleton {bones}" if n == 1 else f"{n} skeletons of {bones}") if nb else
+                     ("skeleton" if n == 1 else f"{n} skeletons"))
+        if na:                                         # (a skeleton with no clips: no '0 animations')
+            parts[-1] += f", {na} animation{'s' if na != 1 else ''}"
     if info.get("points"):
         parts.append(f"{info['points']:,} points")
         if target == "blender" and info.get("kind") == "points":

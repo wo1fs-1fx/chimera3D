@@ -18,13 +18,29 @@ All exports go to the data folder's `out/` unless you give `out=<folder>` (made 
 with spaces too: `out=/Volumes/Extreme SSD/jobs/cat one`); previews go to `renders/`. On an exFAT drive
 the recipe removes the macOS `._` files of what it wrote, so the folder you send holds only the job.
 
+A recipe that writes one model file (lowpoly, fix, photo-splats, logo) also takes that file's name for `out=` (a
+name ending in .glb .gltf .obj .ply .stl .splat or .spz that is no folder there):
+`recipe lowpoly rock out=rock_low.glb` writes `out/rock_low.glb` (a bare name goes in the out folder, as `export`
+puts it), and `out=~/jobs/a/rock_low.glb` writes that file (its folder is made if missing; a path with spaces may be
+typed without quotes: `out=/Volumes/Extreme SSD/jobs/rock_low.glb`). A format Chimera3D cannot write is written as
+the recipe's own, as `export` swaps it: `out=rock_low.fbx` writes `out/rock_low.glb`, with a note. The file holds
+every object the recipe worked on (a file of several parts gives one file); the preview still goes to `renders/`,
+and the answer names the file it wrote (`wrote .../out/rock_low.glb`). A folder that is there under that name stays
+a folder (`out=old.glb` when `out/old.glb` is a folder: the recipe's own file goes into it, with a note). The other
+recipes write several files or Mixxer's own names, so `out=` is a folder for them: a file name is refused before
+anything runs, with the line that writes it ("recipe photo-points cat.jpg out=cat.ply" -> "recipe photo-points:
+out= takes a folder here (it writes several files), and cat.ply is a file name. give a folder like
+out=~/Desktop/job, then: export cat.ply --obj cat"). A folder is never made with a file's name (`out=cat.ply`,
+`out=shot.png`, `out=crate.fbx`).
+
 ### mixxer-ready `<file>` [size=2] [verts=60000] [out=] [draco=no|yes]
 
 What `docs/research/mixxer-ingest.md` asks of a model for Mixxer's "Your Object" Looks:
 `import` (when given a file; a file with several meshes is joined, as Mixxer would, and named after the file:
 `statue_on_base.glb` -> `statue_on_base__mesh.glb`) -> `clean` -> `merge`
 (weld) -> `normals` -> `decimate` until the mesh has at most `verts` vertices (uint16 indices go to 65,535) ->
-`center xy` -> `ground` -> `fit <size>` (longest side; this resizes a model you sized before: give `size=`) ->
+`center xy` -> `ground --force` (on the floor even when it rested on another object) -> `fit <size>` (longest
+side; this resizes a model you sized before: give `size=`) ->
 `export ... mixxer` (`<name>__mesh.glb`, plus `<name>__photo.png` for a photo or textured mesh) -> `views`
 (2x2 preview sheet). Decimating moves vertices, so it comes before the placing: the file's size and floor are
 exact. Points and splats skip the mesh steps; the Mixxer export turns them into small triangles. `file` can be
@@ -74,25 +90,27 @@ triangles, at most 21,845, in `<name>__mesh.glb`) -> `views`.
 ### photo-splats `<image>` [splats=auto] [detail=normal] [format=spz|ply] [name=auto] [out=]
 
 `photo <image> splats` -> `denoise` -> `<name>__splat.spz` (about 8x smaller) or `.ply` (`format=ply`: the
-standard 3DGS file) -> `views`. Splats are for Blender (the Chimera Splat extension reads both) and splat
+standard 3DGS file), or the file `out=` names (`out=cat.spz`; its extension sets the format) -> `views`. Splats
+are for Blender (the Chimera Splat extension reads both) and splat
 viewers; Mixxer has no splat renderer (`export <name> mixxer` turns them into tiny triangles).
 
 ### logo `<text>` [style=chrome|neon|gold|matte] [color=auto] [size=0.5] [out=]
 
-`text` (letter height `size`, depth and bevel by style) -> `material` -> `lights` -> `world` -> `<name>.glb` ->
-`views`. Styles: chrome (chrome, studio rig, bevel), neon (neon, hot pink unless `color`, neon rig, dark
-background), gold (gold, studio rig, bevel), matte (white matte, soft rig). Running it again edits the same
-text object `logo`. A colour word after the words is read as `color`: `recipe logo HELLO WORLD neon cyan`.
+`text` (letter height `size`, depth and bevel by style) -> `material` -> `lights` -> `world` -> `<name>.glb` (or
+the file `out=` names: `recipe logo DROP neon out=sign.glb`) -> `views`. Styles: chrome (chrome, studio rig, bevel),
+neon (neon, hot pink unless `color`, neon rig, dark background), gold (gold, studio rig, bevel), matte (white matte,
+soft rig). Running it again edits the same text object `logo`. A colour word after the words is read as `color`:
+`recipe logo HELLO WORLD neon cyan`.
 
 ### lowpoly `<file>` [tris=auto] [out=]
 
 `clean` -> `lowpoly` (decimate to the budget, flat shading; auto = 2,000 per metre of the longest side) ->
-`<name>__lowpoly.glb` -> `views`.
+`<name>__lowpoly.glb` (or the file `out=` names: `recipe lowpoly rock 1500 out=rock_low.glb`) -> `views`.
 
 ### fix `<file>` [holes=100] [out=]
 
 `clean` -> `merge` -> `fill-holes` (holes up to `holes` edges; 0 = any size) -> `normals recalc` ->
-`<name>__fixed.glb` -> `views`.
+`<name>__fixed.glb` (or the file `out=` names: `recipe fix rock out=rock_fixed.glb`) -> `views`.
 
 ### shrink `<file>` [mb=8] [target=mixxer|blender|web] [out=] [draco=no|yes]
 
@@ -133,6 +151,10 @@ the camera) -> `camexport` (camera keys as JSON for Blender).
   path, like `detail=draft`, is never taken into it).
 - `--key value` works as key=value does: every word after the recipe's name is the recipe's (the recipe command
   has no options of its own), so `c3d recipe logo DROP --style neon` is `recipe logo DROP style=neon`.
+- A needed value left out gives the line to type with the options as typed, then the recipe's example: "recipe
+  logo style=gold size=0.3" -> "recipe logo needs <text>: ..., like: recipe logo <text> style=gold size=0.3. for a
+  shape, not words: add <shape> <name>, then material <name> gold. example: recipe logo DROP style=neon
+  color=cyan" (with nothing typed, only the example: a line of placeholders is no line to copy).
 
 ## Writing your own
 
@@ -155,24 +177,29 @@ work on the first box).
 
 Header lines: `# <name>: <summary>`, `# param: <name>[=<default>]  <help>` (no default = needed; `a|b|c` = a
 choice, the first is the default), `# example: ...`. The script: one command per line, `{param}` placeholders
-(values are quoted for you). The runner also fills in:
+(values are quoted for you). A recipe with an `out` param and one `export {out}/...` line (no Mixxer export)
+writes one model file: `out=<file>` makes that line write the file (with every object of the `file` param) and
+`{out}` its folder. The runner also fills in:
 
 | placeholder | value |
 |---|---|
 | `{obj}` | the objects a `file` param names (an object, or the ones imported from the file); a line with `{obj}` runs once per object; with `file=all` as the default, `all` (or nothing) means the whole scene and `{obj}` is empty |
 | `{slug}` | the object's name as a file stem (lower case a-z 0-9 _ -), what `export` names files with |
 | `{name}` | a `name` param left at auto: a free object name from the image or file name |
-| `{out}` | an `out` param left at auto: the out folder (made if missing) |
+| `{out}` | an `out` param left at auto: the out folder (made if missing); with `out=<file>`, that file's folder |
 
 A `.py` recipe (built in, `chimera3d/recipes/`) has the same header as `#` comments and a `run(r, p)` function:
-`p` is the params as text; `r` runs commands and helps:
+`p` is the params as text; `r` runs commands and helps. One that writes one model file says `# writes: one file`
+in its header and asks `r.out_file(name)` for its path, so `out=<file>` names that file (logo); the others say what
+they write instead (`# writes: several files`), and the refusal of a file name says it:
 
 | `r.` | does |
 |---|---|
 | `run(line)` | run a command in the session; a failure stops the recipe |
 | `models(value)` | a `file` value -> object names (imports a file) |
 | `image(value)` | a photo path, found like the file commands find files |
-| `out_dir(sub="")` | the `out` param as a folder |
+| `out_dir(sub="")` | the `out` param as a folder (a name like a file is refused, never made a folder) |
+| `out_file(name)` | the path of the one model file it writes: the file `out=` names, else `name` in the out folder |
 | `free_name(base)` | an object name not taken yet |
 | `write_text(path, text)` | write a file and list it with the recipe's files |
 | `note(text)` | a line after the numbered steps |

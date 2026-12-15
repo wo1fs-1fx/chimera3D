@@ -28,7 +28,7 @@ import sys
 from typing import Any, Dict, List, Optional
 
 from .. import words as W
-from ..registry import Arg, C3DError, Result, command, find_command, parse_ex, split_line, split_script
+from ..registry import Arg, C3DError, Percent, Result, command, find_command, parse_ex, split_line, split_script
 
 # commands that a clause of plain words never becomes as written (the word rules handle them, with the
 # right folder, or they are not for requests at all: they write files, download, or run other commands)
@@ -39,6 +39,9 @@ LITERAL_FILLER = {"it", "its", "to", "the", "a", "an", "please", "make", "into",
                   "and", "by", "with", "me", "for", "can", "you", "is", "be", "more", "less", "some", "i", "want",
                   "should", "would", "could", "then", "also", "bit", "little", "much", "times", "on", "around",
                   "about", "at", "in", "along", "over", "than", "as", "from", "degrees", "metres", "meters"}
+# words in an object's place that name none: the word rules read which objects they mean (both: the two there are;
+# them: the ones just named)
+NOT_NAMES = {"both", "them", "they", "these", "those"}
 HINT = ("try words like: half the triangles, 2 m tall, red, rotate 90 on z, stand it on the floor, "
         "export for mixxer. Or type a command (help)")
 
@@ -68,7 +71,8 @@ def ask_cmd(scene, words=None, dry=False, out=None, image=None, opts=None, sessi
     if not words and not options and not commands and not out_dir and not image:
         raise C3DError("ask needs words. example: ask half the triangles, 2 m tall, red")
     filtered = W.filter_options(options, words)
-    objects = W.View.of_scene(session.scene).objects
+    now = W.View.of_scene(session.scene)
+    objects = now.objects
     base = _base(session, image)
     if isinstance(commands, list) and any(str(c).strip() for c in commands):
         req = W.Request(words=words)
@@ -83,7 +87,7 @@ def ask_cmd(scene, words=None, dry=False, out=None, image=None, opts=None, sessi
         # with --out (a Chimera Head) the words never write outside that folder: command lines in them are read
         # like other words, and a recipe line writes into --out
         req = W.parse(words, objects, image=image, options=filtered, literal_ok=_literal_checker(session, out_dir),
-                      raw_ok=out_dir is None, base=base)
+                      raw_ok=out_dir is None, base=base, slabs=now.slabs)
     needs_words = any(n.startswith("3D text needs its words") for n in req.notes) and not req.has("text")
     if needs_words and not any(k in W.GEOMETRY for _, k, _ in objects) and not image:
         raise C3DError('ask: 3D text needs its words. say what it says, like: 3D text that says "WRAITH" '
@@ -108,7 +112,8 @@ def ask_cmd(scene, words=None, dry=False, out=None, image=None, opts=None, sessi
     if not req.intents:
         if req.question:
             raise C3DError(f"ask: '{words[:80]}' is a question, not a 3D edit. for facts about the scene type: info")
-        raise C3DError(f"ask: no 3D edit found in '{words[:80]}'. {HINT}")
+        said = f" ({'; '.join(req.notes)})" if req.notes else ""      # ('no base slab found on box: ...')
+        raise C3DError(f"ask: no 3D edit found in '{words[:80]}'{said}. {HINT}")
     if out_dir and not dry:
         try:
             os.makedirs(out_dir, exist_ok=True)
@@ -163,10 +168,34 @@ def _literal_checker(session, out_dir: Optional[str] = None):
         kwargs, _given, notes = parse_ex(cmd, toks[1:], session.scene)
         if notes or not _exact_words(cmd, kwargs):
             return False                               # a guessed word: the word rules read it better
+        if any((a.type == "obj" or a.name == "names") and str(kwargs.get(a.name) or "").strip().lower() in NOT_NAMES
+               and str(kwargs.get(a.name)).strip() not in session.scene.objects for a in cmd.args):
+            return False                               # ('color both red', 'move them up 1 m': the words say which)
+        if cmd.name == "texture" and not _a_picture(kwargs.get("image"), session):
+            return False                               # ('texture intact', 'texture stays': words, not a picture)
         if cmd.name == "recipe" and out_dir:
             return _recipe_into(toks, out_dir)
         return _canonical(cmd, kwargs, toks) or line
     return ok
+
+
+def _a_picture(image, session) -> bool:
+    """texture's image as typed names a picture (a path or a file name with a picture's ending, or a word the command
+    finds a picture for: 'kitty' -> kitty.png) or takes the texture off (none, off): 'texture intact' and 'texture
+    stays' are words about the texture, never a picture."""
+    from .material import TEXTURE_OFF_WORDS   # noqa: PLC0415
+    from .file_ops import find_input   # noqa: PLC0415
+    word = str(image or "").strip()
+    if not word:
+        return False
+    if word.lower() in TEXTURE_OFF_WORDS or _has_folder(word) or \
+            os.path.splitext(word)[1].lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tga", ".tif",
+                                                  ".tiff"):
+        return True
+    try:
+        return bool(find_input(word, session, kind="picture"))
+    except (C3DError, OSError):
+        return False
 
 
 def _has_folder(path: str) -> bool:
@@ -228,8 +257,8 @@ def _canonical(cmd, kwargs: Dict[str, Any], toks: List[str]) -> Optional[str]:
                 v = _plain_number(v)
             if isinstance(v, (tuple, list)):
                 val = ",".join(W.fmt(float(x)) for x in v)
-            elif isinstance(v, float):
-                val = W.fmt(v)
+            elif isinstance(v, float):               # (a percent stays one: 'cut rock bottom 10%' is a share)
+                val = W.fmt(v * 100) + "%" if isinstance(v, Percent) else W.fmt(v)
             else:
                 val = str(v)
             if a.type == "rest":                         # already one shell-quoted string (shlex.join)
@@ -258,6 +287,8 @@ class _Runner:
         self.dry = dry
         self.focus: Optional[List[str]] = None
         self.sim = list(W.View.of_scene(session.scene).objects)   # dry: what the scene would hold
+        self.shadow = None                 # dry: a copy of the scene the lines so far ran on, for a height (_shadow)
+        self.shadowed = 0                  # (how many of self.lines ran on it)
         self.photo_made = {o.name for o in session.scene.objects.values()
                            if o.kind == "mesh" and isinstance(o.meta, dict) and "photo" in o.meta}
         self.lines: List[str] = []
@@ -266,21 +297,45 @@ class _Runner:
         self.extra: List[str] = []
         self.changed = False
 
-    def view(self) -> W.View:
-        real = W.View.of_scene(self.ses.scene, out=self.out, base=self.base, focus=self.focus)
+    def view(self, it: Optional[W.Intent] = None) -> W.View:
+        """The scene as the next intent sees it; dry, its objects as the lines so far would leave them (sim), and for a
+        height above the floor (lift: its lines read heights) their sizes too, from a copy the lines ran on, so a dry
+        run prints the lines the run would ('make the crate 0.5 m tall and put its top at 2 m': up by 1.5)."""
+        sh = self._shadow() if self.dry and it is not None and it.op == "lift" else None
+        real = W.View.of_scene(sh if sh is not None else self.ses.scene, out=self.out, base=self.base, focus=self.focus)
         if self.dry:
             real.objects = list(self.sim)
         return real
+
+    def _shadow(self):
+        """Dry: a copy of the scene that the lines so far ran on (only the commands that place, size, turn, add or
+        remove objects: SHADOW_CMDS), or None when the scene can not be copied."""
+        if self.shadow is None:
+            try:
+                self.shadow = self.ses.scene.copy()
+            except Exception:                           # (a dry run never fails for it: the scene as it is)
+                return None
+        for ln in self.lines[self.shadowed:]:
+            _run_on(self.shadow, ln)
+        self.shadowed = len(self.lines)
+        return self.shadow
 
     def run(self) -> Result:
         planned = sum(1 for _ in self.req.intents)
         for n, it in enumerate(self.req.intents):
             try:
-                lines = W.lines_for(it, self.view())
+                lines = W.lines_for(it, self.view(it))
             except W.WordsError as e:
                 ran = f" ran before it: {'; '.join(self.lines)}; the scene is as it was before ask" if \
                     self.lines and not self.dry else ""
                 raise C3DError(f"ask: {e}.{ran}".replace("..", "."))
+            note = None
+            if not lines and it.op == "unrig":
+                note = "static already: no mesh here has a skeleton"
+            elif not lines and it.op == "glowoff":         # ('lamp is a light, not a glowing mesh: ...')
+                note = W.glow_off_note(it, self.view())
+            if note and note not in self.req.notes:
+                self.req.notes.append(note)
             for j, ln in enumerate(lines):
                 self._progress(n + j / max(len(lines), 1), planned, ln.text)
                 self.lines.append(ln.text)
@@ -394,6 +449,31 @@ class _Runner:
         return Result("\n".join(body), data={"lines": list(self.lines), "steps": self.steps, "notes": notes,
                                              "unknown": list(self.req.unknown), "dry": self.dry},
                       files=list(self.files), changed=self.changed and not self.dry)
+
+
+# what a dry run's copy of the scene runs (_Runner._shadow): commands that place, size, turn, add or remove objects,
+# all quick and in memory (never a file, a picture, a download or a long mesh edit)
+SHADOW_CMDS = {"add", "text", "fit", "size", "scale", "rotate", "upaxis", "face", "ground", "move", "center",
+               "duplicate", "delete", "rename", "apply", "mirror", "array", "join", "hide", "show"}
+
+
+def _run_on(scene, line: str) -> None:
+    """Run one line on a scene in memory, as a session would, when its command is one of SHADOW_CMDS; a line that
+    fails or is another command leaves the scene as it is (a dry run only reads sizes from it)."""
+    try:
+        toks = split_line(line)
+        cmd = find_command(toks[0], toks[1:], [])
+        if cmd.name not in SHADOW_CMDS:
+            return
+        kwargs, given, _notes = parse_ex(cmd, toks[1:], scene)
+        wants_session, wants_given = cmd.wants()
+        if wants_session:
+            return
+        if wants_given:
+            kwargs["given"] = given
+        cmd.fn(scene, **kwargs)
+    except Exception:                                   # noqa: BLE001  (dry: the copy is only read for sizes)
+        return
 
 
 def _plain_number(v: str) -> str:

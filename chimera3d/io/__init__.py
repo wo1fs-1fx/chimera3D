@@ -13,9 +13,18 @@ Conventions at the file boundary (scene.py has the in-memory ones):
 * Colours: glTF COLOR_0 linear; PLY uchar sRGB; OBJ ``v x y z r g b`` sRGB; splat colours sRGB.
 * UVs: Blender convention (origin bottom-left); glTF's top-left v is flipped on the way in and out.
 * World transforms are baked into geometry on import (objects come in with identity TRS);
-  cameras and lights keep their transforms.  Exports bake world transforms the same way.
-* Object names: file names are sanitized (no MX_/L_/CAM_/FX_/AUDIO_CTRL prefixes) and our own
-  ``C3D_`` export prefix is stripped again on import.
+  cameras and lights keep their transforms.  Exports bake world transforms the same way, except a
+  mesh whose skeleton is kept (chimera3d/rig.py): .glb/.gltf write its skeleton, skins and clips
+  back, its transform on the skeleton's root (auto export picks GLB for it, never Draco); other
+  formats and Mixxer write it static, with a note.
+* Object names: file names are sanitized (no MX_/L_/CAM_/FX_/AUDIO_CTRL prefixes) and our own older
+  ``C3D_`` export prefix is stripped again on import. A glTF node's own name stays in
+  ``obj.meta['name_in_file']`` where the scene's name differs ('Wheel FL' as Wheel_FL; 'asset' opened as
+  crate), as does any part's name an import found taken (rock as rock2: merge_into), and written glTFs give it
+  back (convert.export_names; ``rename`` drops it, a name typed on import keeps it); other nodes carry
+  the object's name. The Mixxer profile's one node is ``C3D_<slug>``.
+* Textures are written with their own bytes: PNG, JPEG, and WebP through EXT_texture_webp (gltf._Writer.texture);
+  a scene keeps only base-colour textures (normal and occlusion maps are not read).
 * Vertex colours are written only where a material shows them (use_vertex_colors=False: the texture
   or colour replaces them, and viewers would multiply them in).  Target mixxer bakes everything into
   COLOR_0 (normalized 16-bit: dark photo colours keep their levels; no texture) and writes the
@@ -232,6 +241,22 @@ def _name_objects(sc: Scene, path: str, name: Optional[str]) -> None:
         sc.rename(old, target)
 
 
+def _drop_same_file_names(sc: Scene) -> None:
+    """obj.meta['name_in_file'] (a glTF node's own name, which the reader keeps) stays only where the scene calls the
+    object something else: there the writer gives the file its name back."""
+    for o in sc.objects.values():
+        if isinstance(o.meta, dict) and o.meta.get("name_in_file") == o.name:
+            del o.meta["name_in_file"]
+
+
+def _keep_a_taken_name(o: Obj, old: str) -> None:
+    """merge_into renamed o because its name was taken here (rock -> rock2): the name it had in its file stays
+    meta['name_in_file'] (unless it holds one already, 'Wheel FL'), so a file written without the other rock still
+    calls it rock."""
+    if isinstance(o.meta, dict) and old and o.name != old:
+        o.meta.setdefault("name_in_file", old)
+
+
 def _wrap_read_error(path: str, e: Exception) -> C3DError:
     base = os.path.basename(path)
     msg = str(e).strip().splitlines()[0][:120] if str(e).strip() else type(e).__name__
@@ -291,6 +316,7 @@ def load_file(path: str, name: Optional[str] = None, **opts) -> Scene:
                 EOFError, ArithmeticError, AttributeError, NotImplementedError, RecursionError, OSError) as e:
             raise _wrap_read_error(path, e)
         _name_objects(sc, path, name)
+        _drop_same_file_names(sc)
     if fmt != "c3d":
         dropped = sum(cv.drop_nonfinite(o) for o in sc.objects.values())
         if dropped:
@@ -315,13 +341,50 @@ def _pose_from_first_frame(o: Obj, a) -> None:
         o.data.lens_mm = float(a.lens_mm[0])
 
 
+def _merge_rigs(dst: Scene, src: Scene) -> None:
+    """src's kept skeletons (Scene.rigs) into dst, re-keyed like images (the same bytes keep one key), and src's
+    objects pointed at their new keys. The same file imported twice is two characters: when a key was already in dst,
+    each of src's skeleton copies (inst) gets a new one after dst's."""
+    rig_map: Dict[str, str] = {}
+    had = set()
+    for key, val in src.rigs.items():
+        k, i = key, 2
+        while k in dst.rigs and dst.rigs[k] != val:
+            k = f"{key}{i}"
+            i += 1
+        if k in dst.rigs:
+            had.add(k)
+        dst.rigs[k] = val
+        rig_map[key] = k
+    top: Dict[str, int] = {}
+    for o in dst.objects.values():               # (a key that is no text: a hand-edited scene, a static mesh)
+        r = o.meta.get("rig") if isinstance(o.meta, dict) else None
+        if isinstance(r, dict) and isinstance(r.get("key"), str) and r["key"] in had and \
+                isinstance(r.get("inst", 0), int):
+            top[r["key"]] = max(top.get(r["key"], -1), int(r.get("inst", 0)))
+    insts: Dict[Tuple[str, int], int] = {}
+    for o in src.objects.values():
+        r = o.meta.get("rig") if isinstance(o.meta, dict) else None
+        if not (isinstance(r, dict) and isinstance(r.get("key"), str) and r["key"] in rig_map):
+            continue
+        k = rig_map[r["key"]]
+        r["key"] = k
+        if k in had:
+            was = r.get("inst") if isinstance(r.get("inst"), int) else 0
+            if (k, was) not in insts:
+                top[k] = top.get(k, -1) + 1
+                insts[(k, was)] = top[k]
+            r["inst"] = insts[(k, was)]
+
+
 def merge_into(dst: Scene, src: Scene, notes: Optional[List[str]] = None) -> List[Obj]:
     """Move src's objects, materials and images into dst (renaming on clashes). Returns the new objects.
     Camera animations are re-timed to dst's fps and first frame (same seconds, cuts kept; at the same
     fps frames keep their numbers: trimmed at the start or padded with the first pose), their params
     (frame_start, frames, cuts, hits, beat_frames) follow, the camera's still pose and lens become the
     move's new first frame (as cammove leaves them), and dst's frame range grows to cover them;
-    ``notes`` (a list) collects what changed."""
+    ``notes`` (a list) collects what changed. Kept skeletons come along (_merge_rigs)."""
+    _merge_rigs(dst, src)
     img_map: Dict[str, str] = {}
     for key, val in src.images.items():
         k, i = key, 2
@@ -365,6 +428,7 @@ def merge_into(dst: Scene, src: Scene, notes: Optional[List[str]] = None) -> Lis
             if a is not a0 and o.parent is None:
                 _pose_from_first_frame(o, a)      # (as cammove leaves it: the still pose is frame 0)
         dst.add(o)
+        _keep_a_taken_name(o, old)
         obj_map[old] = o.name
         added.append(o)
     if new_end > dst.frame_end:
@@ -497,13 +561,21 @@ def png_picture(blob: bytes, mime: str, max_side: int = PHOTO_MAX_SIDE) -> Tuple
 # the check knows which writes were its run's own). Context-local: other threads and plain c3d runs never see it.
 WRITE_CHECK: "contextvars.ContextVar[Optional[Callable[[str], None]]]" = contextvars.ContextVar("c3d_write_check",
                                                                                                default=None)
+# The bytes of the file the check is asked about, while it is asked (the Studio reads a glTF's skeleton from them, to
+# ask about writing over a rigged file only when the written one would lose some of its skeleton or animations, or
+# the file has what Chimera3D does not keep: shape keys, what rides its bones).
+WRITING: "contextvars.ContextVar[Optional[bytes]]" = contextvars.ContextVar("c3d_writing", default=None)
 
 
 def _write_files(files: Dict[str, bytes], out_dir: str) -> List[str]:
     check = WRITE_CHECK.get()
     if check is not None:
         for fn in files:
-            check(os.path.join(out_dir, fn))
+            token = WRITING.set(files[fn])
+            try:
+                check(os.path.join(out_dir, fn))
+            finally:
+                WRITING.reset(token)
     try:
         os.makedirs(out_dir, exist_ok=True)
     except OSError as e:
@@ -519,12 +591,15 @@ def _write_files(files: Dict[str, bytes], out_dir: str) -> List[str]:
                 keep_mode(fh.fileno(), p)          # (a file it replaces keeps its permissions, when it is yours)
             last = getattr(check, "last_look", None)
             if last is not None:
+                token = WRITING.set(blob)
                 try:
                     last(p)                        # (the check looks again right before the file is replaced)
                 except BaseException:
                     if os.path.exists(tmp):
                         os.remove(tmp)
                     raise
+                finally:
+                    WRITING.reset(token)
             os.replace(tmp, p)
             done = getattr(check, "written", None)
             if done is not None:
@@ -555,6 +630,7 @@ def _c3d_bytes(scene: Scene, objs: List[Obj]) -> bytes:
     tex |= {o.meta["photo"]["image"] for o in sub.objects.values() if isinstance(o.meta, dict)
             and isinstance(o.meta.get("photo"), dict) and isinstance(o.meta["photo"].get("image"), str)}
     sub.images = {k: v for k, v in scene.images.items() if k in tex}
+    sub.rigs = scene.rigs                      # (save writes only the skeletons the kept objects name)
     sub.active_camera = scene.active_camera if scene.active_camera in sub.objects else None
     from .. import config
     fd, tmp = tempfile.mkstemp(prefix=".c3d_pack_", suffix=".c3d", dir=config.temp_parent())   # (the data drive)
@@ -660,6 +736,8 @@ def _candidates_for(objs: List[Obj], target: str, scene: Scene) -> List[str]:
     kinds = {o.kind for o in objs}
     if target in ("mixxer", "web"):
         return ["glb"]
+    if any(scene.rig_of(o) is not None for o in objs):
+        return ["glb"]                        # (a kept skeleton: only glTF holds it, rig.py)
     geo = kinds & set(GEOMETRY)
     if geo == {"splats"} and not (kinds & {"camera", "light"}):
         return ["spz", "ply"]
@@ -746,13 +824,16 @@ def export_smallest(scene: Scene, out_base: str, objects: Optional[Sequence[str]
             note = ""
             animated = any(o.kind == "camera" and o.data is not None and o.data.anim is not None
                            and o.data.anim.n_frames > 1 for o in gobjs)
-            if not allow_blender:
+            # (what would keep Draco out comes first: 'off', the --draco offer, only when Draco could be tried)
+            if animated and target == "blender":
+                # Blender re-samples the camera on export: our fps, cuts and lens track would be lost
+                note = "camera animation"
+            elif target == "blender" and any(scene.rig_of(o) is not None for o in gobjs):
+                note = "rig"                          # (and a skeleton's clips: Blender re-samples them too)
+            elif not allow_blender:
                 note = "off"
             elif not bp:
                 note = "no blender"
-            elif animated and target == "blender":
-                # Blender re-samples the camera on export: our fps, cuts and lens track would be lost
-                note = "camera animation"
             else:
                 glb = next(c for c in cands if c["format"] == "glb")
                 extra = set(extra_files(glb["info"]))

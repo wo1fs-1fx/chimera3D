@@ -1378,3 +1378,57 @@ def test_camexport_says_so_instead_of_writing_nan(tmp_path):
     with pytest.raises(C3DError, match="not a number.*camera Cam --at"):
         camexport_cmd(sc, file=str(out))
     assert not out.exists() and not os.path.exists(str(out) + ".tmp")
+
+
+def _forward(sc, name):
+    """A camera's world view direction (its -z)."""
+    R = sc.world_matrix(sc.objects[name])[:3, :3]
+    return -R[:, 2] / np.linalg.norm(R[:, 2])
+
+
+def test_camera_reads_to_and_look_at(c3d):
+    """README 10 (stage job): 'camera --to 0,-4,0.3' and '--look-at ball' were refused; read with a note."""
+    scene_with_box().save(c3d.scene_path)
+    r = _ok(c3d("camera --to 0,-6,1 --look-at rock"))[0]
+    sc = c3d.load()
+    assert np.allclose(sc.objects["Camera"].location, (0, -6, 1))
+    assert "aiming at rock" in r["message"] and r["message"].endswith("(read --to as --at; read --look-at as --aim)")
+    ok, res = c3d("camera --at 0,-4,1 --to 0,-5,1")                  # one place twice: still the hint
+    assert not ok and "unknown option --to. did you mean --at?" in res[-1]["message"]
+
+
+def test_camera_aims_at_a_point(c3d):
+    scene_with_box().save(c3d.scene_path)
+    r = _ok(c3d("camera --at 0,-4,0.3 --aim 0,0,0.3"))[0]
+    assert r["message"] == "camera Camera added: at 0,-4,0.3, 35mm, aiming at 0,0,0.3 (4 m away)"
+    sc = c3d.load()
+    assert np.allclose(_forward(sc, "Camera"), (0, 1, 0), atol=1e-6)
+    r = _ok(c3d("camera --aim 2,0,0.3"))[0]                          # an existing camera turns to it, in place
+    sc = c3d.load()
+    assert "camera Camera set: at 0,-4,0.3" in r["message"] and "aiming at 2,0,0.3" in r["message"]
+    want = np.array([2.0, 4.0, 0.0]) / np.linalg.norm([2.0, 4.0, 0.0])
+    assert np.allclose(_forward(sc, "Camera"), want, atol=1e-6)
+    r = _ok(c3d("camera side --aim 0,0,1"))[0]                       # a new one: framed as usual, turned to it
+    sc = c3d.load()
+    eye = np.asarray(sc.objects["side"].location, dtype=float)
+    to = (np.array([0.0, 0.0, 1.0]) - eye) / np.linalg.norm(np.array([0.0, 0.0, 1.0]) - eye)
+    assert "aiming at 0,0,1" in r["message"] and np.allclose(_forward(sc, "side"), to, atol=1e-6)
+    ok, res = c3d("camera --aim 1,2")                                # two numbers are no point (and no object)
+    assert not ok and "no object named '1,2'" in res[-1]["message"]
+
+
+def test_camera_aims_at_a_point_typed_apart(c3d):
+    """Review B10: '--aim 0 0 0.3' (the point typed apart, as --at takes it) failed with "unexpected '0.3'" and a
+    usage that showed only '[--aim obj]'."""
+    scene_with_box().save(c3d.scene_path)
+    r = _ok(c3d("camera --at 0,-4,0.3 --aim 0 0 0.3"))[0]
+    assert r["message"] == "camera Camera added: at 0,-4,0.3, 35mm, aiming at 0,0,0.3 (4 m away)", r["message"]
+    assert np.allclose(_forward(c3d.load(), "Camera"), (0, 1, 0), atol=1e-6)
+    r = _ok(c3d("camera --aim 2 0 0.3"))[0]
+    assert "aiming at 2,0,0.3" in r["message"]
+    from chimera3d.registry import COMMANDS
+    assert "[--aim obj|x,y,z]" in COMMANDS["camera"].usage()
+    r = _ok(c3d("camera --aim obj|x,y,z"))[0]                    # (its usage label typed back: not given)
+    assert "aiming at the scene" in r["message"], r["message"]
+    r = _ok(c3d("camera --aim the rock"))[0]                     # (an article before the object)
+    assert "aiming at rock" in r["message"]

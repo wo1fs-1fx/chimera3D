@@ -17,6 +17,8 @@ from chimera3d.io import splat as SP
 from chimera3d.scene import (C3DError, Camera, CameraAnim, Light, Material, Mesh, Obj, Points, Scene, Splats,
                              euler_to_matrix3, linear_to_srgb, look_at_matrix3, srgb_to_linear)
 
+import rigkit           # (tests/rigkit.py: rigged glTF files and their oracles; pytest puts tests/ on the path)
+
 
 # --------------------------------------------------------------------------
 # fixtures
@@ -231,7 +233,7 @@ def test_glb_structure_and_alignment(tmp_path):
     assert col["componentType"] == G.UBYTE and col["normalized"] and col["type"] == "VEC4"
     assert doc["meshes"][1]["primitives"][0]["mode"] == 0      # points
     assert doc["images"][0]["mimeType"] == "image/png"
-    assert [n["name"] for n in doc["nodes"]] == ["C3D_a", "C3D_b"]
+    assert [n["name"] for n in doc["nodes"]] == ["a", "b"]                    # (the objects' own names)
     assert all("translation" not in n and "matrix" not in n for n in doc["nodes"])
 
 
@@ -318,6 +320,7 @@ def test_glb_camera_light_roundtrip(tmp_path):
         sc.add(Obj(name=n, kind="light", data=l, location=(i, 1.0, 3.0), rotation=(30.0, 10.0 * i, 45.0)))
     res = save_file(sc, str(tmp_path / "cl.glb"))
     doc, _ = check_glb_valid(res["path"])
+    assert [n["name"] for n in doc["nodes"]] == ["cam", "sun", "bulb", "spot", "panel"]     # (the objects' names)
     assert "KHR_lights_punctual" in doc["extensionsUsed"]
     assert "extensionsRequired" not in doc
     kinds = [lt["type"] for lt in doc["extensions"]["KHR_lights_punctual"]["lights"]]
@@ -1153,7 +1156,7 @@ def test_names_reserved_prefixes_and_c3d_prefix(tmp_path):
     sc.add(Obj(name="rock", kind="mesh", data=box_mesh()))
     res = save_file(sc, str(tmp_path / "n.glb"))
     doc, _ = glb_parts(res["path"])
-    assert all(n["name"].startswith("C3D_") for n in doc["nodes"])
+    assert [n["name"] for n in doc["nodes"]] == ["c3d_CAM_Mixxer", "rock"]     # (never a name Mixxer reserves)
     s2 = load_file(res["path"])
     assert "rock" in s2.objects
     assert not any(n.startswith(("MX_", "CAM_", "L_", "FX_")) for n in s2.objects)
@@ -1168,6 +1171,287 @@ def test_generic_single_object_takes_file_name(tmp_path):
     (tmp_path / "rock.glb").write_bytes(g.glb())
     assert list(load_file(str(tmp_path / "rock.glb")).objects) == ["rock"]
     assert list(load_file(str(tmp_path / "rock.glb"), name="stone").objects) == ["stone"]
+    # Chimera calls every prop 'asset': it takes the file's name, and keeps 'asset' to write back
+    for node, path, name, want in (("asset", "crate.glb", None, "crate"), ("Asset.001", "crate.glb", None, "crate"),
+                                   ("asset", "crate.glb", "box", "box"), ("asset", "asset.glb", None, "asset")):
+        crate_glb(tmp_path / path, png_bytes(), mime="image/png", node=node)
+        sc = load_file(str(tmp_path / path), name=name)
+        assert list(sc.objects) == [want], (node, path, name)
+        o = sc.objects[want]
+        assert o.meta.get("name_in_file") == (None if want == node else node), (node, want)
+
+
+# --------------------------------------------------------------------------
+# a file's own names and pictures come back (Chimera's props: node 'asset', a WebP texture)
+# --------------------------------------------------------------------------
+
+def webp_bytes(w=16, h=8):
+    from PIL import Image, features
+    if not features.check("webp"):
+        pytest.skip("this Pillow cannot write WebP")
+    import io
+    im = Image.new("RGB", (w, h), (200, 120, 40))
+    im.putpixel((0, 0), (0, 0, 255))
+    buf = io.BytesIO()
+    im.save(buf, format="WEBP", quality=88)
+    return buf.getvalue()
+
+
+def jpeg_bytes(w=16, h=8):
+    from PIL import Image
+    import io
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), (30, 140, 90)).save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+def crate_glb(path, tex, mime="image/webp", node="asset", fallback=None,
+              generator="Khronos glTF Blender I/O v5.2.40"):
+    """A prop as Chimera's shelf has them (Blender's exporter, images as WebP): one node, mesh and material named
+    `node` ('asset'), a textured box. A WebP texture goes through EXT_texture_webp (required when there is no
+    fallback); fallback: PNG bytes as the texture's core source beside it. Other types are a plain source."""
+    g = GB()
+    g.doc["asset"]["generator"] = generator
+    m = box_mesh(colors=False, uvs=True)
+    pos = g.arr((m.positions @ cv.C3D_TO_GLTF.T).astype(np.float32), 5126, "VEC3")
+    uv = g.arr(np.stack([m.uvs[:, 0], 1.0 - m.uvs[:, 1]], 1).astype(np.float32), 5126, "VEC2")
+    ind = g.arr(m.faces.astype(np.uint16).reshape(-1), 5123, "SCALAR")
+    g.doc["images"] = [{"bufferView": g.view(tex), "mimeType": mime, "name": "crate_color"}]
+    tx = {"sampler": 0}
+    if mime == "image/webp":
+        tx["extensions"] = {"EXT_texture_webp": {"source": 0}}
+        g.doc["extensionsUsed"] = ["EXT_texture_webp"]
+        if fallback is None:
+            g.doc["extensionsRequired"] = ["EXT_texture_webp"]
+        else:
+            g.doc["images"].append({"bufferView": g.view(fallback), "mimeType": "image/png", "name": "crate_png"})
+            tx["source"] = 1
+    else:
+        tx["source"] = 0
+    g.doc["samplers"] = [{"magFilter": 9729, "minFilter": 9987}]
+    g.doc["textures"] = [tx]
+    g.doc["materials"] = [{"name": "asset", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0},
+                                                                     "metallicFactor": 0.0}}]
+    prim = {"attributes": {"POSITION": pos, "TEXCOORD_0": uv}, "indices": ind, "material": 0}
+    g.node(mesh=g.mesh([prim], name=node), name=node)
+    path.write_bytes(g.glb())
+    return path
+
+
+def image_bytes(doc, binc, ii):
+    bv = doc["bufferViews"][doc["images"][ii]["bufferView"]]
+    return bytes(binc[bv["byteOffset"]:bv["byteOffset"] + bv["byteLength"]])
+
+
+def test_glb_keeps_webp_texture_bytes(tmp_path):
+    """Studio finding: a crate.glb with a WebP texture grew 77% on every save (the WebP came back as a PNG). The
+    texture is written with its own bytes, through EXT_texture_webp, which is then required (no fallback image)."""
+    webp = webp_bytes(256, 128)
+    src = crate_glb(tmp_path / "crate.glb", webp)
+    sc = load_file(str(src))
+    assert list(sc.objects) == ["crate"]
+    assert list(sc.images.values()) == [(webp, "image/webp")]
+    res = save_file(sc, str(tmp_path / "out.glb"))
+    doc, binc = check_glb_valid(res["path"])
+    assert doc["images"][0]["mimeType"] == "image/webp" and image_bytes(doc, binc, 0) == webp
+    tex = doc["textures"][0]
+    assert "source" not in tex and tex["extensions"] == {"EXT_texture_webp": {"source": 0}}
+    assert doc["extensionsUsed"] == ["EXT_texture_webp"] and doc["extensionsRequired"] == ["EXT_texture_webp"]
+    assert os.path.getsize(res["path"]) <= os.path.getsize(src) + 1024
+    assert res["info"]["textures"] == 1 and not res["info"]["notes"]
+    assert list(load_file(res["path"]).images.values()) == [(webp, "image/webp")]        # and again
+    res = save_file(sc, str(tmp_path / "out.gltf"))                                       # inside the base64 buffer
+    doc = json.loads(open(res["path"]).read())
+    binc = base64.b64decode(doc["buffers"][0]["uri"].split(",", 1)[1])
+    assert image_bytes(doc, binc, 0) == webp and doc["extensionsRequired"] == ["EXT_texture_webp"]
+    assert list(load_file(res["path"]).images.values()) == [(webp, "image/webp")]
+
+
+def test_glb_keeps_jpeg_texture_bytes(tmp_path):
+    jpg = jpeg_bytes()
+    sc = load_file(str(crate_glb(tmp_path / "crate.glb", jpg, mime="image/jpeg")))
+    res = save_file(sc, str(tmp_path / "out.glb"))
+    doc, binc = check_glb_valid(res["path"])
+    assert doc["images"][0]["mimeType"] == "image/jpeg" and image_bytes(doc, binc, 0) == jpg
+    assert doc["textures"][0] == {"source": 0, "sampler": 0}
+    assert "extensionsRequired" not in doc and "extensionsUsed" not in doc
+
+
+def test_glb_webp_with_fallback_writes_the_fallback(tmp_path):
+    """A WebP with a PNG fallback reads the fallback (readable everywhere) and writes it as it is."""
+    png = png_bytes()
+    sc = load_file(str(crate_glb(tmp_path / "crate.glb", webp_bytes(), fallback=png)))
+    assert list(sc.images.values()) == [(png, "image/png")]
+    res = save_file(sc, str(tmp_path / "out.glb"))
+    doc, binc = check_glb_valid(res["path"])
+    assert len(doc["images"]) == 1 and image_bytes(doc, binc, 0) == png
+    assert doc["textures"][0] == {"source": 0, "sampler": 0} and "extensionsUsed" not in doc
+
+
+def test_glb_texture_type_comes_from_its_bytes(tmp_path):
+    """The bytes decide how a texture is written, not the mime the scene says. Types glTF cannot hold are written as
+    PNG, and a picture nothing can read is left out, each with a note (once for a picture two materials share)."""
+    from PIL import Image
+    import io
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), (10, 200, 30)).save(buf, format="BMP")
+    bmp = buf.getvalue()
+    webp = webp_bytes()
+    for blob, mime, want in ((webp, "image/png", "image/webp"), (bmp, "image/bmp", "image/png"),
+                             (b"not a picture", "image/png", None)):
+        sc = mesh_scene()
+        sc.images["t"] = (blob, mime)
+        sc.materials["a"] = Material(name="a", texture="t")
+        sc.materials["b"] = Material(name="b", color=(1, 0, 0, 1), texture="t")
+        sc.objects["box"].materials = ["a", "b"]
+        sc.objects["box"].data.face_materials = np.array([0] * 6 + [1] * 6)
+        res = save_file(sc, str(tmp_path / "t.glb"))
+        doc, binc = check_glb_valid(res["path"])
+        notes = res["info"]["notes"]
+        if want is None:
+            assert "images" not in doc and "textures" not in doc and "extensionsUsed" not in doc
+            assert all("baseColorTexture" not in m["pbrMetallicRoughness"] for m in doc["materials"])
+            assert notes == ["texture t could not be read: left out"] and not res["info"].get("textures")
+            continue
+        assert len(doc["images"]) == 1 and len(doc["textures"]) == 1 and res["info"]["textures"] == 1
+        assert [m["pbrMetallicRoughness"]["baseColorTexture"]["index"] for m in doc["materials"]] == [0, 0]
+        assert doc["images"][0]["mimeType"] == want
+        if want == "image/webp":
+            assert image_bytes(doc, binc, 0) == webp and doc["extensionsRequired"] == ["EXT_texture_webp"]
+            assert notes == []
+        else:
+            assert image_bytes(doc, binc, 0)[:8] == b"\x89PNG\r\n\x1a\n" and "extensionsUsed" not in doc
+            assert notes == ["texture t written as PNG"]
+
+
+def test_mixxer_export_of_a_webp_textured_mesh(tmp_path):
+    """The Mixxer profile keeps its own rules: colours baked into COLOR_0, no image in the GLB, and the picture
+    beside it as a PNG for Mixxer's Your Picture."""
+    sc = load_file(str(crate_glb(tmp_path / "crate.glb", webp_bytes())))
+    res = export_smallest(sc, str(tmp_path / "crate__mesh"), target="mixxer")
+    doc, _ = check_glb_valid(res["path"])
+    assert "images" not in doc and "textures" not in doc and "extensionsUsed" not in doc
+    assert [n["name"] for n in doc["nodes"]] == ["C3D_crate"] and "extras" not in doc["asset"]   # (C3D_: ours)
+    assert os.path.basename(res["files"][1]) == "crate__photo.png"
+    assert open(res["files"][1], "rb").read(8) == b"\x89PNG\r\n\x1a\n"
+    (back,) = load_file(res["path"]).objects.values()             # read back: the prefix goes, as before
+    assert back.name == "crate" and "name_in_file" not in back.meta
+
+
+def test_glb_node_names_are_the_object_names(tmp_path):
+    """Studio finding: 'asset' came back as C3D_asset, and games find parts by name. Nodes, meshes, cameras and
+    lights carry the object's own name (only the Mixxer profile's one node is C3D_<slug>)."""
+    sc = Scene()
+    sc.add(Obj(name="rock", kind="mesh", data=box_mesh()))
+    sc.add(Obj(name="dust", kind="points", data=random_points(20)))
+    sc.add(Obj(name="cam", kind="camera", data=Camera(), location=(0, -5, 1)))
+    sc.add(Obj(name="sun", kind="light", data=Light(kind="sun")))
+    sc.add(Obj(name="C3D_CAM_hero", kind="camera", data=Camera(), location=(1, -5, 1)))   # (camera's own guard)
+    res = save_file(sc, str(tmp_path / "n.glb"), target="web")
+    doc, _ = check_glb_valid(res["path"])
+    assert [n["name"] for n in doc["nodes"]] == ["rock", "dust", "cam", "C3D_CAM_hero", "sun"]
+    assert [m["name"] for m in doc["meshes"]] == ["rock", "dust"]
+    assert [c["name"] for c in doc["cameras"]] == ["cam", "C3D_CAM_hero"]
+    assert doc["extensions"]["KHR_lights_punctual"]["lights"][0]["name"] == "sun"
+    assert "names" not in res["info"]                                    # (every node is called what its object is)
+    s2 = load_file(res["path"])
+    assert set(s2.objects) == {"rock", "dust", "cam", "c3d_CAM_hero", "sun"}   # (read as before)
+    assert {n: o.meta["name_in_file"] for n, o in s2.objects.items() if "name_in_file" in o.meta} == \
+        {"c3d_CAM_hero": "C3D_CAM_hero"}
+    doc, _ = glb_parts(save_file(s2, str(tmp_path / "n2.glb"), target="web")["path"])
+    assert sorted(n["name"] for n in doc["nodes"]) == sorted(["rock", "dust", "cam", "C3D_CAM_hero", "sun"])
+
+
+def test_glb_keeps_the_files_node_names(tmp_path):
+    """A part keeps the name it had in its file (obj.meta['name_in_file']) where the scene's own name differs: a game
+    finds 'Wheel FL' and 'Würfel' again, not Wheel_FL and W_rfel."""
+    g = GB()
+    g.doc["asset"]["generator"] = "Khronos glTF Blender I/O v5.2.40"
+    pos = g.arr(np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32), 5126, "VEC3")
+    want = ["body", "Wheel FL", "door.001", "Würfel"]
+    for i, nm in enumerate(want):
+        g.node(mesh=g.mesh([{"attributes": {"POSITION": pos}}], name=f"mesh{i}"), name=nm, translation=[i, 0, 0])
+    (tmp_path / "car.glb").write_bytes(g.glb())
+    sc = load_file(str(tmp_path / "car.glb"))
+    assert list(sc.objects) == ["body", "Wheel_FL", "door.001", "W_rfel"]
+    assert {n: o.meta["name_in_file"] for n, o in sc.objects.items() if "name_in_file" in o.meta} == \
+        {"Wheel_FL": "Wheel FL", "W_rfel": "Würfel"}
+    res = save_file(sc, str(tmp_path / "out.glb"))
+    doc, _ = check_glb_valid(res["path"])
+    assert [n["name"] for n in doc["nodes"]] == want and [m["name"] for m in doc["meshes"]] == want
+    assert res["info"]["names"] == {"Wheel_FL": "Wheel FL", "W_rfel": "Würfel"}
+    assert list(load_file(res["path"]).objects) == list(sc.objects)          # (and the scene's names come back)
+    g = GB()
+    g.node(mesh=g.mesh([{"attributes": {"POSITION": g.arr(np.eye(3, dtype=np.float32), 5126, "VEC3")}}]),
+           name="x" * (G.MAX_FILE_NAME + 1))
+    (tmp_path / "long.glb").write_bytes(g.glb())
+    (o,) = load_file(str(tmp_path / "long.glb")).objects.values()
+    assert o.name == "x" * 48 and "name_in_file" not in o.meta              # (an absurd name is not kept)
+
+
+def test_own_old_files_drop_the_c3d_prefix(tmp_path):
+    """Our older files put C3D_ before every node: read back, the prefix goes (written now: 'rock'). Another tool's
+    C3D_ name is that file's own name and comes back as it was."""
+    for gen, node, scene_name, kept in (("Chimera3D 0.1.0", "C3D_rock", "rock", None),
+                                        ("Chimera3D 0.1.0", "C3D_c3d_CAM_x", "c3d_CAM_x", None),
+                                        ("Khronos glTF Blender I/O v5.2.40", "C3D_cat", "cat", "C3D_cat")):
+        g = GB()
+        g.doc["asset"]["generator"] = gen
+        pos = g.arr(np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32), 5126, "VEC3")
+        g.node(mesh=g.mesh([{"attributes": {"POSITION": pos}}], name=node), name=node)
+        g.node(mesh=g.mesh([{"attributes": {"POSITION": pos}}], name="C3D_other"), name="C3D_other")
+        (tmp_path / "f.glb").write_bytes(g.glb())
+        sc = load_file(str(tmp_path / "f.glb"))
+        o = sc.objects[scene_name]
+        assert o.meta.get("name_in_file") == kept, node
+        doc, _ = glb_parts(save_file(sc, str(tmp_path / "out.glb"))["path"])
+        assert doc["nodes"][0]["name"] == (kept or scene_name)
+
+
+def test_another_tools_c3d_names_stay_on_every_save(tmp_path):
+    """Review finding: a Blender file's C3D_cat (the Chimera Splat extension names its objects so) was written back
+    as C3D_cat, then read as one of our older files and written as cat on the next save. The files we write now say
+    their names are as they are (asset.extras.c3d.names), so every save keeps them."""
+    g = GB()
+    g.doc["asset"]["generator"] = "Khronos glTF Blender I/O v5.2.40"
+    pos = g.arr(np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32), 5126, "VEC3")
+    for i, nm in enumerate(("C3D_cat", "C3D_cat_points")):
+        g.node(mesh=g.mesh([{"attributes": {"POSITION": pos}}], name=nm), name=nm, translation=[i, 0, 0])
+    path = tmp_path / "photo.glb"
+    path.write_bytes(g.glb())
+    for again in range(3):                                   # (opened and saved over itself, three times)
+        sc = load_file(str(path))
+        assert {n: o.meta.get("name_in_file") for n, o in sc.objects.items()} == \
+            {"cat": "C3D_cat", "cat_points": "C3D_cat_points"}, again
+        doc, _ = check_glb_valid(save_file(sc, str(path))["path"])
+        assert [n["name"] for n in doc["nodes"]] == ["C3D_cat", "C3D_cat_points"], again
+        assert doc["asset"]["generator"].startswith("Chimera3D") and \
+            doc["asset"]["extras"] == {"c3d": {"names": G.NAMES_AS_IS}}
+
+
+def test_a_files_name_is_written_once_per_file(tmp_path):
+    """Two written objects that came from files calling them the same ('asset' twice: a duplicate, or two props)
+    keep their scene names; one alone gets its file's name; never another written object's own name, never a name
+    Mixxer reserves, and never twice."""
+    def obj(name, file_name=None):
+        return Obj(name=name, kind="mesh", data=box_mesh(), meta={"name_in_file": file_name} if file_name else {})
+
+    assert cv.export_names([obj("crate", "asset"), obj("crate2", "asset")]) == {"crate": "crate", "crate2": "crate2"}
+    assert cv.export_names([obj("crate", "asset"), obj("lamp")]) == {"crate": "asset", "lamp": "lamp"}
+    assert cv.export_names([obj("crate", "lamp"), obj("lamp")]) == {"crate": "crate", "lamp": "lamp"}
+    assert cv.export_names([obj("floor", "MX_Floor")]) == {"floor": "c3d_MX_Floor"}
+    assert cv.export_names([obj("c3d_MX_a"), obj("b", "MX_a")]) == {"c3d_MX_a": "c3d_MX_a", "b": "b"}
+    assert cv.export_names([obj("a", "x\ty \n")]) == {"a": "xy"}            # (control characters and ends dropped)
+    assert cv.export_names([obj("a", 5)]) == {"a": "a"} and cv.export_names([obj("a", " ")]) == {"a": "a"}
+    sc = Scene()
+    sc.add(obj("crate", "asset"))
+    sc.add(obj("crate2", "asset"))
+    sc.objects["crate2"].location = (2, 0, 0)
+    doc, _ = glb_parts(save_file(sc, str(tmp_path / "two.glb"))["path"])
+    assert [n["name"] for n in doc["nodes"]] == ["crate", "crate2"]
+    res = save_file(sc, str(tmp_path / "one.glb"), objects=["crate"])
+    doc, _ = glb_parts(res["path"])
+    assert [n["name"] for n in doc["nodes"]] == ["asset"] and res["info"]["names"] == {"crate": "asset"}
 
 
 def test_c3d_save_subset_and_load(tmp_path):
@@ -1523,6 +1807,9 @@ def test_draco_is_not_offered_when_it_would_lose_a_camera_animation(tmp_path, mo
     r = export_smallest(sc, str(tmp_path / "anim"), target="blender", allow_blender=True)
     assert not calls and r["format"] == "glb"          # was: Blender's re-export won and dropped fps, cuts, lens
     assert {"format": "glb+draco", "bytes": None, "skipped": "camera animation"} in r["candidates"]
+    r = export_smallest(sc, str(tmp_path / "plain"), target="blender")   # (A7/E12: and no --draco offer for it)
+    assert {"format": "glb+draco", "bytes": None, "skipped": "camera animation"} in r["candidates"]
+    assert not any(c.get("skipped") == "off" for c in r["candidates"])
     sc.objects["cam"].data.anim = None                  # a still camera survives Blender's round trip
     r = export_smallest(sc, str(tmp_path / "still"), target="blender", allow_blender=True)
     assert calls and any(c["format"] == "glb+draco" and c["bytes"] for c in r["candidates"])
@@ -2318,18 +2605,21 @@ def _skinned_glb(tmp_path, animations=2):
     return path
 
 
-def test_a_rigged_file_says_what_was_not_kept(tmp_path):
-    # the skeleton and animations are not kept: the mesh says so (info, the agent's scene summary), not only the
-    # import's one-time note, so a model asked to keep them, or to drop them, knows they are already gone
+def test_a_rigged_file_keeps_its_skeleton(tmp_path):
+    # the skeleton and animations are kept (rig.py): the mesh keeps its bone influences, the scene the skeleton, and
+    # info, the agent's scene summary and the import note say so
     sc = load_file(str(_skinned_glb(tmp_path)))
     o = only(sc, "mesh")
-    assert o.meta["rig"] == {"bones": 3, "animations": 2}
+    assert o.meta["rig"] == {"key": "rigged", "skin": 0, "inst": 0, "bones": 3, "animations": 2, "lost": 0}
+    assert sc.rig_of(o) is o.meta["rig"] and set(sc.rigs) == {"rigged"}
+    assert o.data.joints.shape == (3, 4) and o.data.joints.dtype == np.uint16 and (o.data.joints == 0).all()
+    assert o.data.weights.dtype == np.float32 and np.allclose(o.data.weights, [[1, 0, 0, 0]] * 3)
     notes = sc.meta.get("io_notes") or []
-    assert any("a rigged file: its skeleton (3 bones) and 2 animations are not kept" in n for n in notes), notes
-    assert "(static: its skeleton of 3 bones and 2 animations were not kept on import)" in sc.describe_object(o)
+    assert any(n.startswith("rigged: its skeleton (3 bones) and 2 animations are kept") for n in notes), notes
+    assert sc.describe_object(o).endswith(" rigged (3 bones, 2 animations)")
     one = load_file(str(_skinned_glb(tmp_path, animations=0)))
-    assert any("its skeleton (3 bones) is not kept" in n for n in one.meta.get("io_notes") or [])
-    assert "(static: its skeleton of 3 bones was not kept on import)" in one.describe_object(only(one, "mesh"))
+    assert any("its skeleton (3 bones) is kept" in n for n in one.meta.get("io_notes") or [])
+    assert one.describe_object(only(one, "mesh")).endswith(" rigged (3 bones)")
 
 
 def test_hand_edited_rig_counts_never_stop_info(c3d):
@@ -2349,44 +2639,620 @@ def test_hand_edited_rig_counts_never_stop_info(c3d):
     assert o.rig_counts() is None
 
 
+def test_a_hand_edited_rig_reads_as_damaged_never_as_an_error(tmp_path, c3d):
+    # A6: an accessor type that is a list, a clip, bone or skin name that is not text (rig.json inside the .c3d), or
+    # animations 'x' in meta['rig']: info and export failed with internal errors. The rig reads as one that cannot be
+    # read back: written static with that note
+    import json
+    src = rigkit.rigged_glb(tmp_path / "r.glb")
+    edits = {"accessor type": lambda d: d["accessors"][0].__setitem__("type", []),
+             "clip name": lambda d: d["animations"][0].__setitem__("name", {}),
+             "bone name": lambda d: d["nodes"][1].__setitem__("name", [1]),
+             "skin name": lambda d: d["skins"][0].__setitem__("name", 7)}
+    for what, edit in edits.items():
+        c3d("new")
+        assert c3d(f"import {src} character")[0]
+        sc = c3d.load()
+        key = sc.objects["character"].meta["rig"]["key"]
+        doc = json.loads(sc.rigs[key][0])
+        edit(doc)
+        sc.rigs[key] = (json.dumps(doc).encode(), sc.rigs[key][1])
+        sc.save(c3d.scene_path)
+        ok, res = c3d("info character")
+        assert ok, (what, res[-1]["message"])
+        ok, res = c3d(f"export {tmp_path / 'o.glb'}")
+        assert ok and "its skeleton could not be read back from the scene: written as a static mesh" in \
+            res[-1]["message"], (what, res[-1]["message"])
+    c3d("new")
+    assert c3d(f"import {src} character")[0]
+    for bad in ("x", float("nan"), [1]):
+        sc = c3d.load()
+        sc.objects["character"].meta["rig"]["animations"] = bad
+        sc.save(c3d.scene_path)
+        for line in ("info character", f"export {tmp_path / 'p.glb'}", f"export {tmp_path / 'p.obj'}"):
+            ok, res = c3d(line)
+            assert ok and "internal" not in res[-1]["message"], (bad, line, res[-1]["message"])
+        ok, res = c3d("unrig character")                # (its answer counts what is a count: 3 bones, no animations)
+        assert ok and res[-1]["message"] == "unrig character: a static mesh now (its skeleton of 3 bones dropped)", \
+            (bad, res[-1]["message"])
+        assert c3d("undo")[0]
+    sc = c3d.load()                                     # (a key that is no text: importing that scene elsewhere)
+    sc.objects["character"].meta["rig"].update(key=[1], animations=2)
+    sc.save(str(tmp_path / "hand.c3d"))
+    ok, res = c3d(f"new; import {tmp_path / 'hand.c3d'}; info character")
+    assert ok and "(static: its skeleton of 3 bones and 2 animations were lost)" in res[-1]["message"], \
+        res[-1]["message"]
+
+
 def test_what_a_rigged_file_loses_is_counted_as_the_reader_keeps_it():
-    # bones: the skin a mesh uses (a leftover bigger skin is not it); animations: the ones Chimera3D does not keep
-    # (it keeps camera moves), as the import note, info and the Studio's question all say
+    # bones: the skin a mesh uses (a leftover bigger skin is not it); animations: the ones that move its skeleton or
+    # anything Chimera3D does not keep; lost: those that move something it does not keep (it keeps the skeleton of
+    # the skins a mesh uses, and camera moves), as the import note, info and the Studio's question all say
     from chimera3d.io.gltf import lost_animations, rig_summary
     yfov = {"path": "pointer", "extensions": {"KHR_animation_pointer": {"pointer": "/cameras/0/perspective/yfov"}}}
-    doc = {"nodes": [{"name": "hips"}, {"name": "body", "mesh": 0, "skin": 0}, {"name": "cam", "camera": 0}],
-           "cameras": [{"type": "perspective"}], "skins": [{"joints": [0, 1, 2]}, {"joints": list(range(30))}],
-           "animations": [{"channels": [{"target": {"node": 0, "path": "rotation"}}]},       # a joint: lost
+    doc = {"nodes": [{"name": "hips", "children": [3]}, {"name": "body", "mesh": 0, "skin": 0},
+                     {"name": "cam", "camera": 0}, {"name": "spine"}],
+           "cameras": [{"type": "perspective"}], "skins": [{"joints": [0, 3]}, {"joints": list(range(30))}],
+           "animations": [{"channels": [{"target": {"node": 0, "path": "rotation"}}]},       # a joint: kept
                           {"channels": [{"target": {"node": 2, "path": "translation"}}]},    # a camera move: kept
                           {"channels": [{"target": yfov}]},                                 # a camera's lens: kept
                           {"channels": [{"target": {"node": 1, "path": "weights"}}]}]}       # morph weights: lost
-    assert lost_animations(doc) == 2 and rig_summary(doc) == {"bones": 3, "animations": 2}
+    assert lost_animations(doc) == 2                                         # (no skeleton kept: joints lost too)
+    assert lost_animations(doc, {0, 3}) == 1
+    assert rig_summary(doc) == {"bones": 2, "animations": 2, "lost": 1}
     del doc["nodes"][1]["skin"]
     assert rig_summary(doc)["bones"] == 30                                   # (no mesh uses one: any skin)
     assert rig_summary({"skins": []}) is None and rig_summary([]) is None and lost_animations({"animations": 1}) == 0
     odd = {"skins": [{"joints": "x"}, 5], "nodes": [{"mesh": 0, "skin": [1]}, 7],
            "animations": [{"channels": [5, {"target": {"node": [1]}}]}, {"channels": "x"}, 3]}
-    assert rig_summary(odd) == {"bones": 0, "animations": 1}
+    assert rig_summary(odd) == {"bones": 0, "animations": 1, "lost": 1}
+    assert rig_summary(odd, names=True)["names"] == (frozenset(), None)
     # only what the reader imports (the scene it reads) is counted, and only a camera's first take is kept
     two = {"scene": 0, "scenes": [{"nodes": [0, 1]}, {"nodes": [2, 3]}], "cameras": [{"type": "perspective"}],
            "nodes": [{"name": "hips"}, {"name": "body", "mesh": 0, "skin": 0}, {"name": "big", "mesh": 0, "skin": 1},
                      {"name": "cam", "camera": 0}],
-           "skins": [{"joints": [0, 1, 2]}, {"joints": list(range(40))}],
+           "skins": [{"joints": [0]}, {"joints": list(range(40))}],
            "animations": [{"channels": [{"target": {"node": 3, "path": "translation"}}]}]}   # (a camera not imported)
-    assert rig_summary(two) == {"bones": 3, "animations": 1}
+    assert rig_summary(two) == {"bones": 1, "animations": 1, "lost": 1}
     takes = {"nodes": [{"name": "cam", "camera": 0}], "cameras": [{"type": "perspective"}], "skins": [{"joints": [0]}],
              "animations": [{"channels": [{"target": {"node": 0, "path": "translation"}}]},
                             {"channels": [{"target": {"node": 0, "path": "translation"}}]}]}
     assert lost_animations(takes) == 1
+    # names: the bones of the skins a mesh uses and the animations counted (None when one has none)
+    named = {"nodes": [{"name": "mixamorig:Hips"}, {"name": "body", "mesh": 0, "skin": 0}],
+             "skins": [{"joints": [0]}],
+             "animations": [{"name": "Walk", "channels": [{"target": {"node": 0, "path": "rotation"}}]},
+                            {"channels": [{"target": {"node": 0, "path": "scale"}}]}]}
+    assert rig_summary(named, names=True)["names"] == (frozenset({"mixamorig:Hips"}), None)
+    named["animations"][1]["name"] = "Run"
+    assert rig_summary(named, names=True) == {"bones": 1, "animations": 2,
+                                              "names": (frozenset({"mixamorig:Hips"}), frozenset({"Walk", "Run"}))}
 
 
-def test_export_says_a_rigged_mesh_is_static(tmp_path, c3d):
+def test_export_writes_a_kept_skeleton(tmp_path, c3d):
     path = _skinned_glb(tmp_path)
     ok, res = c3d(f"import {path} body")
     assert ok and "skeleton (3 bones)" in res[-1]["message"]
-    ok, res = c3d("save keep.c3d; info")                 # the note travels with the scene file
-    assert ok and "static: its skeleton of 3 bones" in res[-1]["message"]
+    ok, res = c3d(f"save keep.c3d; export {tmp_path / 'part.c3d'} --obj body; info")   # (it travels with scenes)
+    assert ok and "body" in res[-1]["message"] and "rigged (3 bones, 2 animations)" in res[-1]["message"]
+    for p in (res[0]["data"]["path"], tmp_path / "part.c3d"):
+        sc = Scene.load(str(p))
+        assert sc.rig_of(sc.objects["body"]) is not None and list(sc.rigs) == ["rigged"], p
     ok, res = c3d(f"export {tmp_path / 'out.glb'}")
-    assert ok and "body: a static mesh, without the skeleton and animations its file had" in res[-1]["message"]
-    ok, res = c3d("add cube box; export box")            # an ordinary mesh: no such note
-    assert ok and "static mesh" not in res[-1]["message"]
+    assert ok and "skeleton 3 bones, 2 animations" in res[-1]["message"] and "static" not in res[-1]["message"]
+    doc, _ = rigkit.read(tmp_path / "out.glb")
+    assert len(doc["skins"]) == 1 and [a["name"] for a in doc["animations"]] == ["clip0", "clip1"]
+    ok, res = c3d("add cube box; export box")            # an ordinary mesh: no such words
+    assert ok and "skeleton" not in res[-1]["message"]
+
+
+
+
+# --------------------------------------------------------------------------
+# kept skeletons (chimera3d/rig.py): reading, keeping, writing back
+# --------------------------------------------------------------------------
+
+def _rest_err(sc, back):
+    """The largest distance between each object of sc and the object read back from a file under the name it was
+    written with (the one it had in its file, else its own: convert.export_names)."""
+    return max(float(np.abs(back.objects[o.meta.get("name_in_file") or o.name].data.positions -
+                            sc.world_positions64(o)).max())
+               for o in sc.objects.values() if o.kind == "mesh")
+
+
+def _clip_err(src, out, sc, lead):
+    """The largest distance, over every clip at a few times, between the written file's skinned mesh and the
+    source's moved by the skeleton root's transform R (the object's place in the scene)."""
+    from chimera3d import rig as RG
+    doc, rd = rigkit.read(src)
+    doc2, rd2 = rigkit.read(out)
+    r = RG.C2G4 @ sc.world_matrix(lead) @ RG.G2C4
+    worst = 0.0
+    for a in range(len(doc.get("animations", []))):
+        for t in (0.0, 0.25, 0.5, 0.8):
+            s1 = rigkit.skinned(doc, rd, rigkit.mesh_nodes(doc)[0], rigkit.pose(doc, rd, a, t))
+            s2 = rigkit.skinned(doc2, rd2, rigkit.mesh_nodes(doc2)[0], rigkit.pose(doc2, rd2, a, t))
+            worst = max(worst, float(np.abs(s1 @ r[:3, :3].T + r[:3, 3] - s2).max()))
+    return worst
+
+
+def test_the_reader_keeps_each_vertex_bones_as_the_file_gives_them(tmp_path):
+    # u16 joints and normalized u8 weights (KHR_mesh_quantization) are read as indices and weights summing to 1
+    p = rigkit.rigged_glb(tmp_path / "q.glb", joints_u16=True, weights_u8=True)
+    sc = load_file(str(p), name="character")
+    m = sc.objects["character"].data
+    assert m.joints.dtype == np.uint16 and m.weights.dtype == np.float32
+    assert np.allclose(m.weights.sum(axis=1), 1.0, atol=1e-6) and int(m.joints.max()) <= 2
+    doc, rd = rigkit.read(p)
+    assert np.abs(m.positions - rigkit.to_c3d(rigkit.skinned(doc, rd, 4, rigkit.pose(doc, rd)))).max() < 1e-5
+    # a vertex with no weight at all leans on its first joint
+    g = GB()
+    pos = g.arr(np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32), 5126, "VEC3")
+    joints = g.arr(np.array([[2, 1, 0, 0]] * 3, np.uint8), 5121, "VEC4")
+    weights = g.arr(np.zeros((3, 4), np.float32), 5126, "VEC4")
+    ib = g.arr(np.tile(np.eye(4, dtype=np.float32).reshape(1, 16), (3, 1)), 5126, "MAT4")
+    mi = g.mesh([{"attributes": {"POSITION": pos, "JOINTS_0": joints, "WEIGHTS_0": weights}}])
+    j = [g.node(name=f"b{k}") for k in range(3)]
+    g.node(name="body", mesh=mi, skin=0)
+    g.doc["skins"] = [{"joints": j, "inverseBindMatrices": ib}]
+    (tmp_path / "z.glb").write_bytes(g.glb())
+    m = only(load_file(str(tmp_path / "z.glb")), "mesh").data
+    assert (m.joints[:, 0] == 2).all() and np.allclose(m.weights, [[1, 0, 0, 0]] * 3)
+
+
+def test_the_kept_skeleton_is_the_files_own(tmp_path):
+    # names verbatim ('mixamorig:Hips'), a socket under a joint kept, the node that held the skinned mesh and a prop
+    # beside the skeleton left out, a time accessor two channels share stored once, a morph-weights channel left
+    # out and counted as lost
+    from chimera3d import rig as RG
+    g = GB()
+    pos = g.arr(np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32), 5126, "VEC3")
+    jt = g.arr(np.array([[0, 1, 0, 0]] * 3, np.uint8), 5121, "VEC4")
+    wt = g.arr(np.array([[0.5, 0.5, 0, 0]] * 3, np.float32), 5126, "VEC4")
+    ib = g.arr(np.tile(np.eye(4, dtype=np.float32).reshape(1, 16), (2, 1)), 5126, "MAT4")
+    mi = g.mesh([{"attributes": {"POSITION": pos, "JOINTS_0": jt, "WEIGHTS_0": wt}}])
+    pi = g.mesh([{"attributes": {"POSITION": pos}}], name="prop")
+    g.doc["nodes"] = [{"name": "RootNode", "children": [1, 4, 5]}, {"name": "mixamorig:Hips", "children": [2]},
+                      {"name": "mixamorig:Spine", "children": [3], "translation": [0, 1, 0]},
+                      {"name": "socket_hand"}, {"name": "Body", "mesh": mi, "skin": 0},
+                      {"name": "crate", "mesh": pi, "translation": [3, 0, 0]}]
+    g.doc["scenes"][0]["nodes"] = [0]
+    g.doc["skins"] = [{"joints": [1, 2], "inverseBindMatrices": ib}]
+    t = g.arr(np.array([0.0, 1.0], np.float32), 5126, "SCALAR")
+    r = g.arr(np.array([[0, 0, 0, 1], [0, 0, 0, 1]], np.float32), 5126, "VEC4")
+    tr = g.arr(np.array([[0, 0, 0], [0, 0.1, 0]], np.float32), 5126, "VEC3")
+    w = g.arr(np.array([0.0, 1.0], np.float32), 5126, "SCALAR")
+    g.doc["animations"] = [{"name": "Walk", "samplers": [{"input": t, "output": r}, {"input": t, "output": tr},
+                                                         {"input": t, "output": w}],
+                            "channels": [{"sampler": 0, "target": {"node": 2, "path": "rotation"}},
+                                         {"sampler": 1, "target": {"node": 1, "path": "translation"}},
+                                         {"sampler": 2, "target": {"node": 4, "path": "weights"}}]}]
+    (tmp_path / "m.glb").write_bytes(g.glb())
+    sc = load_file(str(tmp_path / "m.glb"))
+    body = sc.objects["Body"]
+    rg = RG.rig_in(sc, body)
+    assert [n.get("name") for n in rg.nodes] == ["RootNode", "mixamorig:Hips", "mixamorig:Spine", "socket_hand"]
+    assert rg.roots == [0] and rg.skins[0]["joints"] == [1, 2] and len(rg.animations) == 1
+    assert [c["target"]["path"] for c in rg.animations[0]["channels"]] == ["rotation", "translation"]
+    assert sum(1 for a in rg.accessors if a["type"] == "SCALAR") == 1             # (the shared times, once)
+    assert body.meta["rig"]["lost"] == 1 and sc.rig_of(sc.objects["crate"]) is None
+    assert any("1 animation moves morph targets" in n for n in sc.meta["io_notes"]), sc.meta["io_notes"]
+
+
+def test_skins_of_one_skeleton_are_one_rig_and_two_skeletons_two(tmp_path):
+    from chimera3d import rig as RG
+    g = GB()
+    pos = g.arr(np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32), 5126, "VEC3")
+    jt = g.arr(np.zeros((3, 4), np.uint8), 5121, "VEC4")
+    wt = g.arr(np.array([[1, 0, 0, 0]] * 3, np.float32), 5126, "VEC4")
+    ib = g.arr(np.eye(4, dtype=np.float32).reshape(1, 16), 5126, "MAT4")
+    mi = g.mesh([{"attributes": {"POSITION": pos, "JOINTS_0": jt, "WEIGHTS_0": wt}}])
+    g.doc["nodes"] = [{"name": "Armature", "children": [1]}, {"name": "hips"},
+                      {"name": "body", "mesh": mi, "skin": 0}, {"name": "hat", "mesh": mi, "skin": 1},
+                      {"name": "other"}, {"name": "rock", "mesh": mi, "skin": 2}]
+    g.doc["scenes"][0]["nodes"] = [0, 2, 3, 4, 5]
+    g.doc["skins"] = [{"joints": [1], "inverseBindMatrices": ib}, {"joints": [1], "inverseBindMatrices": ib},
+                      {"joints": [4], "inverseBindMatrices": ib}]
+    (tmp_path / "two.glb").write_bytes(g.glb())
+    sc = load_file(str(tmp_path / "two.glb"))
+    r = {n: sc.objects[n].meta["rig"] for n in ("body", "hat", "rock")}
+    assert r["body"]["key"] == r["hat"]["key"] != r["rock"]["key"] and len(sc.rigs) == 2
+    assert (r["body"]["skin"], r["hat"]["skin"], r["rock"]["skin"]) == (0, 1, 0)
+    assert len(RG.rig_in(sc, sc.objects["body"]).skins) == 2
+
+
+def test_importing_a_rigged_file_twice_gives_two_characters(tmp_path, c3d):
+    p = rigkit.rigged_glb(tmp_path / "ranger.glb")
+    other = rigkit.rigged_glb(tmp_path / "x" / "ranger.glb", clips=1)          # (same name, other bytes)
+    assert c3d(f"import {p} a; import {p} b; import {other} c")[0]
+    sc = c3d.load()
+    a, b, c = (sc.objects[n].meta["rig"] for n in "abc")
+    assert a["key"] == b["key"] == "ranger" and (a["inst"], b["inst"]) == (0, 1)
+    assert c["key"] == "ranger2" and c["inst"] == 0 and set(sc.rigs) == {"ranger", "ranger2"}
+    assert sc.rigs["ranger"] != sc.rigs["ranger2"]
+
+
+def test_describe_says_what_happened_to_a_skeleton(tmp_path):
+    sc = load_file(str(rigkit.rigged_glb(tmp_path / "r.glb")), name="character")
+    o = sc.objects["character"]
+    assert sc.describe_object(o).endswith(" rigged (3 bones, 2 animations)")
+    o.visible = False                                   # (one word in brackets: nothing reads as 'hidden skeleton')
+    assert sc.describe_object(o).endswith(" hidden rigged (3 bones, 2 animations)")
+    o.visible = True
+    from chimera3d import rig as RG
+    RG.make_static(o, "unrig")
+    assert sc.describe_object(o).endswith(" (static: unrig dropped its skeleton of 3 bones and 2 animations)")
+    o.meta["rig"] = {"key": "gone", "bones": 3, "animations": 2}             # (a key the scene no longer holds)
+    assert sc.describe_object(o).endswith(" (static: its skeleton of 3 bones and 2 animations were lost)")
+
+
+def test_nan_vertices_of_a_rigged_mesh_go_with_their_bones():
+    from chimera3d.io import convert
+    m = Mesh(positions=[[0, 0, 0], [np.nan, 0, 0], [1, 0, 0], [0, 1, 0]], faces=[[0, 2, 3]],
+             joints=[[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0]], weights=[[1, 0, 0, 0]] * 4)
+    o = Obj(name="o", kind="mesh", data=m)
+    assert convert.drop_nonfinite(o) == 1
+    assert o.data.joints[:, 0].tolist() == [0, 2, 3] and o.data.weights.shape == (3, 4)
+
+
+@pytest.mark.parametrize("variant", [{}, {"bent": True}, {"top": "flat"}, {"step": True}])
+def test_rig_short_round_trip_keeps_skeleton_clips_and_size(tmp_path, c3d, variant):
+    # rig-short: fit and ground a rigged character, export it: one skin, its own joints, the clips as they were, the
+    # mesh at the scene root with no transform, the size on the skeleton's root; read back, it stands where the scene
+    # shows it, and every clip plays the source's moves under that root
+    src = rigkit.rigged_glb(tmp_path / "ranger.glb", **variant)
+    out = tmp_path / "ranger_short.glb"
+    ok, res = c3d(f"import {src} character; fit character 1.6; ground character; export {out} --obj character")
+    assert ok and "skeleton 3 bones, 2 animations" in res[-1]["message"], res[-1]["message"]
+    sc = c3d.load()
+    doc, rd = rigkit.read(out)
+    sdoc, _ = rigkit.read(src)
+    assert len(doc["skins"]) == 1 and [a["name"] for a in doc["animations"]] == ["walk", "idle"]
+    assert [doc["nodes"][j]["name"] for j in doc["skins"][0]["joints"]] == ["hips", "spine", "head"]
+    mesh = rigkit.mesh_nodes(doc)[0]
+    assert not {"translation", "rotation", "scale", "matrix"} & set(doc["nodes"][mesh]) and \
+        mesh in doc["scenes"][0]["nodes"]
+    ib = rd.accessor(doc["skins"][0]["inverseBindMatrices"])
+    sib = rigkit.read(src)[1].accessor(sdoc["skins"][0]["inverseBindMatrices"])
+    assert np.array_equal(ib, sib)
+    back = load_file(str(out))
+    assert _rest_err(sc, back) < 1e-5
+    lo, hi = back.bounds()
+    assert abs(hi[2] - lo[2] - 1.6) < 1e-5 and abs(lo[2]) < 1e-5
+    assert _clip_err(src, out, sc, sc.objects["character"]) < 1e-5
+    if variant.get("top") == "flat":                    # (several roots: the size goes on a root node it adds)
+        assert doc["nodes"][doc["scenes"][0]["nodes"][0]]["name"] == "body_rig"
+    else:                                               # (its own root takes it: no extra node)
+        assert len(doc["nodes"]) == len(sdoc["nodes"])
+
+
+def test_an_added_root_is_used_again_on_the_next_export(tmp_path, c3d):
+    # the hips are the scene root and are animated: the export adds a root node; read back and exported again (moved),
+    # that node takes the new transform: never a second one
+    src = rigkit.rigged_glb(tmp_path / "hips.glb", top="hips")
+    one, two = tmp_path / "one.glb", tmp_path / "two.glb"
+    assert c3d(f"import {src} character; scale character 2; export {one} --obj character")[0]
+    doc, _ = rigkit.read(one)
+    assert [doc["nodes"][i]["name"] for i in doc["scenes"][0]["nodes"]] == ["body_rig", "body"]
+    assert c3d(f"new; import {one} character; move character 1,0,0; export {two} --obj character")[0]
+    doc2, _ = rigkit.read(two)
+    assert sum(1 for n in doc2["nodes"] if n.get("name", "").endswith("_rig")) == 1
+    assert _rest_err(c3d.load(), load_file(str(two))) < 1e-5
+
+
+def test_turned_moved_and_mirrored_rigs_are_written_where_they_stand(tmp_path, c3d):
+    src = rigkit.rigged_glb(tmp_path / "r.glb", bent=True)
+    out = tmp_path / "o.glb"
+    assert c3d(f"import {src} character; rotate character z 30; move character 1,0,0; scale character -1,1,1; "
+               f"export {out}")[0]
+    sc = c3d.load()
+    back = load_file(str(out))
+    assert _rest_err(sc, back) < 1e-5
+    o, b = sc.objects["character"], back.objects["body"]       # (written under its file's name: body)
+    p = sc.world_positions64(o)
+    f = o.data.faces[:, [0, 2, 1]]                      # (mirrored: the scene's own winding is turned)
+    n1 = np.cross(p[f[:, 1]] - p[f[:, 0]], p[f[:, 2]] - p[f[:, 0]])
+    q = b.data.positions.astype(np.float64)
+    n2 = np.cross(q[b.data.faces[:, 1]] - q[b.data.faces[:, 0]], q[b.data.faces[:, 2]] - q[b.data.faces[:, 0]])
+    assert ((n1 * n2).sum(axis=1) > 0).all()             # (faces point out, as in the scene)
+    assert _clip_err(src, out, sc, o) < 1e-5
+
+
+def test_parts_of_one_skeleton_share_it_on_export(tmp_path, c3d):
+    src = rigkit.rigged_glb(tmp_path / "hat.glb", hat=True)
+    out = tmp_path / "o.glb"
+    assert c3d(f"import {src} character; fit all 1.6; move character_hat 0,0,0.1; export {out}")[0]
+    doc, _ = rigkit.read(out)
+    assert len(doc["skins"]) == 1 and [doc["nodes"][i]["skin"] for i in rigkit.mesh_nodes(doc)] == [0, 0]
+    assert sum(1 for n in doc["nodes"] if n.get("name") == "hips") == 1
+    assert _rest_err(c3d.load(), load_file(str(out))) < 1e-5
+
+
+def test_formats_and_targets_without_skeletons_say_so(tmp_path, c3d, monkeypatch):
+    src = rigkit.rigged_glb(tmp_path / "r.glb")
+    assert c3d(f"import {src} character")[0]
+    ok, res = c3d(f"export {tmp_path / 'x.ply'}")
+    msg = res[-1]["message"]
+    assert ok and "character's skeleton (3 bones) and 2 animations are not in a .ply" in msg, msg
+    assert "export character.glb keeps them" in msg
+    ok, res = c3d(f"export {tmp_path / 'y'} --format obj")
+    assert ok and "not in a .obj" in res[-1]["message"]
+    ok, res = c3d("export character mixxer")
+    msg = res[-1]["message"]
+    assert ok and "Mixxer takes a still mesh: character goes in without its skeleton and 2 animations" in msg, msg
+    ok, res = c3d(f"export {tmp_path / 'auto'}")           # (plain matte: a PLY would be smaller, but holds no rig)
+    assert ok and res[-1]["data"]["format"] == "glb" and "skeleton 3 bones" in res[-1]["message"]
+    from chimera3d import config
+    monkeypatch.setattr(config, "blender_path", lambda: "/nowhere/blender")
+    ok, res = c3d(f"export {tmp_path / 'd'} --draco")
+    assert ok and "no Draco (Blender would re-sample its animations)" in res[-1]["message"], res[-1]["message"]
+    # A7/E12: an automatic export of it offered '; add --draco to try a smaller Draco GLB', a line that only says no
+    ok, res = c3d(f"export {tmp_path / 'e'}")
+    assert ok and "--draco" not in res[-1]["message"] and "Draco" not in res[-1]["message"], res[-1]["message"]
+    assert {"format": "glb+draco", "bytes": None, "skipped": "rig"} in res[-1]["data"]["candidates"]
+    ok, res = c3d(f"unrig character; export {tmp_path / 'f'}")          # (a static mesh: Draco could help)
+    assert ok and "; add --draco to try a smaller Draco GLB" in res[-1]["message"], res[-1]["message"]
+
+
+def test_a_skewed_rig_is_written_static_with_a_note(tmp_path, c3d):
+    # (a scene edited by hand: no command made the skew, so none is blamed for it; the export says so, and how to keep
+    # the skeleton: a skew made by a command is caught by that command, test_transform)
+    src = rigkit.rigged_glb(tmp_path / "r.glb")
+    assert c3d(f"import {src} character")[0]
+    sc = c3d.load()
+    sc.add(Obj(name="holder", kind="empty", rotation=(0.0, 0.0, 45.0), scale=(1.0, 3.0, 1.0)))
+    sc.objects["character"].parent = "holder"           # (a turned, stretched parent: a shear no TRS holds)
+    sc.objects["character"].rotation = (0.0, 0.0, 30.0)
+    sc.save(c3d.scene_path)
+    ok, res = c3d("add cube box --at 3,0,0")             # (an unrelated command leaves it as it is)
+    sc = c3d.load()
+    assert ok and "skew" not in res[-1]["message"] and sc.rig_of(sc.objects["character"]) is not None
+    ok, res = c3d(f"export {tmp_path / 'o.glb'} --obj character")
+    msg = res[-1]["message"]
+    assert ok and "character is skewed (an uneven scale after a turn, its own or a parent's)" in msg, msg
+    assert "written as a static mesh (undo that scale to keep the skeleton: fit cannot take a skew out)" in msg
+    doc, _ = rigkit.read(tmp_path / "o.glb")
+    assert not doc.get("skins")
+    back = load_file(str(tmp_path / "o.glb")).objects["body"].data.positions     # (its file's name)
+    assert np.abs(back - sc.world_positions64(sc.objects["character"])).max() < 1e-5
+
+
+def test_a_skin_part_without_bones_comes_in_static_with_a_note(tmp_path):
+    # a skinned mesh with a part that has no JOINTS_0/WEIGHTS_0: the whole mesh is static, in its rest pose, and the
+    # import says why (its skeleton is not kept, so nothing claims it)
+    def bare_part(doc, add):
+        prim = doc["meshes"][0]["primitives"][0]
+        doc["meshes"][0]["primitives"].append({"attributes": {"POSITION": prim["attributes"]["POSITION"]},
+                                               "indices": prim["indices"]})
+    src = rigkit.rewrite(rigkit.rigged_glb(tmp_path / "r.glb"), tmp_path / "part.glb", bare_part)
+    sc = load_file(str(src), name="character")
+    o = sc.objects["character"]
+    assert sc.rig_of(o) is None and o.data.joints is None and not sc.rigs
+    assert o.meta["rig"] == {"bones": 3, "animations": 2}
+    assert "rigged, but its skin misses JOINTS_0/WEIGHTS_0 on some parts: a static mesh in its rest pose (its " \
+           "skeleton (3 bones) and 2 animations are not kept)" in sc.meta["io_notes"], sc.meta["io_notes"]
+    assert sc.describe_object(o).endswith("(static: its skeleton of 3 bones and 2 animations were not kept on import)")
+
+
+def test_a_skeletons_uneven_scale_keeps_its_normals_through_a_round_trip(tmp_path, c3d):
+    # A5: one rule for skinned normals, the blend of the joints' normal matrices (inverse transposes: the Khronos glTF
+    # Sample Viewer, and Blender, which shades the skeleton root's scale as an object's): the reader applied the joint
+    # matrices to normals as they are, so a character resized unevenly (the root holds that scale) read its own export
+    # back up to 35 degrees off. (three.js applies them as they are: there such a file stays off; ARCHITECTURE.md)
+    from chimera3d.scene import normal_matrix
+
+    def angle(a, b):
+        u = lambda x: np.asarray(x, float) / np.linalg.norm(x, axis=1, keepdims=True)    # noqa: E731
+        return float(np.degrees(np.arccos(np.clip((u(a) * u(b)).sum(axis=1), -1, 1))).max())
+
+    src = rigkit.rigged_glb(tmp_path / "r.glb", bent=True)
+    for script in ("scale character 2,1,1", "size character 0.6,0.4,1.8", "rotate character z 30"):
+        out = tmp_path / "o.glb"
+        ok, res = c3d(f"new; import {src} character; normals character smooth; {script}; export {out}")
+        assert ok, res[-1]["message"]
+        sc = c3d.load()
+        o = sc.objects["character"]
+        want = np.asarray(o.data.normals, float) @ normal_matrix(sc.world_matrix(o)).T
+        assert sc.rig_of(o) is not None and angle(load_file(str(out)).objects["body"].data.normals, want) < 0.05
+        doc, rd = rigkit.read(out)                          # (the file itself, skinned as the Sample Viewer does)
+        nd = doc["nodes"][rigkit.mesh_nodes(doc)[0]]
+        skin = doc["skins"][nd["skin"]]
+        world = rigkit.pose(doc, rd)
+        m = np.stack([world[j] for j in skin["joints"]]) @ np.asarray(
+            rd.accessor(skin["inverseBindMatrices"]), float).reshape(-1, 4, 4).transpose(0, 2, 1)
+        prim = doc["meshes"][nd["mesh"]]["primitives"][0]
+        jj = rd.accessor(prim["attributes"]["JOINTS_0"], normalize=False).astype(np.int64)
+        ww = np.asarray(rd.accessor(prim["attributes"]["WEIGHTS_0"]), float)
+        nm = np.linalg.inv(m[:, :3, :3]).transpose(0, 2, 1)
+        shown = np.einsum("nij,nj->ni", np.einsum("nk,nkij->nij", ww, nm[jj]),
+                          np.asarray(rd.accessor(prim["attributes"]["NORMAL"]), float))
+        assert angle(rigkit.to_c3d(shown), want) < 0.05, script
+
+
+def test_exports_and_saves_say_when_a_files_skeleton_is_not_in_them(tmp_path, c3d):
+    # A3: a mesh whose file had a skeleton the import could not keep was exported without a word (795de6a's note
+    # went with its 'Chimera3D does not keep rigs'); save x.obj wrote a kept rig's mesh without its skeleton, silently
+    def bare_part(doc, add):
+        prim = doc["meshes"][0]["primitives"][0]
+        doc["meshes"][0]["primitives"].append({"attributes": {"POSITION": prim["attributes"]["POSITION"]},
+                                               "indices": prim["indices"]})
+    src = rigkit.rewrite(rigkit.rigged_glb(tmp_path / "r.glb"), tmp_path / "part.glb", bare_part)
+    ok, res = c3d(f"import {src} character; fit character 1.6 height; export {tmp_path / 'short.glb'}")
+    assert ok and res[-1]["message"].endswith(
+        "\nnote: character is static: its skeleton of 3 bones and 2 animations were not kept on import"), \
+        res[-1]["message"]
+    ok, res = c3d(f"save {tmp_path / 'a.ply'}")
+    assert ok and "note: character is static: its skeleton of 3 bones and 2 animations were not kept on import" in \
+        res[-1]["message"] and res[-1]["data"]["notes"], res[-1]["message"]
+    ok, res = c3d(f"import {src} b; import {src} c; export {tmp_path / 'three.glb'}")      # (two named, then a count)
+    assert ok and res[-1]["message"].endswith("b is static: its skeleton of 3 bones and 2 animations were not kept on "
+                                              "import; 1 more static mesh"), res[-1]["message"]
+    c3d("new")
+    ok, res = c3d(f"import {rigkit.rigged_glb(tmp_path / 'k.glb')} character; save {tmp_path / 'b.obj'}")
+    assert ok and res[-1]["message"].endswith(
+        "note: character's skeleton (3 bones) and 2 animations are not in a .obj: only .glb and .gltf hold them "
+        "(export b.glb keeps them)"), res[-1]["message"]
+    # a file name with a space: the export the note offers is one line that runs as it is written
+    ok, res = c3d(f"save '{tmp_path / 'my char.stl'}'")
+    assert ok and res[-1]["message"].endswith("(export 'my char.glb' keeps them)"), res[-1]["message"]
+    ok, res = c3d(res[-1]["message"].rsplit("(", 1)[1][:-len(" keeps them)")])
+    assert ok and "skeleton 3 bones, 2 animations" in res[-1]["message"], res[-1]["message"]
+    ok, res = c3d(f"save {tmp_path / 'b.glb'}")
+    assert ok and "note" not in res[-1]["message"] and "notes" not in res[-1]["data"]
+    ok, res = c3d(f"solidify character 0.5; export {tmp_path / 'c.glb'}")
+    assert ok and res[-1]["message"].endswith("note: character is static: solidify dropped its skeleton of 3 bones and "
+                                              "2 animations"), res[-1]["message"]
+    ok, res = c3d(f"undo; unrig character; export {tmp_path / 'd.glb'}; save {tmp_path / 'd.obj'}")
+    assert ok and all("note" not in r["message"] for r in res[-2:]), [r["message"] for r in res[-2:]]
+
+
+def test_a_skeleton_the_scene_cannot_read_back_is_written_static_with_a_note(tmp_path, c3d):
+    src = rigkit.rigged_glb(tmp_path / "r.glb")
+    assert c3d(f"import {src} character")[0]
+    sc = c3d.load()
+    key = sc.objects["character"].meta["rig"]["key"]
+    js, bn = sc.rigs[key]
+    sc.rigs[key] = (js[:-9], bn)                       # (a damaged rig part: its JSON cut short)
+    sc.save(c3d.scene_path)
+    out = tmp_path / "o.glb"
+    ok, res = c3d(f"export {out} --obj character")
+    msg = res[-1]["message"]
+    assert ok and "character: its skeleton could not be read back from the scene: written as a static mesh" in msg, msg
+    assert "skeleton 3 bones" not in msg
+    doc, _ = rigkit.read(out)
+    assert not doc.get("skins") and not doc.get("animations")
+    assert _rest_err(c3d.load(), load_file(str(out))) < 1e-5
+
+
+def test_vertices_on_bones_of_no_size_are_written_where_they_stand(tmp_path, c3d):
+    # the head bone scaled to 0 at rest: its own vertices sit on one point, which no inverse skinning can undo; they
+    # are written where they stand (read back, they are there again) and the export says how many
+    src = rigkit.rigged_glb(tmp_path / "r.glb")
+    _, rd = rigkit.read(src)
+
+    def flat_head(doc, add):
+        head = next(i for i, n in enumerate(doc["nodes"]) if n.get("name") == "head")
+        doc["nodes"][head]["scale"] = [0.0, 0.0, 0.0]
+        acc = doc["meshes"][0]["primitives"][0]["attributes"]["WEIGHTS_0"]
+        w = np.asarray(rd.accessor(acc), np.float32).copy()
+        top = w[:, 2] > 0.99
+        w[top] = (0, 0, 1, 0)                           # (the head alone: a blended bone of no size)
+        flat_head.n = int(top.sum())
+        doc["accessors"][acc]["bufferView"] = add(w)
+        doc["accessors"][acc].pop("byteOffset", None)
+    flat = rigkit.rewrite(src, tmp_path / "flat.glb", flat_head)
+    out = tmp_path / "o.glb"
+    ok, res = c3d(f"import {flat} character; export {out} --obj character")
+    msg = res[-1]["message"]
+    assert ok and flat_head.n > 0, msg
+    assert f"{flat_head.n} vertices of character sit on bones of no size: written where they stand" in msg, msg
+    doc, _ = rigkit.read(out)
+    assert len(doc["skins"]) == 1
+    assert _rest_err(c3d.load(), load_file(str(out))) < 1e-5
+
+
+def test_what_rides_a_skeleton_and_shape_keys_are_counted_and_said(tmp_path):
+    # the reader keeps neither shape keys nor a mesh, camera or light hung on a bone (that comes in still, at rest):
+    # rig_summary counts them (the Studio asks before writing over such a file) and the import says so
+    from chimera3d.io.gltf import rig_summary
+    prop = rigkit.prop_glb(tmp_path / "prop.glb")
+    doc, _ = rigkit.read(prop)
+    assert rig_summary(doc) == {"bones": 3, "animations": 2, "props": 1, "prop_names": ["sword"]}
+    sc = load_file(str(prop), name="character")
+    assert "sword hangs on its bones: it comes in on its own, at rest (the skeleton's animations do not move it)" \
+        in sc.meta["io_notes"], sc.meta["io_notes"]
+    assert sc.rig_of(sc.objects["character_sword"]) is None and sc.rig_of(sc.objects["character_body"]) is not None
+    # shape keys no clip moves: counted too (a clip that moves them also counts as lost)
+    keys = rigkit.shape_keys_glb(tmp_path / "keys.glb")
+    assert rig_summary(rigkit.read(keys)[0]) == {"bones": 3, "animations": 2, "morphs": 1}
+    morph = rigkit.rigged_glb(tmp_path / "m.glb", morph=True)
+    assert rig_summary(rigkit.read(morph)[0]) == {"bones": 3, "animations": 3, "lost": 2, "morphs": 1}
+    # (JSON only) under the 'Armature' root but on no bone, and nothing moves that root: no rider; once a clip moves
+    # it, the crate rides along. A camera and a light on a bone ride it too; a skinned mesh never does
+    doc = {"nodes": [{"name": "Armature", "children": [1, 3, 4]}, {"name": "hips", "children": [2, 5]},
+                     {"name": "cam", "camera": 0}, {"name": "crate", "mesh": 0}, {"name": "body", "mesh": 0, "skin": 0},
+                     {"name": "lamp", "extensions": {"KHR_lights_punctual": {"light": 0}}}],
+           "scenes": [{"nodes": [0]}], "meshes": [{"primitives": [{"attributes": {}}]}], "skins": [{"joints": [1]}]}
+    assert rig_summary(doc)["prop_names"] == ["cam", "lamp"] and rig_summary(doc)["props"] == 2
+    doc["animations"] = [{"channels": [{"target": {"node": 0, "path": "rotation"}}]}]
+    assert rig_summary(doc)["prop_names"] == ["cam", "lamp", "crate"] and rig_summary(doc)["props"] == 3
+
+
+def test_copies_of_one_skeleton_are_counted_once_on_import(tmp_path, c3d):
+    # a file with two copies of a character, both moved by its 2 animations: the import says 2 skeletons and 2
+    # animations (not 4), as each object's info does
+    src = rigkit.rigged_glb(tmp_path / "hat.glb", hat=True)
+    out = tmp_path / "two.glb"
+    assert c3d(f"import {src} character; duplicate character_body; export {out}")[0]
+    sc = load_file(str(out))
+    assert "rigged: its 2 skeletons (3 bones each) and 2 animations are kept, in their rest pose (.glb exports write " \
+           "them; unrig makes a mesh static)" in sc.meta["io_notes"], sc.meta["io_notes"]
+    assert {o.meta["rig"]["animations"] for o in sc.objects.values()} == {2} and len(sc.rigs) == 2
+    # exported again, each animation is one again, moving both copies (as the file had it)
+    again = tmp_path / "again.glb"
+    ok, res = c3d(f"new; import {out}; export {again}")
+    assert ok and "2 skeletons of 3 bones, 2 animations" in res[-1]["message"], res[-1]["message"]
+    doc, _ = rigkit.read(again)
+    hips = {i for i, n in enumerate(doc["nodes"]) if n.get("name") == "hips"}
+    assert [a["name"] for a in doc["animations"]] == ["walk", "idle"] and len(hips) == 2
+    assert {c["target"]["node"] for c in doc["animations"][0]["channels"] if c["target"]["path"] == "translation"} \
+        == hips
+    assert _rest_err(c3d.load(), load_file(str(again))) < 1e-5
+
+
+def test_a_skeleton_without_animations_is_said_without_a_count(tmp_path, c3d):
+    src = rigkit.rigged_glb(tmp_path / "still.glb", clips=0)
+    ok, res = c3d(f"import {src} character; export {tmp_path / 'o.glb'} --obj character; info character")
+    msgs = [r["message"] for r in res]
+    assert ok and "skeleton 3 bones" in msgs[1] and "animation" not in msgs[1], msgs[1]
+    assert "rigged (3 bones)" in msgs[2] and "  skeleton: 3 bones" in msgs[2], msgs[2]
+
+
+def test_a_camera_move_stays_the_first_animation(tmp_path, c3d):
+    src = rigkit.rigged_glb(tmp_path / "r.glb")
+    assert c3d(f"import {src} character; add cube box --at 2,0,0; camera cam --at 0,-5,1 --aim character; "
+               f"cammove orbit")[0]
+    out = tmp_path / "o.glb"
+    assert c3d(f"export {out}")[0]
+    doc, _ = rigkit.read(out)
+    names = [a.get("name") for a in doc["animations"]]
+    assert names[1:] == ["walk", "idle"] and "c3d" in doc["animations"][0].get("extras", {}), names
+
+
+def test_written_bones_are_clean_glTF(tmp_path, c3d):
+    src = rigkit.rigged_glb(tmp_path / "r.glb", weights_u8=True)
+    assert c3d(f"import {src} character; export {tmp_path / 'o.glb'}")[0]
+    doc, rd = rigkit.read(tmp_path / "o.glb")
+    attrs = doc["meshes"][doc["nodes"][rigkit.mesh_nodes(doc)[0]]["mesh"]]["primitives"][0]["attributes"]
+    assert doc["accessors"][attrs["JOINTS_0"]]["componentType"] == 5121          # (<= 256 joints: bytes)
+    w = np.asarray(rd.accessor(attrs["WEIGHTS_0"]), np.float64)
+    j = rd.accessor(attrs["JOINTS_0"], normalize=False)
+    assert np.abs(w.sum(axis=1) - 1).max() < 1e-6 and (j[w == 0] == 0).all()
+    for an in doc["animations"]:
+        for smp in an["samplers"]:
+            assert "min" in doc["accessors"][smp["input"]] and "max" in doc["accessors"][smp["input"]]
+
+
+def test_pack_keeps_glTF_rules():
+    from chimera3d import rig as RG
+    j, w = RG.pack(np.array([[3, 3, 1, 0], [2, 0, 0, 0]]), np.array([[0.25, 0.25, 0.5, 0], [0, 0, 0, 0]]), 300)
+    assert j.dtype == np.uint16 and w.dtype == np.float32
+    assert j[0].tolist() == [3, 0, 1, 0] and np.allclose(w[0], [0.5, 0, 0.5, 0])      # (a joint once)
+    assert j[1].tolist() == [2, 0, 0, 0] and w[1].tolist() == [1, 0, 0, 0]            # (no weight: all on joint 1)
+    assert RG.pack(np.zeros((1, 4)), np.array([[1, 0, 0, 0]]), 4)[0].dtype == np.uint8
+
+
+def test_a_big_rig_reads_fits_and_writes_in_seconds(tmp_path, c3d):
+    # 40,000 triangles, 65 bones, 20 clips keying every bone: import + fit + export well under 5 s, and the scene
+    # file grows by about the source's skeleton and clips
+    import time
+    src = rigkit.big_glb(tmp_path / "big.glb")
+    t0 = time.perf_counter()
+    ok, res = c3d(f"import {src} character; fit character 1.6; ground character; export {tmp_path / 'o.glb'}")
+    took = time.perf_counter() - t0
+    assert ok and "skeleton 65 bones, 20 animations" in res[-1]["message"], res[-1]["message"]
+    assert took < 5.0, took
+    rigged = os.path.getsize(c3d.scene_path)
+    assert c3d("unrig character")[0]
+    static = os.path.getsize(c3d.scene_path)
+    assert rigged < static + os.path.getsize(src) + 2 ** 20, (rigged, static)

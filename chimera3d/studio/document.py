@@ -6,9 +6,10 @@ Two kinds:
 * a model file (.glb .gltf .obj .ply .stl .spz .splat): opened into a working scene of this open's own
   (<data>/scenes/studio/.run<pid>-<id>/<name>-<hash>.c3d: the file name stays the model's, so default export and
   render names stay the same); Save writes it back to the file, so until then it is "unsaved". Save never replaces a
-  file that changed on disk since it was opened or saved without being told to, nor a glTF with a skeleton (Chimera3D
-  keeps meshes only, so the skeleton and its animations would be lost), and a format that cannot hold everything (a
-  light in an .obj) leaves the document unsaved and says what it left out.
+  file that changed on disk since it was opened or saved without being told to, nor a glTF with a skeleton that the
+  written file would lose some of (a static mesh now; animations, shape keys or a mesh hung on a bone, which Chimera3D
+  does not keep; another skeleton: _lost; a skeleton Chimera3D keeps is written back with its animations), and a
+  format that cannot hold everything (a light in an .obj) leaves the document unsaved and says what it left out.
 
 Edits run as Chimera3D command lines (chimera3d.cli.run_lines). Undo and redo keep whole copies of the scene file in
 <data>/scratch/studio/<run>/ (the data folder: the SSD on the main Mac), up to UNDO_STEPS, and changes made outside
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import io
 import json
 import math
 import os
@@ -49,7 +51,7 @@ EXPORT_KINDS = ("mesh", "points", "splats", "camera", "light")      # what expor
 FORMAT_KINDS = {"glb": EXPORT_KINDS, "gltf": EXPORT_KINDS,              # what each written format can hold
                 "obj": ("mesh", "points", "splats"), "ply": ("mesh", "points", "splats"), "stl": ("mesh",),
                 "spz": ("points", "splats"), "splat": ("points", "splats")}
-GLTF_EXTS = (".glb", ".gltf")              # the formats that can hold a skeleton (which Chimera3D never writes back)
+GLTF_EXTS = (".glb", ".gltf")              # the formats that can hold a skeleton (Chimera3D writes back those it keeps)
 HISTORY_KEEP = 2000
 LINKED = ("the scene file was replaced by a link (from outside the Studio), which the Studio neither reads nor writes "
           "through: Undo puts the scene back as the Studio last saw it")
@@ -89,9 +91,13 @@ def _seen_of(st: Optional[Tuple[int, int, int]]) -> str:
     return "none" if st is None else "-".join(str(x) for x in st)
 
 
-def _rig_at(path: Optional[str]) -> Tuple[Optional[Dict[str, int]], Optional[Tuple[int, int, int]]]:
-    """The skeleton a glTF file on disk holds, which Chimera3D cannot write back (it keeps meshes only: export writes
-    the plain mesh), and the file's stamp as it was read: ({'bones', 'animations'} or None, stamp). None for no
+# what _rig_at says of skins it cannot count: _covers never holds it whole, so every write over that file asks
+UNREADABLE_RIG = {"bones": 0, "animations": 0, "lost": 1}
+
+
+def _rig_at(path: Optional[str]) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[int, int, int]]]:
+    """The skeleton a glTF file on disk holds (gltf.rig_summary with names: what writing over it may lose, _lost),
+    and the file's stamp as it was read: ({'bones', 'animations', 'lost'?, 'names'} or None, stamp). None for no
     skin, another format, no such file, a link (never read through) or a file that does not read as glTF. Only the
     JSON is read (a .glb's binary chunk is skipped), and it is parsed only when it can name skins."""
     if not path or os.path.splitext(path)[1].lower() not in GLTF_EXTS:
@@ -114,9 +120,17 @@ def _rig_at(path: Optional[str]) -> Tuple[Optional[Dict[str, int]], Optional[Tup
     stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
     with fh:
         try:
-            return _skeleton(_gltf_json(fh)), stamp
+            text = _gltf_json(fh)
+            doc = None if text is None else json.loads(text)
         except (OSError, ValueError, RecursionError, struct.error):
             return None, stamp
+    if doc is None:
+        return None, stamp
+    try:
+        return rig_summary(doc, names=True), stamp
+    except (IndexError, KeyError, TypeError, AttributeError, ValueError, RecursionError):
+        # skins it cannot count (a damaged file): never None, which would let Save write over it unasked
+        return dict(UNREADABLE_RIG), stamp
 
 
 def _gltf_json(fh) -> Optional[str]:
@@ -140,21 +154,158 @@ def _gltf_json(fh) -> Optional[str]:
     return data.decode("utf-8-sig").rstrip(" \x00\t\r\n")
 
 
-def _skeleton(text: Optional[str]) -> Optional[Dict[str, int]]:
-    """glTF JSON's skeleton as the reader counts it (gltf.rig_summary), or None without skins."""
-    return None if text is None else rig_summary(json.loads(text))
+def _skeleton(text: Optional[str]) -> Optional[Dict[str, Any]]:
+    """glTF JSON's skeleton as the reader counts it (gltf.rig_summary, with names), or None without skins."""
+    return None if text is None else rig_summary(json.loads(text), names=True)
 
 
-def _rig_words(rig: Dict[str, int]) -> str:
+def _skeleton_in(blob: Optional[bytes]) -> Optional[Dict[str, Any]]:
+    """The skeleton in glTF bytes about to be written (io.WRITING), as _skeleton reads a file's."""
+    if not blob:
+        return None
+    try:
+        return _skeleton(_gltf_json(io.BytesIO(blob)))
+    except (OSError, ValueError, RecursionError, struct.error, IndexError, KeyError, TypeError, AttributeError):
+        return None                                  # (None holds nothing: writing it over a rigged file asks)
+
+
+def _covers(written: Optional[Dict[str, Any]], rig: Dict[str, Any]) -> bool:
+    """Does a written file hold all of a file's skeleton? Its bones and its animations (by name; by count where some
+    have none), and nothing the file had that Chimera3D does not keep (rig['lost']: animations that move more than
+    bones; 'morphs': shape keys; 'props': meshes, cameras or lights that ride its bones)."""
+    if not written or rig.get("lost") or rig.get("morphs") or rig.get("props"):
+        return False
+    fb, fc = rig.get("names") or (None, None)
+    wb, wc = written.get("names") or (None, None)
+    bones = fb <= wb if fb is not None and wb is not None else (written.get("bones") or 0) >= (rig.get("bones") or 0)
+    clips = fc <= wc if fc is not None and wc is not None else \
+        (written.get("animations") or 0) >= (rig.get("animations") or 0)
+    return bool(bones and clips)
+
+
+def _lost(rig: Optional[Dict[str, Any]], written: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The Studio's 'is anything lost?': what writing `written` (the skeleton the write holds, None for none) over a
+    file whose skeleton is rig (_rig_at) loses, as replies show it (_public), or None when nothing is lost (no
+    skeleton there, or the write holds all of it)."""
+    if not rig or _covers(written, rig):
+        return None
+    return _public(rig, written)
+
+
+def _public(rig: Dict[str, Any], written: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """A file's skeleton as a reply carries it: {'bones', 'animations', 'lost' (when its file has animations
+    Chimera3D does not keep), 'morphs' (meshes with shape keys), 'props' and 'prop_names' (what rides its bones),
+    'kept'}: what a write keeps of it: None (a plain mesh), {'bones', 'animations'} (the same skeleton: these of its
+    animations), or {'bones', 'animations', 'other': True} (another skeleton)."""
+    out: Dict[str, Any] = {"bones": rig.get("bones") or 0, "animations": rig.get("animations") or 0}
+    if rig.get("lost"):
+        out["lost"] = rig["lost"]
+    if rig.get("morphs"):
+        out["morphs"] = rig["morphs"]
+    if rig.get("props"):
+        out["props"] = rig["props"]
+        out["prop_names"] = [str(x) for x in rig.get("prop_names") or []][:3]
+    kept: Optional[Dict[str, Any]] = None
+    if written:
+        fb, fc = rig.get("names") or (None, None)
+        wb, wc = written.get("names") or (None, None)
+        same = fb <= wb if fb is not None and wb is not None else (written.get("bones") or 0) >= out["bones"]
+        if same:
+            gone = len(fc - wc) if fc is not None and wc is not None else \
+                max(out["animations"] - (written.get("animations") or 0), 0)
+            kept = {"bones": out["bones"], "animations": max(out["animations"] - max(gone, out.get("lost", 0)), 0)}
+        else:
+            kept = {"bones": written.get("bones") or 0, "animations": written.get("animations") or 0, "other": True}
+    out["kept"] = kept
+    return out
+
+
+def _loses(rig: Dict[str, Any]) -> bool:
+    """Does a write that keeps rig['kept'] of a file's skeleton (_public) lose any of it?"""
+    kept = rig.get("kept")
+    return (not kept or bool(kept.get("other")) or bool(rig.get("lost")) or bool(rig.get("morphs"))
+            or bool(rig.get("props")) or (kept.get("animations") or 0) < (rig.get("animations") or 0))
+
+
+def _riders(rig: Dict[str, Any]) -> str:
+    """'sword', 'sword and shield', 'sword, shield, bow and 2 more': what rides a file's bones (rig['props'])."""
+    n = rig.get("props") or 0
+    names = [str(x) for x in rig.get("prop_names") or []][:3]
+    if not names:
+        return f"{n} object{'s' if n != 1 else ''}"
+    if n > len(names):
+        names.append(f"{n - len(names)} more")
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _not_kept(rig: Dict[str, Any]) -> List[str]:
+    """What a file with this skeleton has that Chimera3D does not keep besides animations, as nouns: 'its shape keys
+    (morph targets)', 'sword on its bones (a still object here)'."""
+    out = []
+    if rig.get("morphs"):
+        out.append("its shape keys (morph targets)")
+    n = rig.get("props") or 0
+    if n:
+        out.append(f"{_riders(rig)} on its bones ({'a still object' if n == 1 else 'still objects'} here)")
+    return out
+
+
+def _extras_lost(rig: Dict[str, Any]) -> str:
+    """'its shape keys (morph targets) are lost and sword no longer moves with its bones', or ''."""
+    out = []
+    if rig.get("morphs"):
+        out.append("its shape keys (morph targets) are lost")
+    n = rig.get("props") or 0
+    if n:
+        out.append(f"{_riders(rig)} no longer move{'s' if n == 1 else ''} with its bones")
+    return " and ".join(out)
+
+
+def _keeps_words(rig: Dict[str, Any]) -> str:
+    """What Chimera3D keeps of a file's skeleton when it does not keep all of it (rig: _public's, with 'kept'), as the
+    open messages say it: 'keeps 20 of them whole (2 move morph targets or other parts it does not keep) and does not
+    keep its shape keys (morph targets)'."""
+    na, k = rig.get("animations") or 0, (rig.get("kept") or {}).get("animations") or 0
+    if (rig.get("kept") or {}).get("other"):
+        return "keeps only some of it"
+    out = []
+    if na - k > 0:
+        out.append(f"keeps {k} of them whole ({na - k} move morph targets or other parts it does not keep)")
+    nouns = _not_kept(rig)
+    if nouns:
+        out.append("does not keep " + " or ".join(nouns))
+    return " and ".join(out) or "keeps only some of it"
+
+
+def _rig_words(rig: Dict[str, Any]) -> str:
     nb, na = rig.get("bones") or 0, rig.get("animations") or 0
     words = f"a skeleton ({nb} bone{'s' if nb != 1 else ''})" if nb else "a skeleton"
     return words + (f" and {na} animation{'s' if na != 1 else ''}" if na else "")
 
 
-def _rig_loss(rig: Dict[str, int], subject: str, keep: str) -> str:
-    """What writing over a rigged file loses, as every question about it says (keep: how to keep the file)."""
-    return (f"{subject} has {_rig_words(rig)}, which Chimera3D cannot keep: written over, the file keeps only the "
-            f"plain mesh and {'they are' if rig.get('animations') else 'it is'} lost ({keep})")
+def _rig_loss(rig: Dict[str, Any], subject: str, keep: str, what: str = "this version") -> str:
+    """What writing over a rigged file loses (rig: _lost's), as every question about it says (keep: how to keep the
+    file; what: the write, 'this version' or 'this export')."""
+    kept = rig.get("kept")
+    na = rig.get("animations") or 0
+    gone = "they are" if na else "it is"
+    if not kept:
+        return (f"{subject} has {_rig_words(rig)}, which {what} does not have: written over, the file keeps only the "
+                f"plain mesh and {gone} lost ({keep})")
+    if kept.get("other"):
+        return (f"{subject} has {_rig_words(rig)} of its own; written over, it gets {what}'s skeleton instead and "
+                f"{gone} lost ({keep})")
+    k = min(kept.get("animations") or 0, na)
+    out = f"{subject} has {_rig_words(rig)}; written over, it keeps the skeleton"
+    if k < na:
+        out += (f" and {k} of the animations whole, and {na - k} lose{'s' if na - k == 1 else ''} what {what} does "
+                f"not have")
+    elif na:
+        out += f" and its animation{'s' if na != 1 else ''}"
+    extra = _extras_lost(rig)                # (shape keys, and what rides its bones: never written back)
+    if extra:
+        out += ("; " if k < na else ", but ") + extra
+    return f"{out} ({keep})"
 
 
 def _same(a: Optional[str], b: Optional[str]) -> bool:
@@ -377,8 +528,15 @@ class Document:
                 res["message"] = f"{where}: Save writes it to {save_to}, where the mesh-tweaks Head finds it by name"
             rig = res.get("rig")
             if rig:                                  # (Chimera's file keeps it: Save writes only into out)
-                res["message"] += (f". It had {_rig_words(rig)}, which Chimera3D cannot keep: Save writes the plain "
-                                   f"mesh (the file in Chimera keeps {'them' if rig.get('animations') else 'it'})")
+                them = "them" if rig.get("animations") else "it"
+                if not _loses(rig):
+                    res["message"] += f". It has {_rig_words(rig)}: Save keeps {them}"
+                elif not rig.get("kept"):
+                    res["message"] += (f". It had {_rig_words(rig)}, which Chimera3D could not keep: Save writes the "
+                                       f"plain mesh (the file in Chimera keeps {them})")
+                else:
+                    res["message"] += (f". It has {_rig_words(rig)}, and Chimera3D {_keeps_words(rig)}: Save writes "
+                                       f"what it keeps (the file in Chimera keeps all of it)")
             return res
 
     def open_agents_scene(self) -> Dict[str, Any]:
@@ -524,10 +682,31 @@ class Document:
         if remember:
             _remember(path)
         rig, _ = _rig_at(path)
-        held = (f". It has {_rig_words(rig)}, which Chimera3D cannot keep: Save asks before it writes the plain mesh "
-                f"over the file" if rig else "")
+        rig = _public(rig, self._writes_rig(path)) if rig else None
+        if not rig:
+            held = ""
+        elif not _loses(rig):
+            held = f", with its {_rig_words(rig)[2:]}"
+        elif not rig.get("kept"):
+            held = (f". It has {_rig_words(rig)}, which Chimera3D could not keep: Save asks before it writes the "
+                    f"plain mesh over the file")
+        else:
+            held = (f". It has {_rig_words(rig)}, and Chimera3D {_keeps_words(rig)}: Save asks before it writes over "
+                    f"the file")
         return {"ok": True, "message": f"opened {os.path.basename(path)}: Save writes your changes back to it{held}",
                 "results": results, **({"rig": rig} if rig else {})}
+
+    def _writes_rig(self, path: str) -> Optional[Dict[str, Any]]:
+        """The skeletons the document's own write to path holds (Save, Save As, as _export_to writes it: hidden
+        objects too), as _skeleton reads a file's; None for none (a Mixxer file, a format without skeletons)."""
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in GLTF_EXTS or os.path.splitext(os.path.basename(path))[0].endswith("__mesh"):
+            return None
+        try:
+            from .. import rig as rigs
+            return rigs.written_summary(self.scene())
+        except (OSError, C3DError):
+            return None
 
     # ------------------------------------------------------------------ watching
     def check_outside(self, by: str = "outside", message: Optional[str] = None) -> bool:
@@ -686,11 +865,12 @@ class Document:
         open model file unless force_source: such a write is refused before anything is written (export, save,
         recipes: every model write asks io.WRITE_CHECK first), and the reply says why, as Save's question does (with
         seen: the file as it was then, and path). In any document no line writes over another glTF with a skeleton
-        unasked either (conflict 'rig'). expect_doc (key()): only while that document is the open one (a question's
-        answer is about that one). seen: force_source holds only while the file is still as that question saw it
-        (else it is asked again, about what the file is now); answers ({path: seen}) answer several such questions
-        at once (one command that writes several of these files). A force with neither replaces anything but a
-        skeleton."""
+        unasked either, when the written file would lose some of it (conflict 'rig': the bytes being written,
+        io.WRITING, hold less than it has; _lost). expect_doc (key()): only while that document is the open one
+        (a question's answer is about that one). seen: force_source holds only while the file is still as that
+        question saw it (else it is asked again, about what the file is now); answers ({path: seen}) answer several
+        such questions at once (one command that writes several of these files). A force with neither replaces
+        anything but a skeleton it would lose."""
         from ..cli import run_lines
         from ..registry import split_line
         lines = [str(ln).strip() for ln in lines if str(ln).strip()]
@@ -746,19 +926,36 @@ class Document:
                     return None
                 return {seen} if (source and _same(path, source)) or seen == now else None
 
-            def look(path: str) -> Tuple[Optional[Dict[str, int]], str]:
+            def look(path: str) -> Tuple[Optional[Dict[str, Any]], str]:
                 rig, st = _rig_at(path)
                 if _stamp(path) != st:               # (it changed while it was read: once more, as it is now)
                     rig, st = _rig_at(path)
                 return rig, _seen_of(st)
 
+            writes: Dict[str, Optional[bytes]] = {}  # what each checked write would put there (io.WRITING)
+            read: Dict[str, Optional[Dict[str, Any]]] = {}
+
+            def holds(path: str) -> Optional[Dict[str, Any]]:
+                # the skeleton the write of path holds (the bytes the check is asked about; read once they matter)
+                k = os.path.abspath(path)
+                blob = c3dio.WRITING.get()
+                if blob is not None:
+                    writes[k] = blob
+                    read.pop(k, None)
+                elif k not in writes:                # (the same file written under another spelling of its path)
+                    k = next((w for w in writes if _same(w, path)), k)
+                if k not in read:
+                    read[k] = _skeleton_in(writes.get(k))
+                return read[k]
+
             def keep_rig(path: str) -> None:
                 # Another file than the open model (an export's default name, a path typed): a glTF with a skeleton
                 # there is written over only for the question that named it (force with that file's seen), in any
-                # document, so the Studio never drops a skeleton unasked
+                # document, so the Studio never drops a skeleton unasked (one the write holds whole is no loss)
                 if os.path.splitext(path)[1].lower() not in GLTF_EXTS:
                     return
                 rig, now = look(path)
+                rig = _lost(rig, holds(path)) if rig else None
                 if not rig:
                     return
                 said = answer(path, now)
@@ -766,8 +963,8 @@ class Document:
                     by_answer.append(path)
                     return
                 rig_refused.append((path, now, rig, said is not None))
-                raise C3DError(f"{os.path.basename(path)} has {_rig_words(rig)}, which Chimera3D cannot keep: not "
-                               f"written over (the Studio asks first)")
+                raise C3DError(f"{os.path.basename(path)} has {_rig_words(rig)}, which this export would lose"
+                               f"{' in part' if rig.get('kept') else ''}: not written over (the Studio asks first)")
 
             def keep_source(path: str) -> None:
                 # Every model-file write asks first: the open model file is written only by Save, or when asked
@@ -778,6 +975,9 @@ class Document:
                 if not (source and _same(path, source)):
                     keep_rig(path)
                     return
+                if os.path.splitext(path)[1].lower() in GLTF_EXTS:
+                    writes[os.path.abspath(path)] = c3dio.WRITING.get()   # (the question below says what it loses)
+                    read.pop(os.path.abspath(path), None)
                 now = self._seen()
                 again = bool(asked)
                 if mine[0] is not None:
@@ -789,7 +989,8 @@ class Document:
                     if said is not None and (now in said or now == "none"):
                         by_answer.append(source)
                         return
-                    if asked and said is None and seen is None and not told and not look(source)[0]:
+                    if asked and said is None and seen is None and not told and \
+                            not _lost(look(source)[0], holds(source)):
                         return
                     if said is not None:
                         why = "changed"              # (since that question: it is asked about as it is now)
@@ -877,6 +1078,7 @@ class Document:
                 name = os.path.basename(source)
                 _, kind, seen_then, again = refused[0]
                 rig, now = look(source)              # (a skeleton there is lost too: the question says so)
+                rig = _lost(rig, holds(source)) if rig else None
                 if now != seen_then:                 # (it changed again after that: the question is about it as it is)
                     kind, seen_then = (self.source_conflict or "changed"), now
                 why = {"changed": f"{name} changed on disk since the Studio opened or saved it",
@@ -887,7 +1089,8 @@ class Document:
                     out["again"] = True
                 tail = ("an earlier step of this run wrote it, and the run stopped before writing over it again"
                         if made else "this would have written over it, so nothing was written there")
-                loss = f" {_rig_loss(rig, 'It', f'Save As another name keeps {name} as it is')}." if rig else ""
+                loss = (f" {_rig_loss(rig, 'It', f'Save As another name keeps {name} as it is', 'this export')}."
+                        if rig else "")
                 out.update(ok=False, conflict=kind, path=source, seen=seen_then,
                            message=f"{why}: {tail}.{loss} Replace it with this export?")
                 if rig:
@@ -898,12 +1101,13 @@ class Document:
                 name = os.path.basename(path)
                 rig_now, now = look(path)
                 if now != seen_then:                 # (it changed again after that: the question is about it as it is)
-                    rig, seen_then = rig_now or rig, now
+                    rig, seen_then = (_lost(rig_now, holds(path)) if rig_now else None) or rig, now
                 head = (f"{name} changed on disk again since that question (an agent may still be writing it). "
                         if was_asked else "")
-                loss = _rig_loss(rig, "It" if head else name, "export it under another name to keep it")
+                loss = _rig_loss(rig, "It" if head else name, "export it under another name to keep it", "this export")
+                over = "the plain mesh" if not rig.get("kept") else "this export"
                 out.update(ok=False, conflict="rig", path=path, seen=seen_then, rig=rig,
-                           message=f"{head}{loss}: this would have written the plain mesh over it, so nothing was "
+                           message=f"{head}{loss}: this would have written {over} over it, so nothing was "
                                    f"written there. Replace it with this export?")
                 if was_asked:
                     out["again"] = True
@@ -1096,8 +1300,8 @@ class Document:
              seen: Optional[str] = None) -> Dict[str, Any]:
         """A model file: writes the scene back to it (same format; a Mixxer file stays a Mixxer file). A file that
         changed on disk since it was opened or saved (or a Chimera result's target that was already there) is not
-        replaced unless force, nor is a glTF with a skeleton, which Chimera3D cannot keep (conflict 'rig'; the reply's
-        rig counts it, as it does with any conflict about such a file), unless force comes with the seen of that
+        replaced unless force, nor is a glTF with a skeleton that the written file would lose (conflict 'rig'; the
+        reply's rig counts it, as it does with any conflict about such a file), unless force comes with the seen of that
         question. Nor is a file that changes while it is being written (the reply asks about it as it is then). A
         scene: nothing to do (it saves as it goes)."""
         with self.lock:
@@ -1116,6 +1320,7 @@ class Document:
             # one look at the file: what a question says (a skeleton in it is lost too), the seen it carries, and what
             # the write expects to find (anything else there by then is asked about, not written over)
             rig, st = _rig_at(self.source)
+            rig = _lost(rig, self._writes_rig(self.source)) if rig else None    # (only what Save would lose)
             now = _seen_of(st)
             if st != self._source_seen:
                 self._check_source()                 # (changed since check_outside looked: judged as it is now)
@@ -1131,6 +1336,7 @@ class Document:
             if res.pop("moved", False):              # (another file came while it was being written: kept)
                 self._check_source()
                 rig, st = _rig_at(self.source)
+                rig = _lost(rig, self._writes_rig(self.source)) if rig else None
                 return self._save_question(name, rig, _seen_of(st), again=force, moved=True)
             if not res["ok"]:
                 return res
@@ -1187,7 +1393,7 @@ class Document:
                 seen: Optional[str] = None) -> Dict[str, Any]:
         """.c3d: a copy of the scene, which the Studio then edits. A model file: the scene written as that file,
         which the Studio then edits (Save writes to it). An existing file is only replaced with replace=True ({exists,
-        seen} asks first), and a glTF with a skeleton (which Chimera3D cannot keep) only with the seen of the question
+        seen} asks first), and a glTF with a skeleton the written file would lose only with the seen of the question
         about it ({exists, rig, seen}), even after a save panel's own Replace. A replace sent with a seen holds only
         while the file is still so: changed since that question, it is asked about again (again), as is a file that
         changes while it is being written."""
@@ -1215,6 +1421,7 @@ class Document:
             # which never says so), a Replace with a seen holds only for the file as its question saw it, and the
             # write expects to find it so (anything else there by then is asked about, not written over)
             rig, st = _rig_at(path)
+            rig = _lost(rig, self._writes_rig(path)) if rig else None          # (only what it would lose)
             now = _seen_of(st)
             base = os.path.basename(path)
             stale = replace and seen is not None and now not in (seen, "none")
@@ -1238,6 +1445,7 @@ class Document:
                 return {"ok": False, "message": f"error: cannot write {path}: {getattr(e, 'strerror', None) or e}"}
             if res.pop("moved", False):              # (another file came while it was being written: kept)
                 rig, st = _rig_at(path)
+                rig = _lost(rig, self._writes_rig(path)) if rig else None
                 loss = f". {_rig_loss(rig, 'It', 'another name keeps it as it is')}" if rig else ""
                 return {"ok": False, "exists": True, "path": path, "seen": _seen_of(st),
                         "message": f"{base} changed on disk while it was being saved, so nothing was written over "
@@ -1323,7 +1531,8 @@ class Document:
         ext = os.path.splitext(path)[1].lower().lstrip(".")
         stem = os.path.splitext(os.path.basename(path))[0]
         target = "mixxer" if ext == "glb" and stem.endswith("__mesh") else "blender"   # (as export names them)
-        line = f"export {quote(path)} {target} --format {ext}"
+        # (the default target names none in the answer: 'exported crate: glb 503.8 KB'; a Mixxer file says so)
+        line = f"export {quote(path)}" + (" --target mixxer" if target == "mixxer" else "") + f" --format {ext}"
         moved: List[str] = []
 
         def check(p: str) -> None:

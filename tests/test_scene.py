@@ -262,6 +262,36 @@ def test_bounds_skip_nan_rows_and_report_float64_without_noise():
     assert sc.world_positions64("m").dtype == np.float64
 
 
+def _box(sx, sy, sz, center=(0.0, 0.0, 0.0)):
+    p = np.array([[x, y, z] for x in (-.5, .5) for y in (-.5, .5) for z in (-.5, .5)]) * [sx, sy, sz] + center
+    f = [[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1],
+         [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]]
+    return Mesh(positions=p, faces=f)
+
+
+def test_summary_says_a_mesh_stands_on_a_slab():
+    """bench R5 (slab-robot): nothing said the robot stood on a 3 cm slab fused to its mesh. Its line says so (a fact,
+    no command: a pedestal can be meant), no other line does, and it reads the same every time (the agent compares
+    summaries to spot a step that changed nothing); the answer is kept on the Mesh (mesh_utils.slab_of)."""
+    from chimera3d import mesh_utils as mu
+    sc = Scene()
+    robot = sc.add(Obj("robot", "mesh", mu.concat_meshes([_box(2, 2, 0.03, (0, 0, -0.265)), _box(0.4, 0.3, 0.5)])))
+    V, F = icosphere(3)
+    sc.add(Obj("ball", "mesh", Mesh(positions=V, faces=F), location=(4.0, 0.0, 1.0)))
+    sc.add(Obj("crate", "mesh", _box(1, 1, 1, (0, 4, 0.5))))
+    sc.add(Obj("sun", "light", Light(kind="sun")))
+    sc.add(Obj("ghost", "mesh", None))
+    lines = sc.summary().splitlines()
+    assert lines[1].endswith(" bottom z=-0.28 on a 3 cm slab 2.00x2.00m (part of the mesh)"), lines[1]
+    assert sum("slab" in ln for ln in lines) == 1
+    assert sc.summary() == sc.summary() == sc.copy().summary()
+    memo = robot.data._slab_memo
+    sc.summary()
+    assert robot.data._slab_memo is memo                                   # kept: read once
+    robot.location = (0.0, 0.0, 1.0)                                       # moved: the same slab, in world z
+    assert "bottom z=0.72 on a 3 cm slab 2.00x2.00m" in sc.describe_object(robot)
+
+
 def test_describe_and_summary_have_no_nan_and_survive_missing_data():
     sc = Scene()
     pos = np.array([[0, 0, 0], [2, 0, 0], [0, 0, 1], [np.nan, np.nan, np.nan]])
@@ -273,6 +303,21 @@ def test_describe_and_summary_have_no_nan_and_survive_missing_data():
     assert "size 2.00x0.00x1.00m" in s and "center 1,0,0.5" in s
     assert "no data" in sc.describe_object(sc.objects["ghost"])
     assert sc.stats() == {"objects": 3, "tris": 1, "verts": 4, "points": 0, "splats": 0}
+
+
+def test_describe_shows_an_origin_that_is_not_the_centre():
+    """rotate turns one object about its origin when that lies on it (an import's grip): the summary shows where it
+    is, once it is not the centre of the box (a shape's is)."""
+    sc = Scene()
+    box8 = np.array([[x, y, z] for x in (-0.206, 0.032) for y in (-0.623, 0.277) for z in (-0.071, 0.105)])
+    r = sc.add(Obj("rifle", "mesh", Mesh(positions=box8, faces=[[0, 1, 2]])))
+    assert sc.describe_object(r).endswith("bottom z=-0.07 origin 0,0,0")
+    c = sc.add(Obj("cube", "mesh", Mesh(positions=box8 - box8.mean(0), faces=[[0, 1, 2]]), location=(1, 2, 0.5)))
+    assert "origin" not in sc.describe_object(c)
+    c.location = (1, 2, 0.5 + 0.0009)                              # under 1 mm (and 1% of 0.9 m) off: the centre
+    assert "origin" not in sc.describe_object(c)
+    sc.add(Obj("sun", "light", None))
+    assert "origin" not in sc.summary().split("sun")[1]
 
 
 # ----------------------------------------------------------------------------- material meta / files
@@ -621,6 +666,28 @@ def test_add_rename_and_load_clean_object_names(tmp_path):
     assert all(clean_name(n) == n for n in back.objects)
 
 
+def test_get_finds_an_object_by_its_files_name():
+    """An object opened under another name than its file gives it (crate.glb's 'asset' opened as crate) is found by
+    that name too, last: an object's own name wins (any case), and a name two objects had in their files is
+    neither's."""
+    tri = Mesh(np.eye(3), [[0, 1, 2]])
+    sc = Scene()
+    sc.add(Obj("crate", "mesh", tri, meta={"name_in_file": "asset"}))
+    sc.add(Obj("lamp", "light", Light(), meta={"name_in_file": "Lamp 01"}))
+    assert sc.get("asset") is sc.objects["crate"] and sc.get("ASSET").name == "crate"
+    assert sc.get("lamp 01").name == "lamp" and sc.select("asset") == [sc.objects["crate"]]
+    assert sc.file_names() == {"asset": sc.objects["crate"], "lamp 01": sc.objects["lamp"]}
+    with pytest.raises(C3DError, match="'lamp' is a light"):
+        sc.get("Lamp 01", ("mesh",))
+    sc.add(Obj("Asset", "mesh", tri.copy()))
+    assert sc.get("asset").name == "Asset"                                  # an object really called so wins
+    sc.remove("Asset")
+    sc.add(Obj("crate2", "mesh", tri.copy(), meta={"name_in_file": "asset"}))   # (two props called asset)
+    with pytest.raises(C3DError, match="no object named 'asset'"):
+        sc.get("asset")
+    assert sc.by_file_name("asset") is None and "asset" not in sc.file_names()
+
+
 def test_a_wrong_name_suggests_objects_of_the_kinds_asked_for():
     """'downsample pointcloud 20k' said "did you mean photo?" (a mesh); the points and splats are named instead."""
     sc = _kinds_scene()
@@ -631,3 +698,176 @@ def test_a_wrong_name_suggests_objects_of_the_kinds_asked_for():
     with pytest.raises(C3DError) as e:
         sc.get("photo_pts", ("points", "splats"))
     assert "did you mean" in str(e.value) and "photo_points" in str(e.value).split("?")[0]
+
+
+# ---------------------------------------------------------------- kept skeletons (rig.py) in the scene file
+
+def _rigged_scene():
+    """A one-triangle mesh with bone influences and the rig its meta names (as the glTF reader leaves them)."""
+    sc = Scene()
+    m = Mesh(positions=np.eye(3), faces=[[0, 1, 2]], joints=[[0, 1, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0]],
+             weights=[[0.25, 0.75, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0]])
+    o = sc.add(Obj("body", "mesh", m))
+    o.meta["rig"] = {"key": "hero", "skin": 0, "inst": 0, "bones": 2, "animations": 0, "lost": 0}
+    sc.rigs["hero"] = (b'{"version": 1, "nodes": [{"name": "' + b"x" * 4000 + b'"}]}', b"\x00" * 64)
+    return sc
+
+
+def test_bone_influences_and_rigs_round_trip_in_the_scene_file(tmp_path):
+    sc = _rigged_scene()
+    sc.rigs["orphan"] = (b"{}", b"")                    # (named by no object: not written)
+    p = sc.save(str(tmp_path / "r.c3d"))
+    back = Scene.load(p)
+    m = back.objects["body"].data
+    assert m.joints.dtype == np.uint16 and m.weights.dtype == np.float32 and m.joints.shape == m.weights.shape == (3, 4)
+    want = sc.objects["body"].data
+    assert np.array_equal(m.joints, want.joints) and np.array_equal(m.weights, want.weights)
+    assert back.rigs == {"hero": sc.rigs["hero"]} and back.rig_of(back.objects["body"]) is not None
+    with zipfile.ZipFile(p) as z:
+        info = {i.filename: i for i in z.infolist()}
+        doc = json.loads(z.read("scene.json"))
+    assert doc["rigs"] == {"hero": {"json": "rigs/000.json", "bin": "rigs/000.bin"}}
+    assert info["rigs/000.json"].compress_type == zipfile.ZIP_DEFLATED            # (keys: deflated)
+    assert info["rigs/000.bin"].compress_type == zipfile.ZIP_STORED
+    copy = sc.copy()
+    assert copy.rigs["hero"][1] is sc.rigs["hero"][1]                               # (copies share the bytes)
+    copy.objects["body"].meta["rig"] = {"bones": 2, "animations": 0, "dropped": "unrig"}
+    assert "rigs" not in json.loads(zipfile.ZipFile(copy.save(str(tmp_path / "s.c3d"))).read("scene.json"))
+
+
+def test_a_missing_or_bloated_rig_part_is_a_damaged_scene(tmp_path, monkeypatch):
+    rig = {"hero": {"json": "rigs/000.json", "bin": "rigs/000.bin"}}
+    body = dict(_mesh_obj(), meta={"rig": {"key": "hero", "skin": 0, "inst": 0, "bones": 1, "animations": 0}})
+    p = _c3d_file(tmp_path / "gone.c3d", _doc([body], rigs=rig), {**TRI, "rigs/000.json": b"{}"})
+    with pytest.raises(C3DError, match=r"damaged Chimera3D scene \('rigs/000.bin' is missing\)"):
+        Scene.load(p)
+    p = _c3d_file(tmp_path / "odd.c3d", _doc([body], rigs={"hero": "rigs/000.json"}), TRI)
+    with pytest.raises(C3DError, match=r"damaged Chimera3D scene \(rig hero has no files\)"):
+        Scene.load(p)
+    monkeypatch.setattr(S, "LOAD_FLOOR", 1_000_000)
+    p = _c3d_file(tmp_path / "bomb.c3d", _doc([body], rigs=rig),
+                  {**TRI, "rigs/000.json": np.zeros(3_000_000, np.uint8), "rigs/000.bin": b""},
+                  compress=zipfile.ZIP_DEFLATED)
+    with pytest.raises(C3DError, match="its parts unpack to"):
+        Scene.load(p)
+
+
+def test_rig_of_reads_a_damaged_or_edited_rig_as_static():
+    sc = _rigged_scene()
+    o = sc.objects["body"]
+    assert sc.rig_of(o) is o.meta["rig"]
+    for k, v in (("key", "nope"), ("key", 5), ("bones", 1), ("bones", "2"), ("bones", True), ("skin", -1),
+                 ("inst", 1.5)):
+        o.meta["rig"] = dict(_rigged_scene().objects["body"].meta["rig"], **{k: v})
+        assert sc.rig_of(o) is None, (k, v)
+    o.meta["rig"] = _rigged_scene().objects["body"].meta["rig"]
+    o.data.weights = None
+    assert sc.rig_of(o) is None
+    o.data = Mesh(positions=np.eye(3), faces=[[0, 1, 2]], joints=np.zeros((2, 4)), weights=np.zeros((2, 4)))
+    assert sc.rig_of(o) is None                                    # (rows that do not fit its vertices)
+    assert "(static: its skeleton of 2 bones was lost)" in sc.describe_object(o)
+
+
+def _named(*names, kind="mesh"):
+    sc = Scene()
+    for n in names:
+        sc.add(Obj(n, kind, Mesh(np.zeros((3, 3)), [[0, 1, 2]]) if kind == "mesh" else Camera()))
+    return sc
+
+
+def test_pick_lists_ranges_and_wildcards():
+    """gemma (crate-row): 'export ... --obj crate,crate_2,...' and '--obj crate..crate_5' were one unknown name."""
+    sc = _named("crate", "crate_2", "crate_3", "crate_4", "crate_5", "ball")
+    sc.add(Obj("cam", "camera", Camera()))
+    names = lambda text, kinds=None: [o.name for o in sc.pick(text, kinds)]    # noqa: E731
+    assert names("crate") == ["crate"] and names("CRATE_2") == ["crate_2"]
+    assert names("crate,crate_2") == ["crate", "crate_2"]
+    assert names("crate, ball and crate_3") == ["crate", "ball", "crate_3"]
+    assert names("ball+crate&crate_4;crate") == ["ball", "crate", "crate_4"]      # duplicates once, order kept
+    assert names("crate..crate_5") == ["crate", "crate_2", "crate_3", "crate_4", "crate_5"]
+    assert names("crate_4..crate_2") == ["crate_2", "crate_3", "crate_4"]
+    assert names("crate*") == ["crate", "crate_2", "crate_3", "crate_4", "crate_5"]
+    assert names("Crate_?") == ["crate_2", "crate_3", "crate_4", "crate_5"]
+    assert names("all") == list(sc.objects) and names("all", ("mesh",)) == list(sc.objects)[:-1]
+    assert names("crate..cam", ("mesh",)) == ["crate", "crate_2", "crate_3", "crate_4", "crate_5", "ball"]
+    with pytest.raises(C3DError, match="no object named 'crate_9'. did you mean"):
+        sc.pick("crate,crate_9")
+    with pytest.raises(C3DError, match="no object named 'crate_9'"):
+        sc.pick("crate..crate_9")
+    with pytest.raises(C3DError, match=r"no object matches 'barrel\*'. objects: crate, crate_2"):
+        sc.pick("barrel*")
+    odd = _named("a..b", "a", "b")                                  # a whole name always wins
+    assert [o.name for o in odd.pick("a..b")] == ["a..b"]
+
+
+def test_a_range_of_copies_takes_only_that_series():
+    """Integration review F1: array adds its copies at the end, so 'post..post_6' in scene order swept in a rail
+    added between the post and its copies. Ends of one series (series_stem) take only that series; others take
+    everything between, as before; skipped says what a range passed over (range_note words it)."""
+    from chimera3d.scene import in_series, range_note, series_stem
+    sc = _named("post", "rail", "post_2", "post_3", "lamp", "rock", "rock2", "cube2", "cube2_2", "cube3", "cube2_3",
+                "crate.001", "crate.002", "wall_a", "roof")
+    names = lambda text, kinds=None, skipped=None: [o.name for o in sc.pick(text, kinds, skipped)]    # noqa: E731
+    passed = []
+    assert names("post..post_3", skipped=passed) == ["post", "post_2", "post_3"]
+    assert passed == [("rail", "post..post_3")]
+    assert range_note(passed) == "left out rail: not one of post..post_3"
+    assert range_note(passed, "kept") == "kept rail: not one of post..post_3" and range_note([]) == ""
+    passed = []
+    assert names("post..post_3,rail", skipped=passed) == ["post", "post_2", "post_3", "rail"] and passed == []
+    assert names("post_3..post") == ["post", "post_2", "post_3"]
+    assert names("rock..rock2") == ["rock", "rock2"]                    # add's names (rock2)
+    assert names("cube2..cube2_3") == ["cube2", "cube2_2", "cube2_3"]   # (a name ending in a digit keeps it)
+    assert names("crate.001..crate.002") == ["crate.001", "crate.002"]  # (Blender's .001)
+    assert names("wall_a..roof") == ["wall_a", "roof"] and names("lamp..rock") == ["lamp", "rock"]
+    assert names("rail..lamp") == ["rail", "post_2", "post_3", "lamp"]  # (no series: everything between)
+    assert series_stem("post", "post_6") == "post" and series_stem("Crate_2", "crate_5") == "crate"
+    assert series_stem("wall_a", "roof") is None and series_stem("1", "5") is None
+    assert in_series("post_12", "post") and in_series("POST", "post") and not in_series("post_lid", "post")
+
+
+def test_a_files_name_says_which_object_came_from_it():
+    """gemma (slab-robot) typed 'delete robot_on_slab.glb' twice; 'robot_on_slab' got 'did you mean robot?'."""
+    sc = _named("robot", "cube")
+    sc.objects["robot"].meta["file"] = "robot_on_slab.glb"
+    for word in ("robot_on_slab.glb", "robot_on_slab", "ROBOT_ON_SLAB.GLB", "robot_on_slab.obj"):
+        with pytest.raises(C3DError) as e:
+            sc.get(word)
+        assert str(e.value) == f"no object named '{word}': that is the file robot came from. objects: robot, cube"
+    assert [o.name for o in sc.from_file("robot_on_slab")] == ["robot"] and sc.from_file("robot") == []
+    sc.objects["cube"].meta["file"] = "robot_on_slab.glb"               # one file, two objects: both named
+    with pytest.raises(C3DError, match="that is the file robot, cube came from"):
+        sc.get("robot_on_slab.glb")
+    old = _named("robot")                                               # a scene from before: today's message
+    with pytest.raises(C3DError, match="no object named 'robot_on_slab'. did you mean robot?"):
+        old.get("robot_on_slab")
+    dots = _named("door")
+    dots.objects["door"].meta["file"] = "door.glb"
+    with pytest.raises(C3DError, match="no object named 'door.001'. did you mean door"):
+        dots.get("door.001")                                            # (.001 is no model extension)
+
+
+def test_a_name_on_an_empty_scene_says_it_is_empty():
+    """hydra (fence): its adds failed, then 'array fence_post 6' and 'move fence_rail ...' said 'objects: (none)'."""
+    with pytest.raises(C3DError) as e:
+        Scene().get("fence_post")
+    assert str(e.value) == "no object named 'fence_post': the scene is empty. add, text or import something first"
+
+
+def test_a_later_textured_slot_says_so_on_the_scene_line():
+    """Final review C10: a car whose glass (first slot) is plain and whose body shows a picture read 'mat glass(#88aaff
+    matte)': nothing said the body was textured. One slot, or a later slot with no picture, reads as before."""
+    from chimera3d.geom import box
+    sc = Scene()
+    sc.images["paint"] = (b"not read here", "image/png")
+    sc.materials["glass"] = Material("glass", color=(0.25, 0.4, 1.0, 1.0))
+    sc.materials["body"] = Material("body", color=(1.0, 1.0, 1.0, 1.0), texture="paint")
+    sc.materials["trim"] = Material("trim", color=(1.0, 1.0, 1.0, 1.0), texture="gone")       # (names no image)
+    sc.add(Obj("car", "mesh", box(2, 1, 1), materials=["glass", "body"]))
+    sc.add(Obj("van", "mesh", box(2, 1, 1), location=(3, 0, 0), materials=["glass", "trim"]))
+    sc.add(Obj("bus", "mesh", box(2, 1, 1), location=(6, 0, 0), materials=["body", "glass"]))
+    line = sc.describe_object(sc.objects["car"])
+    assert "mat glass(" in line and line.split("mat glass(", 1)[1].split(")", 1)[1].startswith(", body textured"), line
+    assert "textured" not in sc.describe_object(sc.objects["van"])
+    assert "mat body(textured matte)" in sc.describe_object(sc.objects["bus"])
+    assert ", glass textured" not in sc.describe_object(sc.objects["bus"])

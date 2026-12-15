@@ -15,11 +15,13 @@ How it reads a request:
   1. Quoted words and words after "says"/"text" are kept exactly (3D text). File names (rock.glb,
      cat.jpg) are kept whole.
   2. The rest is cut into clauses at commas, "and", "then", ";" and full stops.
-  3. Each clause goes through a fixed list of rules (photo, camera keys, export, file sizes, text, shapes,
-     light rigs, single lights, camera moves, colours, looks, decimate, move, mesh and point edits, repairs,
-     which way it faces, turns, sizes, centre/floor, render, views, info). A rule takes the words it used,
-     so two rules never read the same word. A clause that names nothing ('2 m tall', 'make them smaller')
-     is about the object the clause before it named.
+  3. Each clause goes through a fixed list of rules (photo, camera keys, export, file sizes, a part's place on
+     another object, text, a base slab described, shapes (and a ring stood up), light rigs, single lights, camera
+     moves, textures, skeletons, a height cut off or a base slab, glow taken off, colours, looks, decimate, a height
+     above the floor or a part (a place, never a size: ground and move up), move, mesh and point edits, repairs,
+     which way it faces, turns, sizes, centre/floor, render, views, info). A rule
+     takes the words it used, so two rules never read the same word. A clause that names nothing ('2 m tall', 'make
+     them smaller') is about the object the clause before it named.
   4. The result is a list of Intents in run order: inputs (photo, open) first, then edits in the
      order they were asked (lights and camera moves after the other edits), then exports and renders.
      A size in KB/MB ('under 8 MB') is the shrink recipe instead of the exports; words about the file's
@@ -32,15 +34,51 @@ Canonical lines use the plain documented syntax (`decimate rock 0.5`, `fit rock 
 Fixed readings of ambiguous words: 'twice as wide' scales the width only ('twice as big' all three; 'keep
 the proportions' makes it even); 'upside down' turns 180 about the axis the model faces along, and 'the
 right way up' then faces it to the camera; 'face the camera' is the face command (the core reads which way
-its own front points now). Standard library + chimera3d.scene (the camera move names and the face
-command's reading of a front are read from chimera3d when they are there).
+its own front points now); a colour replaces an image texture, so 'keep its texture' (or 'don't lose the texture')
+gives the colour lines of the object it was said about --keep-texture, and 'remove the texture' (or 'I don't want to
+keep the texture') is 'texture <obj> none', never a delete; 'texture detail' and 'no texture compression' are about
+something else and leave the texture alone. keeps_texture(words) says whether words keep it. 'make it a static
+mesh', 'no skeleton', 'remove the rig', 'without its bones' and 'drop the animations and the skeleton' are 'unrig
+<obj>' (the meshes that keep a skeleton when no object is named, or the object one piece of the words names: 'drop the
+animations and the skeleton of the hero' is the hero's alone; never a delete, never a light rig or 'the rig lights',
+'make the X static' only for a model, and animations alone are no unrig). 'about the origin' (or 'around its grip at
+the origin', 'around its pivot') is rotate --about origin, 'about its centre' --about center, 'around the centre of the
+scene' --about 0,0,0, 'around the centre of the table' --about table, and a pivot named with no angle after a turn of
+the same object is where that turn goes ('turn it half a turn ..., so turn it about the origin': one turn). A part put
+on another object's side with a placing word ('put a cone on the front of the head', 'a nose sticking out of the front
+of the head', 'put the nose on top of the head', 'add an orange cone and put it on the front of the head': the new
+cone) is add or move --onto <object> --side <side>; 'on the front of X' is then no pose. 'To the left of the table'
+(beside it) and 'from the top of the table' are no such place. 'Its grip is at the origin' alone is a fact (no move);
+'move it so its centre is at the origin' asks for one. Of 'keep it under 5000 triangles with its textures' only 'keep'
+and the texture are the keep (the rest is the decimate); a picture's size ('no textures over 1024 px', "reduce the
+crate's textures to 512 px") takes no texture off and is no model size, but a texture taken off that names its size
+("remove the crate's 4k textures") comes off. 'In place' is --about center, 'about the point 1,2,0' --about 1,2,0
+('around 1,0,0' with no axis named is the x axis); after a turn a clause with no verb is one more turn only when it
+turns on its own (', red' is a colour). Sides named together ('2 m wide, 1 m deep and 0.5 m tall', '2 by 1 by 0.5 m')
+are one size line ('2,5 m' is 2.5 m). 'Cut off the bottom 3 cm' (and 'and the top 5 cm' after it) is cut <obj> bottom
+0.03 and 'remove the slab' clean <obj> --slab (only on a mesh that stands on one; words that describe the slab are no
+edit). A delete never takes what the words keep ('so only the rock is left', 'everything except the rock'). A torus or
+disc 'standing upright' is add ... --upright. 'No glow' takes the glow off (text --no-glow, or a matte look; 'neon pink
+but not glowing' is matte pink). Objects named one after another for one edit ('make the crate and the barrel red',
+'scale the crate and the barrel by 2') each get it, a line each; each keeps an amount said for it ('scale the crate by
+2 and the barrel by 3') and one named after an edit gets it too ('... and the barrel'); a verb alone waits for the
+objects after it only while their words make no edit of another kind ('hide the crate, the barrel blue' is two).
+'Both' is two objects (with three or more: a note, no line; before an axis or 'of its': none); a clause whose object
+is not in the scene ('and the barrel blue', 'then make the barrel blue' with no barrel) is left out with a note. A
+clause with no verb that only adds what a turn left open (its direction, axis, pivot or angle) is that turn ('turn it
+half a turn, clockwise', 'around the origin, 45 degrees': one rotate). 'Light' before a shade noun ('a light wood
+floor', 'a light shade of blue') is a colour word, never a lamp; before a colour, a lamp only after add, put or place.
+Standard library + chimera3d.scene (the camera move names and the face command's reading of a front are read from
+chimera3d when they are there).
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
 import re
+import shlex
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -67,7 +105,8 @@ COLOR_WORDS: Dict[str, str] = {k: k for k in NAMED_COLORS}
 # words that ask for a material look -> material preset
 MATERIAL_WORDS = {
     "matte": "matte", "matt": "matte", "glossy": "glossy", "shiny": "glossy", "gloss": "glossy",
-    "polished": "glossy", "plastic": "plastic", "metal": "metal", "metallic": "metal", "steel": "metal",
+    "polished": "glossy", "car paint": "glossy", "car-paint": "glossy", "clearcoat": "glossy", "clear coat": "glossy",
+    "plastic": "plastic", "metal": "metal", "metallic": "metal", "steel": "metal",
     "chrome": "chrome", "chromed": "chrome", "mirror finish": "chrome", "mirror-like": "chrome",
     "golden": "gold", "glass": "glass", "transparent": "glass", "see-through": "glass", "emissive": "emissive",
     "glowing": "emissive", "glow": "emissive", "neon": "neon", "toon": "toon", "cartoon": "toon",
@@ -80,6 +119,33 @@ SHAPE_WORDS = {
     "grid": "grid", "capsule": "capsule", "pill": "capsule", "pyramid": "pyramid", "tube": "tube", "pipe": "tube",
     "disc": "disc", "disk": "disc",
 }
+# a part put on another object's side ('put a cone on the front of the head', 'a nose sticking out of the front of the
+# head', 'put the nose on top of the head'): add or move --onto <object> --side <side>, only with a placing word ('the
+# front of the head is red' places nothing). A pointed part named by what it is gets a cone.
+PART_SHAPES = {"nose": "cone", "beak": "cone", "horn": "cone", "spike": "cone"}
+SIDES = {"front": "front", "back": "back", "rear": "back", "left": "left", "right": "right", "top": "top",
+         "bottom": "bottom", "underside": "bottom"}
+_SHAPE_ALT = "|".join(sorted((re.escape(k) for k in SHAPE_WORDS), key=len, reverse=True))     # (longest first)
+# shapes that lie flat when added (a torus's hole faces up): 'standing upright', 'on its edge' or 'its hole facing the
+# front' is add ... --upright (primitives.STAND_UP); one that is there already turns its hole to the front: face <obj> z
+STAND_UP_SHAPES = ("torus", "disc", "plane", "grid")
+UPRIGHT_WORDS = (r"\b(?:standing\s+(?:up(?:right)?|vertical(?:ly)?|on\s+(?:its|their)\s+edges?)|stand(?:s|ing)?\s+"
+                 r"(?:it\s+|them\s+)?up(?:right)?|upright|(?:up\s+)?on\s+(?:its|their)\s+edges?|vertical(?:ly)?)\b"
+                 r"(?!\s+axis)")
+HOLE_FACING = (r"\b(?:with\s+)?(?:its|the|their)\s+holes?\s+(?:is\s+|are\s+)?(?:fac(?:es|e|ing)|point(?:s|ing)?|"
+               r"look(?:s|ing)?|turned|towards?|to)\s+(?:to(?:wards?)?\s+|at\s+)?(?:the\s+)?(?:front|forwards?|"
+               r"camera|cam|viewer|audience|us|me|-y)\b")
+# a base slab a model stands on (what clean --slab cuts off): words that name one, and words that take it off. Named
+# with none of those, the words describe it ('which put it on a big flat floor slab about 3 cm thick'): no edit
+_SLAB_NOUN = r"(?:(?:base|floor|ground)[\s-]+)?slabs?|(?:base|floor|ground)[\s-]?plates?|plinths?|pedestals?"
+SLAB_NOUN = r"\b(?:" + _SLAB_NOUN + r")\b"
+SLAB_OFF = (r"\b(?:remov\w*|delet\w*|get(?:ting)? rid|drop\w*|strip\w*|los(?:e|es|ing)|ditch\w*|discard\w*|cut\w*|"
+            r"chop\w*|slic\w*|saw\w*|trim\w*|shav\w*|tak(?:e|es|ing)\s+(?:it\s+|them\s+|the\s+\w+\s+)?(?:off|away)|"
+            r"break\w*|without|minus|clean\w*|separat\w*|split\w*|detach\w*|isolat\w*|"
+            r"no\s+(?:more\s+)?(?:base\s+|floor\s+)?slabs?)\b")
+PLACE_WORDS = (r"\b(?:put|puts|putting|place[sd]?|placing|stick(?:s|ing)?|stuck|attach(?:es|ed|ing)?|mount(?:s|ed|"
+               r"ing)?|glue[sd]?|gluing|pin(?:s|ned)?|add(?:s|ed|ing)?|hang(?:s|ing)?|hung|set|move[sd]?|moving|"
+               r"poke[sd]?|poking|jut(?:s|ting)?|protrud(?:e|es|ing)|com(?:e|es|ing) out)\b")
 UNITS = {"m": 1.0, "meter": 1.0, "meters": 1.0, "metre": 1.0, "metres": 1.0, "cm": 0.01, "centimeter": 0.01,
          "centimeters": 0.01, "centimetre": 0.01, "centimetres": 0.01, "mm": 0.001, "millimeter": 0.001,
          "millimeters": 0.001, "millimetre": 0.001, "millimetres": 0.001, "km": 1000.0, "ft": 0.3048,
@@ -104,6 +170,11 @@ FILE_SIZE_WORDS = (r"\b" + _FILEW + r"\b(?:\s+\w+){0,3}?\s+(?:(?:way |much )?too
 LIGHT_NOUNS = (r"(spot[\s-]?lights?|spot[\s-]?lamps?|sun[\s-]?lights?|suns?|area[\s-]?lights?|soft[\s-]?box(?:es)?|"
                r"panel[\s-]?lights?|point[\s-]?lights?|lamps?|light[\s-]?bulbs?|bulbs?|key[\s-]?lights?|fill[\s-]?lights?|"
                r"rim[\s-]?lights?|back[\s-]?lights?|lights?)")
+# words after 'light' that make it a shade, as a colour name does: 'a light wood colour', 'a light shade of blue', 'a
+# light finish' are colours (or looks), never a lamp
+SHADE_NOUNS = ("wood", "wooden", "oak", "pine", "birch", "maple", "walnut", "stone", "sand", "cream", "beige", "shade",
+               "shades", "tint", "tints", "tone", "tones", "hue", "hues", "colour", "colours", "color", "colors",
+               "coloured", "colored", "finish", "paint", "pastel")
 LIGHT_KIND = {"spotlight": ("spot", None), "spotlamp": ("spot", None), "sunlight": ("sun", None), "sun": ("sun", None),
               "arealight": ("area", None), "softbox": ("area", None), "softboxe": ("area", None),
               "panellight": ("area", None), "pointlight": ("point", None), "lamp": ("point", None),
@@ -141,12 +212,390 @@ QUESTION_START = ("what", "how", "why", "which", "who", "is ", "are ", "does", "
 VERBS = (r"\b(?:move|shift|raise|lift|lower|push|slide|put|place|rotate|turn|spin|tilt|flip|scale|resize|fit|make|face|"
          r"paint|colou?r|decimate|reduce|simplify|add|export|save|convert|send|cent(?:er|re)|ground|stand|smooth|"
          r"subdivide|mirror|fill|delete|remove|hide|show|give|set|join|copy|duplicate|render|stretch|keep)\b")
+LIST_SEPS = (",", "and", "&", "plus")   # what may come between objects listed for one edit ('the crate and the barrel')
+_BOTH_NOUNS = r"(?:objects|models|meshes|things|ones|items|shapes|pieces)"   # 'both objects': the two, as 'both'
+# the verbs a list of objects may wait on ('clean the crate and the barrel'): VERBS and the mesh fixes' own
+LIST_VERBS = VERBS[:-3] + r"|clean|fix|repair|tidy|weld|cut|trim|solidify|thicken|unhide|erase)\b"
+# words that look like a verb and are none: 'in place', 'half a turn', 'around its centre' (where a turn goes)
+_NO_VERB = (r"\bin[\s-]?place\b|\b(?:quarter|half|full|three[\s-]quarters?)(?:\s+a)?\s+(?:a\s+)?turn\b|"
+            r"\b(?:about|around|round)\s+(?:(?:the|its|it's|their|own)\s+)*cent(?:er|re)\b")
+# words that only a turn says: after a move, a clause with these and no distance is a turn ('move it up 1 m, then half
+# a turn'), never a move
+_TURN_ONLY = (r"\d\s*(?:degrees?|degs?|deg)\b|\b(?:quarter|half|full|three[\s-]quarters?)(?:\s+a)?\s+(?:a\s+)?turn\b|"
+              r"\b(?:counter[\s-]?clockwise|anti[\s-]?clockwise|clockwise|ccw|cw)\b")
+
+
+def _has_verb(low: str) -> bool:
+    """A verb of its own in a clause ('in place' and 'half a turn' are none)."""
+    return re.search(VERBS, re.sub(_NO_VERB, " ", low)) is not None
+
+# words that turn on their own, so a clause with no verb after a turn is one more ('rotate it 90 on z, 45 on x', ', in
+# place', ', clockwise'): an angle, an axis, a pivot, a turn's direction
+_OWN_TURN = (r"\d\s*(?:degrees?|degs?|deg)\b|\b(?:quarter|half|full|three[\s-]quarters?)(?:\s+a)?\s+(?:a\s+)?turn\b|"
+             r"\b[xyz][\s-]?axis\b|\b(?:about|around|round|along|on|over|in)\s+(?:the\s+)?[xyz]\b|"
+             r"\b(?:vertical|horizontal)(?:ly)?\b|\bin[\s-]?place\b|"
+             r"\b(?:about|around|round|through)\s+(?:(?:the|its|it's|their|own)\s+)*(?:origin|cent(?:er|re)|middle|"
+             r"pivot|world|zero|point|axis)\b|\b(?:about|around|round)\s+(?:itself\b|\(?\s*-?\d[\d.]*\s*,)|"
+             r"\b(?:counter[\s-]?clockwise|anti[\s-]?clockwise|clockwise|ccw|cw)\b|\bon\s+its\s+side\b|\bsideways\b")
 
 # words for the points or splats themselves (their size), not the cloud they make
 ELEMENT_WORDS = r"\b(?:the |these |those |its |their )(?:points|dots|splats|particles|gaussians|blobs|specks)\b"
+# words for an object's own surface, size or look: 'make the crate red and the edges smooth' is still about the crate
+# (another noun there names another object: 'and the barrel blue' with no barrel is left out, never the crate's)
+ASPECTS = (r"(?:edges?|corners?|faces?|surfaces?|shading|normals?|polygons?|polys?|triangles?|tris|vertices|verts?|"
+           r"geometry|mesh(?:es)?|models?|objects?|shapes?|size|scale|colou?rs?|finish|paint(?:work)?|coat(?:ing)?|"
+           r"looks?|materials?|textures?|"
+           r"details?|resolution|outlines?|silhouette|proportions?|rotation|angle|position|height|width|length|depth|"
+           r"thickness|holes?|seams?|whole|rest|other|opposite|scene|result|output)")
+# a part or side of it that says where it goes or which way it faces ('the bottom on the floor', 'the feet on the
+# ground', 'the front facing the camera'): still about it for a place or a turn (a colour on a part is no edit of it)
+PLACE_PARTS = (r"(?:bottom|base|underside|top|front|back|rear|sides?|left|right|feet|foot|legs?|wheels?|head|face|"
+               r"nose|grip|handle|ends?|tip)")
+PLACE_OPS = ("move", "ground", "center", "rotate", "face", "aim", "flip", "upaxis", "lift")
+# the verbs of a height above the floor ('put', 'lift', 'elevate', 'sit', 'hover'): lift takes them with its words
+_LIFT_VERBS = (r"\b(?:put|puts|putting|place[sd]?|placing|move[sd]?|moving|lift(?:s|ed)?|raise[sd]?|elevate[sd]?|set|"
+               r"hang(?:s|ing)?|hung|float(?:s|ing)?|hover(?:s|ing)?|position(?:ed)?|bring|stays?|sits?|rests?|drop)\b")
+# the edits a height above the floor (lift) runs after: they change a part's size or turn it about its centre, or set
+# its height themselves, so the place the height sets comes last
+LIFT_AFTER = ("size", "fit", "scale", "stretch", "rotate", "upaxis", "face", "flip", "aim", "fix", "mirror", "center",
+              "ground")
+# words that may come before a verb's 'the <noun>' ('please now paint the barrel blue'); any other word there makes the
+# noun no subject ('make it look like the barrel', 'put it on the floor')
+_LEAD_WORDS = {"please", "pls", "kindly", "now", "also", "then", "just", "and", "so", "can", "could", "would", "will",
+               "you", "i", "we", "want", "need", "let", "lets", "let's", "go", "ahead", "finally", "next", "have",
+               "get"}
+# words a clause may start with that are no object ('make the crate red and another 45', '... and pure white')
+_NOT_NOUNS = {"another", "again", "once", "twice", "thrice", "more", "less", "further", "extra", "additional",
+              "then", "now", "next", "after", "later", "finally", "lastly", "first", "second", "super", "pure",
+              "bright", "deep", "dark", "pale", "light", "soft", "hot", "neon", "vivid", "rich", "warm", "cool", "cold",
+              "kinda", "sorta", "kind", "sort", "even", "way", "much", "lot", "half", "double", "triple", "exactly",
+              "about", "around", "roughly", "only", "just", "nearly", "almost", "plus", "minus", "same", "similar",
+              "matching", "instead", "rather", "maybe", "perhaps", "slightly", "totally", "fully", "nice", "good"}
 # 'keep the proportions': a size word scales evenly
 EVEN_WORDS = (r"\b(?:keep(?:ing)? (?:the |its |their )?(?:proportions?|aspect(?: ratio)?|shape)|evenly|uniformly|"
               r"proportionally|in proportion|all over)\b")
+# image textures. Taking one off ('remove the texture', 'take the texture off', 'no textures') is 'texture <obj>
+# none', never a delete. 'keep its texture' ('make the crate red but keep its texture', '..., keeping its size and
+# its texture') gives that object's colour lines --keep-texture: the colour tints it. A 'not' in front turns either
+# around ('don't lose the texture' keeps it, 'I don't want to keep the texture' takes it off: _negation), and
+# 'texture' that only names another thing ('texture detail', 'no texture compression', 'the texture seams') is
+# neither. The patterns read no 'not': texture_says() and keeps_texture() do.
+_TEX = r"(?:image\s+|picture\s+|photo\s+)?textures?"
+_TEX_DET = r"(?:(?:the|its|their|all|any|this|that|these|those)\s+)?(?:[\w'-]+\s+){0,2}?"
+_OFF_VERBS = (r"remov(?:e|ing)|delet(?:e|ing)|drop(?:ping)?|strip(?:ping)?|clear(?:ing)?|los(?:e|ing)|eras(?:e|ing)|"
+              r"ditch(?:ing)?|discard(?:ing)?|get(?:ting)? rid of|tak(?:e|ing) off|turn(?:ing)? off|switch(?:ing)? off|"
+              r"disabl(?:e|ing)|hid(?:e|ing)")
+TEXTURE_OFF = (r"\b(?P<verb>" + _OFF_VERBS + r")(?:\s+(?:off|away|out))?\s+" + _TEX_DET + _TEX + r"\b|"
+               r"\b(?:tak(?:e|ing)|turn(?:ing)?|switch(?:ing)?)\s+" + _TEX_DET + _TEX + r"\s+off\b|"
+               r"\b(?P<no>no|without(?:\s+(?:the|its|their|any|a))?)\s+" + _TEX + r"\b|"
+               r"\buntextured\b|\btexture-?(?:free|less)\b|\btextures?\s+(?:off|removed|gone)\b")
+# verbs that change a texture: with a 'not' in front they keep it ('don't touch the texture')
+TEXTURE_CHANGE = (r"\b(?:touch(?:ing)?|chang(?:e|ing)|alter(?:ing)?|modify(?:ing)?|replac(?:e|ing)|mess(?:ing)? with|"
+                  r"ruin(?:ing)?|affect(?:ing)?|paint(?:ing)? over|cover(?:ing)?)\s+" + _TEX_DET + _TEX + r"\b")
+# 'keep ... texture' with no word between that does something else to it ('keep its shape and replace its texture');
+# preserve, retain and maintain say the same. 'keep it textured' and 'it stays textured' keep it too; 'leave the
+# texture' (never 'leave the texture off'); 'tint the texture red' (the colour over it, never a bare 'tint it red')
+_KEEP_STOP = (_OFF_VERBS + r"|take|taking|replac(?:e|ing)|chang(?:e|ing)|swap(?:ping)?|switch(?:ing)?|mak(?:e|ing)|"
+              r"paint(?:ing)?|us(?:e|ing)|put(?:ting)?|add(?:ing)?|apply(?:ing)?|giv(?:e|ing)|set(?:ting)?|"
+              r"turn(?:ing)?|updat(?:e|ing)|redo(?:ing)?|new|without|no|not|never|but|except|instead|rather|or")
+_KEEP_VERB = r"(?:keep(?:s|ing)?|preserv(?:e|es|ing)|retain(?:s|ing)?|maintain(?:s|ing)?)"
+KEEP_TEXTURE = (r"\b" + _KEEP_VERB + r"\b(?:(?!\b(?:" + _KEEP_STOP + r")\b)[^,;.:!?()])*?\b" + _TEX + r"\b|"
+                r"\b(?:with|leave|leaving)\s+(?:its|the|their)\s+" + _TEX + r"\s+(?:on|intact|alone|as it is|as is|"
+                r"unchanged|untouched)\b|"
+                r"\b(?:leave|leaves|leaving)\s+(?:its|the|their|that|this)\s+(?:[a-z][\w'-]*\s+){0,2}?" + _TEX +
+                r"\b(?!\s+(?:off|out|behind|away)\b)|"
+                r"\btint(?:s|ed|ing)?\s+(?:its|the|their|that|this)\s+" + _TEX + r"\b|"
+                r"\bkeep(?:s|ing)?\s+(?:(?:it|them|everything|all|both|(?:the|its|their|this|that)(?:\s+[\w-]+)?)\s+)?"
+                r"textured\b|\b(?:stays?|staying|remains?|remaining|still|left)\s+textured\b|"
+                r"\btextures?\s+(?:(?:should|must|has to|have to|needs? to|will|can)\s+)?(?:stays?|remains?|be kept|"
+                r"kept|intact|unchanged|untouched)\b|"
+                r"\btextures?\s+(?:\w+n't|(?:should|must|can|will|is|are|does|do)\s+(?:not|never))\s+(?:be\s+)?"
+                r"(?:removed|lost|changed|touched|dropped|stripped|deleted|replaced|go|gone|change)\b")
+# the texture a 'keep' names, at the end of its words ('keep it under 5000 triangles with its textures': 'with its
+# textures'): texture_words takes 'keep' and these only, so the words between are read by the other rules. A colour
+# right after a 'the' names the texture ('keep the red texture'); a number never does.
+_KEEP_NP = (r"(?:\b(?:with|and|plus)\s+)?(?:\b(?:all|both|each|every\s+one)\s+(?:of\s+)?)?"
+            r"(?:\b(?:the|its|their|all|any|this|that|these|those|his|her|my|our|your)\s+"
+            r"(?:(?!(?:with|and|or|but|plus|to|of|in|on|at|by)\b)[a-z][\w'-]*\s+){0,2}?)?" + _TEX + r"\s*$")
+# words between 'keep' and its texture that change nothing ('keep its size and its texture'): taken with it
+_KEEP_SAME = (r"(?:\s|\b(?:it|its|it's|the|their|them|this|that|these|those|all|both|same|and|as|is|was|original|"
+              r"current|existing|own|size|sizes|scale|shape|proportions?|aspect(?: ratio)?|position|place|location|"
+              r"dimensions?|"
+              r"height|width|depth|length|look|looks|colou?rs?|materials?|finish|uvs?|name|origin|pivot|rotation|"
+              r"orientation|everything|else|also|too)\b)*")
+# a texture's size ('no textures over 1024 px', 'drop the textures to 1024', "reduce the crate's textures to 512 px",
+# 'the textures of the crate to 1024', '2k textures', 'texture size 1024', 'make the texture smaller'): ask cannot
+# change an image's size, and its number is no model size, triangle count or scale. The words, with the verb that leads
+# them, go to the clauses no rule understood. A number is a picture's size with a picture's unit (1024 px, 2k, 1080p,
+# 1024x1024) or with no other word after it ('over 1024', 'to 512 please'): 'remove the texture of the 2 crates' and
+# 'in 2 places' count things. Taking a texture off that names its size ("remove the crate's 4k textures", 'remove the
+# textures over 1024 px') still takes it off: the size only says which (texture_says).
+_TEX_SIZE_REL = (r"(?:over|under|above|below|beyond|past|to|at|in|of|by|than|up to|down to|down by|max(?:imum)?|"
+                 r"exceeding|at most|no more than|(?:no\s+)?(?:larger|bigger|smaller|higher|greater|more|less)\s+than)")
+# the relations that give the size to make ('drop the textures to 1024'); the others say which textures ('over 1024 px')
+_TEX_SIZE_TO = r"(?:to|down to|at|by|down by|up to|max(?:imum)?|at most|no more than)"
+_PIC_UNIT = r"(?:\s*(?:k|px|pixels?|p)\b|\s*x\s*\d+(?:\s*(?:px|pixels?))?\b)"
+_PIC_END = (r"(?=\s*(?:$|[,;:!?)]|\.(?!\d)|(?:please|pls|and|or|but|so|then|too|also|for|on|in|at|with|max(?:imum)?|"
+            r"each|tops|is|are|now|if|when|because|since|as|by|from|square|wide|resolution|res|size)\b))")
+_TEX_SIZE_NUM = (r"(?:(?:a|the|max(?:imum)?|most|least)\s+)?(?:\d[\d.,]*|(?:one|two|four|eight)\s?k\b|half|a\s+half|"
+                 r"a\s+third|a\s+quarter)(?!\s*(?:kb|kib|mb|mib|gb|gib|megabytes?|kilobytes?|gigabytes?|megs?)\b)"
+                 r"(?:" + _PIC_UNIT + r"|\s*(?:%|percent\b)|" + _PIC_END + r")")
+_TEX_SIZE_LEAD = (r"(?:resiz|reduc|downscal|downsiz|downsampl|shrink|scal|lower|cap|limit|compress|bring|cut|drop|halv|"
+                  r"decreas|lessen|minimi[sz])\w*")
+TEXTURE_SIZE = (r"(?:\b" + _TEX_SIZE_LEAD + r"\s+(?:down\s+)?)?(?:\b(?:no|any|all|without)\s+)?"
+                r"(?:\b(?:the|its|their)\s+)?(?:[\w-]*'s\s+)?\b" + _TEX + r"(?:\s+(?:resolution|res|size|sizes|maps?|"
+                r"images?))?(?:\s+of\s+(?:(?:the|its|their|this|that)\s+)?(?:[a-z][\w-]*\s+)?)?\s+(?:down\s+)?" +
+                _TEX_SIZE_REL + r"\s+" + _TEX_SIZE_NUM + r"|"
+                r"(?<![\w.])(?:\d+\s*(?:k|px|pixels?|x\s*\d+(?:\s*px)?)|(?:one|two|four|eight)\s?k)\s+" + _TEX + r"\b|"
+                r"\b" + _TEX + r"\s+(?:resolution|res|size)\s*(?:of|=|:|is|at)?\s*" + _TEX_SIZE_NUM + r"|"
+                r"\b" + _TEX + r"(?:\s+(?:resolution|res|size))?\s+(?:(?:a\s+(?:bit|little)|much|way)\s+)?(?:smaller|"
+                r"bigger|larger|lower|higher)\b")
+# the verb that leads a texture's size a few words back ('reduce all of the crate's textures to 512 px'): taken with it
+_TEX_SIZE_BACK = (r"\b(?:" + _TEX_SIZE_LEAD + r"|make|set|get)\s+(?:down\s+)?(?:(?:the|its|their|all|any|both|of|this|"
+                  r"that|these|those|my|your)\s+|[\w-]*'s\s+|\s)*$")
+# what may follow 'texture' when it is the thing taken off ('remove the texture from it', 'no textures at all');
+# any other word means 'texture' names that ('texture detail', 'texture compression', 'texture seams')
+_TEX_THEN = re.compile(r"(?:from|off|on|of|at|by|and|or|nor|but|then|too|also|please|for|in|into|out|over|as|with|so|"
+                       r"to|that|which|it|its|it's|this|the|a|an|my|your|their|them|is|are|was|were|be|now|first|"
+                       r"again|away|altogether|anymore|whatsoever|either|yet|still|here|there|everywhere|before|"
+                       r"after|because|since|if|when|while|instead|maps?|images?|files?|\w+ly)")
+_NEGATION = re.compile(r"\b(?:\w+n't|dont|cant|wont|didnt|doesnt|shouldnt|mustnt|cannot|not(?!\s+(?:only|just)\b)|"
+                       r"never|no longer|no need|without|neither|nor|"
+                       r"nothing(?!\s+(?:but|except|else\s+but|other\s+than|apart\s+from)\b))\b")
+_CLAUSE_BREAK = re.compile(r"[,;.:!?()\n&]|\b(?:and|then|also|plus|but|yet|so|while|though|although|however)\b")
+
+
+def _both_note(names: Sequence[str]) -> str:
+    """The note for 'both' said with three or more objects in the scene: which two is not sure, so no line."""
+    shown = ", ".join(names[:6]) + (" ..." if len(names) > 6 else "")
+    return f"'both' is two objects, and the scene has {len(names)}: {shown}. say which two"
+
+
+# a 'not' that turns 'forget' (or 'fail to') around asks for what follows: "don't forget to make it glow"
+_NOT_FORGET = re.compile(r"\s+(?:to\s+)?(?:forget(?:ting)?|fail(?:ing)?\s+to|neglect(?:ing)?\s+to)\b")
+
+
+def _negation(low: str, at: int) -> Optional[int]:
+    """Where the 'not' before the words at low[at] starts: a not, never, without or ..n't between the start of
+    their clause (a comma, but, and, then, ...) and them ('make it red but don't remove the texture', 'I don't want
+    to keep the texture', 'without losing its texture'). None when they are said plainly, or the not is said of
+    forgetting them ("don't forget to make it glow", 'do not forget the texture', 'never fail to': they are asked
+    for)."""
+    before = low[:at]
+    cut = max((m.end() for m in _CLAUSE_BREAK.finditer(before)), default=0)
+    for m in _NEGATION.finditer(before, cut):
+        if not _NOT_FORGET.match(before, m.end()):
+            return m.start()
+    return None
+
+
+def _compared(cl, m) -> bool:
+    """A comparative said as a comparison, with no verb ('much wider than the robot', '50% bigger than the table'): it
+    describes something (the slab under a model), it asks for no new size."""
+    return bool(re.match(r"\s+than\b", cl.low[m.end():])) and not cl.has(VERBS)
+
+
+def _picture_size(rest: str):
+    """The picture's size right after a texture word, rest being the words after it (' over 1024 px', ' to 1024', ' in
+    8k', ' resolution to 512', ' of the crate to 1024': the object it is on may come between), as a match whose group
+    'rel' is the relation word; None when no size follows ('from the crate', ' of the 2 crates', ' in 2 places')."""
+    return re.match(r"(?:\s+(?:resolution|res|size|sizes|maps?|images?))?(?:\s+of\s+(?:(?:the|its|their|this|that)\s+)?"
+                    r"[a-z][\w'-]*)?\s+(?:down\s+)?(?P<rel>" + _TEX_SIZE_REL + r")\s+" + _TEX_SIZE_NUM, rest)
+
+
+def _ends_at_texture(rest: str) -> bool:
+    """Does the thing named end at the texture word, rest being what follows it ('from the crate', ', just red',
+    'at all')? Not in 'texture detail', 'texture compression' or "the texture's seams": they name something else; nor
+    in 'no textures over 1024 px' or 'drop the textures to 1024': a size for the picture, not the texture taken off."""
+    if re.match(r"'s?\b", rest):
+        return False
+    w = re.match(r"\s+([a-z0-9][\w'-]*)", rest)
+    if w is None:
+        return True
+    if _picture_size(rest):
+        return False
+    return bool(_TEX_THEN.fullmatch(w.group(1)))
+
+
+def texture_says(low: str, full: Optional[str] = None) -> List[Tuple[str, int, int, bool]]:
+    """What lower-case words say about an image texture, as (what, start, end, several):
+    'off' take it off ('remove the texture', 'no textures', 'I don't want to keep the texture'),
+    'keep' keep it ('keep its texture', 'don't lose the texture', 'the texture stays'),
+    'verb' a delete word whose 'texture' names something else ('remove the texture seams': no delete either).
+    start..end covers the 'not' too. several: the words name more than one texture ('their textures').
+    full: the same text before other rules took words from it (the word after 'texture' as typed)."""
+    out: List[Tuple[str, int, int, bool]] = []
+    full = full if full is not None and len(full) == len(low) else low
+
+    def put(what: str, a: int, b: int, neg: Optional[int] = None) -> None:
+        a = a if neg is None else min(a, neg)
+        out.append((what, a, b, bool(re.search(r"\b(?:their|all|both|every|these|those)\b|textures\b", low[a:b]))))
+    for m in re.finditer(TEXTURE_OFF, low):
+        neg = None if m.group("no") else _negation(low, m.start())
+        # 'remove the textures over 1024 px': those come off (the size says which); 'drop the textures to 1024' is a
+        # size to make and 'no textures over 1024 px' a cap (_ends_at_texture): neither takes the texture off
+        size = _picture_size(full[m.end():]) if m.group("verb") else None
+        if size is not None and not re.fullmatch(_TEX_SIZE_TO, re.sub(r"\s+", " ", size.group("rel"))):
+            whole = True
+        else:
+            whole = (m.group("verb") is None and m.group("no") is None) or _ends_at_texture(full[m.end():])
+        if neg is not None:
+            put("keep", m.start(), m.end(), neg)
+        elif whole:
+            put("off", m.start(), m.end())
+        elif m.group("verb") and re.fullmatch(r"remove|delete|erase|get rid of|hide", m.group("verb")):
+            put("verb", m.start("verb"), m.end("verb"))         # (the delete and hide rules would read it alone)
+    for m in re.finditer(KEEP_TEXTURE, low):
+        # a 'not' in front turns every keep around ("it shouldn't stay textured", "I don't want to keep the texture");
+        # the words that say their own 'not' ('the texture shouldn't be removed') read only one before them
+        said = m.group(0)
+        neg = _negation(low, m.start())
+        if neg is not None and re.search(r"\b(?:if|whether|matter|mind|care)\b", low[neg:m.start()]):
+            neg = None                                  # ("I don't mind if the texture stays": kept)
+        if said.startswith("tint") and neg is not None:
+            continue                                    # ("don't tint the texture": no keep, nothing taken off)
+        put("off" if neg is not None else "keep", m.start(), m.end(), neg)
+    for m in re.finditer(TEXTURE_CHANGE, low):
+        neg = _negation(low, m.start())
+        if neg is not None:
+            put("keep", m.start(), m.end(), neg)
+    return out
+
+
+def keeps_texture(words: str) -> bool:
+    """Do the words ask to keep an image texture under a new colour ('make it red but keep its texture', 'don't
+    lose the texture')? ('I don't want to keep the texture' does not.) The agent's notes read this."""
+    return any(w == "keep" for w, *_ in texture_says(words.lower()))
+
+
+def _keep_clauses(text: str, parts: Sequence[str]) -> Dict[int, bool]:
+    """The clauses (indexes into parts: text cut by _Parser.split) a 'keep its texture' in the whole request
+    touches -> whether it names several. Read over the whole text: 'keeping its size and its texture' is cut in
+    two at 'and'."""
+    low = "".join(c.lower() if len(c.lower()) == 1 else c for c in re.sub(_PH, lambda m: " " * len(m.group(0)), text))
+    spans, pos = [], 0
+    for p in parts:                                  # (each clause is a piece of the text, in order)
+        a = text.find(p, pos)
+        a = pos if a < 0 else a
+        spans.append((a, a + len(p)))
+        pos = a + len(p)
+    out: Dict[int, bool] = {}
+    for what, a, b, several in texture_says(low):
+        if what == "keep":
+            for i, (s, e) in enumerate(spans):
+                if s < b and a < e:
+                    out[i] = out.get(i, False) or several
+    return out
+
+
+# glow taken off: 'no glow', 'turn off the glow', 'stop the glow', 'without the neon', 'the glow off', and a 'not' in
+# front ('make it not glow', "it shouldn't glow", "don't make it glow"): letters lose it (text --no-glow), a mesh gets a
+# look that does not glow (matte). Never 'glow in the dark' (paint), never 'make it glow'.
+_GLOW = r"(?:glow(?:s|ing|y)?|emissive|emission|luminous|neon)(?!\s+(?:in the dark|sticks?)\b)"
+_GLOWS = _GLOW + r"(?:\s+" + _GLOW + r")?"            # (one glow, said in one or two words: 'the neon glow')
+GLOW_OFF = (r"\b(?:no|without|zero)\s+(?:more\s+|the\s+|any\s+|its\s+|their\s+)?" + _GLOWS + r"\b|"
+            r"\bnon[-\s]?" + _GLOWS + r"\b|"
+            r"\b(?:turn(?:ing)?|switch(?:ing)?|shut(?:ting)?|tak(?:e|ing))\s+(?:off|out)\s+(?:the\s+|its\s+|their\s+)?"
+            + _GLOWS + r"\b|"
+            r"\b(?:turn(?:ing)?|switch(?:ing)?|shut(?:ting)?|tak(?:e|ing))\s+(?:the\s+|its\s+|their\s+)?" + _GLOWS +
+            r"\s+(?:off|out)\b|"
+            r"\b(?:remov(?:e|ing)|delet(?:e|ing)|drop(?:ping)?|stop(?:ping|s)?|kill(?:ing)?|disabl(?:e|ing)|"
+            r"los(?:e|ing)|get(?:ting)? rid of|ditch(?:ing)?|strip(?:ping)?|clear(?:ing)?)\s+"
+            r"(?:(?:the|its|their|it|them|all(?:\s+the)?)\s+)?(?:from\s+)?" + _GLOWS + r"\b|"
+            r"\b(?:the\s+|its\s+)?" + _GLOWS + r"\s+(?:off|gone|removed)\b")
+
+
+def glow_off_says(low: str) -> List[Tuple[int, int]]:
+    """Where lower-case words ask for no glow (GLOW_OFF, or a glow word with a 'not' in front: "it shouldn't glow",
+    'make it red, not glowing'), as (start, end), the 'not' included."""
+    out = [(m.start(), m.end()) for m in re.finditer(GLOW_OFF, low)]
+    for m in re.finditer(r"\b" + _GLOWS + r"\b", low):
+        if any(a <= m.start() < b for a, b in out):
+            continue
+        neg = _negation(low, m.start())
+        if neg is not None:
+            out.append((neg, m.end()))
+    return sorted(out)
+
+
+def glow_off(words: str) -> bool:
+    """Do the words ask for no glow ('no glow', 'turn off the glow', "don't make it glow")? The agent's glow note
+    reads this: 'Make 3D text HELLO in pink, no glow' asks for no --glow."""
+    return bool(glow_off_says(str(words).lower()))
+
+
+# a rigged model made static: 'make it a static mesh', 'no skeleton', 'remove the rig', 'without its bones', 'drop the
+# animations and the skeleton' -> unrig <obj> (the skeleton and its animations go: Chimera3D keeps no clip without its
+# skeleton, so animations alone, 'no animations', are no unrig). Never a light rig ('remove the rig lights', "the rig's
+# lights"), words with a 'not' in front ("don't remove the rig"), or a word that is an object's name (a model called
+# skeleton is deleted, not unrigged). 'make the X static' only for a model: it, them, a mesh's name or a model word
+# (character, model, mesh, figure, statue ...): 'make the lighting / shot / sky / animation static' is no unrig.
+_RIG_NOUN = (r"(?:skeletons?|(?<!light )(?<!lighting )(?<!camera )(?:rigs?|rigging)(?![\w'-]*\s+(?:lights?|lighting|"
+             r"lamps?)\b)|armatures?|bones|skinning)")
+_ANIM_NOUN = r"(?:animations?|anims?|animation clips?|clips)"
+_RIG_DET = r"(?:(?:the|its|it's|their|his|her|any|all(?:\s+(?:the|its|their))?)\s+)?(?:[\w-]*'s\s+)?"   # (the hero's)
+_RIG_ONE = r"(?:" + _RIG_NOUN + r"|" + _ANIM_NOUN + r")\b"
+_RIG_LIST = _RIG_DET + _RIG_ONE + r"(?:\s*,?\s*(?:and|or|nor|&|plus|,)\s*" + _RIG_DET + _RIG_ONE + r")*"
+_RIG_VERB = (r"\b(?:remov(?:e|ing)|delet(?:e|ing)|drop(?:ping)?|strip(?:ping)?|discard(?:ing)?|los(?:e|ing)|"
+             r"ditch(?:ing)?|get(?:ting)? rid of|tak(?:e|ing) (?:off|out|away)|throw(?:ing)? away|clear(?:ing)?|"
+             r"eras(?:e|ing))")
+_RIG_OFF = _RIG_VERB + r"\s+" + _RIG_LIST
+_MODEL_NOUNS = {"character", "characters", "model", "models", "mesh", "meshes", "figure", "figures", "statue",
+                "statues", "prop", "props", "object", "objects", "avatar", "avatars", "creature", "creatures"}
+UNRIG_WORDS = (_RIG_OFF + r"|\b(?:no|without|minus|sans|free of)\s+" + _RIG_LIST + r"|"
+               r"\b(?:un-?rig(?:ged)?|de-?rig(?:ged)?|unskin(?:ned)?)\b|"
+               r"\bstatic\s+(?:mesh(?:es)?|models?|objects?|props?|versions?|cop(?:y|ies)|characters?|figures?|"
+               r"statues?|poses?)\b|\b(?:make|turn|set)\s+(?:it|them|the\s+(?P<what>[\w-]+))\s+(?:into\s+)?static\b")
+
+
+def rig_says(low: str, objects: Iterable[str] = (), meshes: Optional[Iterable[str]] = None) -> List[Tuple[int, int]]:
+    """Where lower-case words ask for a rigged model made static (UNRIG_WORDS), as (start, end): a skeleton, rig,
+    armature, bones or skinning taken off (animations alone are not: 'no animations'), a static mesh, unrig. Not
+    after a 'not' ("don't remove the rig", 'without dropping the skeleton'), and not when the word names an object
+    in objects. 'make the X static': X is a model word or one of meshes (default: objects)."""
+    names = {str(n).lower() for n in objects}
+    models = _MODEL_NOUNS | ({str(n).lower() for n in meshes} if meshes is not None else names)
+    out: List[Tuple[int, int]] = []
+    for m in re.finditer(UNRIG_WORDS, low):
+        said = m.group(0)
+        if m.group("what") and m.group("what") not in models:
+            continue                                  # ('make the lighting static': no model made static)
+        nouns = re.findall(r"\b(?:skeleton|rig|rigging|armature|bones|skinning)s?\b", said)
+        static = re.search(r"\bstatic\b|\bun-?rig|\bde-?rig|\bunskin", said)
+        if not static and not [n for n in nouns if n not in names and n.rstrip("s") not in names]:
+            continue                                  # (the clips alone, or an object called skeleton)
+        if not re.match(r"(?:no|without|minus|sans|free of)\b", said) and _negation(low, m.start()) is not None:
+            continue
+        out.append((m.start(), m.end()))
+    return out
+
+
+def _rig_clauses(text: str, parts: Sequence[str], objects: Iterable[str] = (),
+                 meshes: Optional[Iterable[str]] = None) -> Dict[int, int]:
+    """The clauses (indexes into parts) an unrig reading in the whole request touches -> which reading (its place
+    in the words): 'drop the animations and the skeleton of the hero' is one reading cut in two at 'and' (as
+    _keep_clauses reads 'keep its texture'), so both pieces are about the hero."""
+    low = "".join(c.lower() if len(c.lower()) == 1 else c for c in re.sub(_PH, lambda m: " " * len(m.group(0)), text))
+    spans, pos = [], 0
+    for p in parts:
+        a = text.find(p, pos)
+        a = pos if a < 0 else a
+        spans.append((a, a + len(p)))
+        pos = a + len(p)
+    said = rig_says(low, objects, meshes)
+    out: Dict[int, int] = {}
+    for i, (s, e) in enumerate(spans):
+        hit = next((k for k, (a, b) in enumerate(said) if s < b and a < e), None)
+        if hit is not None:
+            out[i] = hit
+    return out
+
+
+# the side a size word names, for one size line of several sides (tidy_sizes): x wide, y deep, z tall; a length is
+# the longer level side (the size command finds it). 'thick', 'across', 'big' and the like name no one side.
+_SIDE_WORDS = {"wide": "x", "width": "x", "deep": "y", "depth": "y", "tall": "z", "high": "z", "height": "z",
+               "long": "length", "length": "length"}
+
 # ops whose target is not the clause's object (they make something new, or act on the whole scene)
 NO_TARGET = ("text", "add", "world", "lights", "render", "turntable", "photo", "views", "camera", "camexport")
 
@@ -159,6 +608,15 @@ _SNUM = r"-?(?:" + NUM + r")"
 _COUNT_SUFFIX = r"(k|thousand|m|mil|million)?"
 _UNIT_RE = (r"(m|cm|mm|km|ft|feet|foot|inch(?:es)?|\"|met(?:er|re)s?|centimet(?:er|re)s?|"
             r"millimet(?:er|re)s?)")
+# a distance with its way ('2 m to the left', 'up by 50 cm'): a move, never a size
+_DIRS = "|".join(sorted(DIRECTIONS, key=len, reverse=True))
+_DISTANCE = (r"(?:" + NUM + r")\s*" + _UNIT_RE + r"\s+(?:to\s+the\s+)?(?:" + _DIRS + r")\b|\b(?:" + _DIRS +
+             r")\s+(?:by\s+)?(?:" + NUM + r")\s*" + _UNIT_RE + r"\b")
+# what may follow 'over' (or 'above', 'under' ...) after a length that is still a size: '2 m over its longest side',
+# '1.5 m over its longest dimension', '3 m over all' (anything else after them is a place: '1 m above the table')
+_SIZE_AFTER = (r"(?:(?:its|the|their|his|her)\s+)?(?:own\s+)?(?:(?:longest|largest|biggest|widest|tallest|greatest|"
+               r"shortest|smallest|longer|full|whole|entire|total|overall|main|major|long)\s+)?(?:sides?|dimensions?|"
+               r"edges?|axis|axes|length|width|height|depth|extent|size|diagonal|span|direction)\b|all\b")
 _BIGGER = "bigger|larger|taller|wider|longer|higher"
 _COUNT_NOUNS = r"(?:points?|dots?|splats?|particles?|tris|triangles?|polys?|polygons?|faces?|verts?|vertices)"
 POLY = r"(?:tris|triangles?|polys?|polygons?|faces?|poly ?count|polycount|triangle count|tri count)"
@@ -174,6 +632,21 @@ _TEXT_STOP = re.compile(r"[,;]|\.(?=\s|$)|\b(?:in|with|and|then|at|on|as|made|us
                         r"but|plus)\b")
 _SIZE_START = re.compile(r"(?:%s)\s*(?:%s|degrees?|degs?|%%|percent|x|times|k|tris|triangles?|polys?|polygons?)"
                          r"(?![A-Za-z])" % (NUM, _UNIT_RE))
+# sizes as a list: '2 by 1 by 0.5 m', '2x1x0.5 m', '2,1,0.5' (groups: number, unit, separator, number, unit, ...)
+_LIST_NUM = r"(\d+(?:\.\d+)?|\.\d+)\s*((?:" + _UNIT_RE[1:] + r")?"
+_LIST_SEP = r"\s*(x|\*|by|,)\s*"
+SIZE_LIST = r"(?<![\w.,#-])" + _LIST_NUM + _LIST_SEP + _LIST_NUM + r"(?:" + _LIST_SEP + _LIST_NUM + r")?(?![\w.%])"
+
+
+def _list_sizes(m) -> Tuple[List[float], List[str], bool]:
+    """A SIZE_LIST match -> (the sizes in metres: a unit after the last counts for each, one left out takes the next
+    one typed), its separators, whether any unit was typed."""
+    vals = [g for g in (m.group(1), m.group(4), m.group(7)) if g is not None]
+    units = [m.group(i) for i in (2, 5, 8)][:len(vals)]
+    seps = [s for s in (m.group(3), m.group(6)) if s is not None]
+    filled = [next((u for u in units[i:] if u), None) or next((u for u in reversed(units[:i]) if u), None) or "m"
+              for i in range(len(vals))]
+    return [_length(v, u) for v, u in zip(vals, filled)], seps, any(units)
 
 
 _STAND_IN = set("""name names logo logos title text word words letter letters band artist dj brand company song
@@ -265,13 +738,32 @@ class View:
     tris: Dict[str, int] = field(default_factory=dict)     # triangles per mesh, when known
     fronts: Dict[str, Tuple[float, float, float]] = field(default_factory=dict)   # where each model faces (world)
     dims: Dict[str, Tuple[float, float, float]] = field(default_factory=dict)     # world size x, y, z
+    rigged: List[str] = field(default_factory=list)       # meshes that keep a skeleton (unrig makes them static)
+    slabs: List[str] = field(default_factory=list)        # meshes that stand on a base slab (clean --slab cuts it off)
+    glowing: List[str] = field(default_factory=list)      # meshes with a glowing look (emissive, neon, text --glow)
+    spans: Dict[str, Tuple[float, float]] = field(default_factory=dict)      # world bottom and top z of each part
+    holds: Optional[Callable[[str], bool]] = field(default=None, repr=False, compare=False)   # held() (of_scene)
 
     @classmethod
     def of_scene(cls, scene, out: Optional[str] = None, base: str = "", focus=None) -> "View":
         objs = [(o.name, o.kind, bool(o.kind == "mesh" and isinstance(o.meta, dict) and "text" in o.meta))
                 for o in scene.objects.values()]
         tris = {o.name: int(o.data.n_faces) for o in scene.objects.values() if o.kind == "mesh" and o.data is not None}
-        fronts, dims = {}, {}
+        rig_of = getattr(scene, "rig_of", None)
+        rigged = [o.name for o in scene.objects.values() if o.kind == "mesh" and callable(rig_of) and
+                  rig_of(o) is not None]
+        slabs = []
+        try:
+            from . import mesh_utils as mu   # noqa: PLC0415  (kept on the mesh: the agent's summary reads it too)
+            slabs = [o.name for o in scene.objects.values() if o.kind == "mesh" and o.visible and mu.slab_of(scene, o)]
+        except Exception:                             # (words.py also works without the commands loaded)
+            slabs = []
+        mats = getattr(scene, "materials", {}) or {}
+        glowing = [o.name for o in scene.objects.values() if o.kind == "mesh" and any(
+            m is not None and (getattr(m, "preset", None) in ("emissive", "neon") or (
+                float(getattr(m, "emission_strength", 0) or 0) > 0 and getattr(m, "preset", None) != "unlit"))
+            for m in (mats.get(n) for n in getattr(o, "materials", []) or []))]
+        fronts, dims, spans = {}, {}, {}
         try:
             from .ops.transform import world_front   # noqa: PLC0415  (the face command's own reading)
         except Exception:                             # (words.py also works without the commands loaded)
@@ -285,10 +777,15 @@ class View:
                 b = scene.bounds(o)
                 if b is not None:
                     dims[o.name] = tuple(float(b[1][i] - b[0][i]) for i in range(3))
+                    spans[o.name] = (float(b[0][2]), float(b[1][2]))
             except Exception:
                 continue
+        def holds(name: str) -> bool:
+            from .ops.transform import held_by   # noqa: PLC0415  (asked for one part, when a line needs it)
+            o = scene.objects.get(name)
+            return o is not None and held_by(scene, o) is not None
         return cls(objects=objs, out=out, base=base, focus=list(focus) if focus else None, tris=tris,
-                   fronts=fronts, dims=dims)
+                   fronts=fronts, dims=dims, rigged=rigged, slabs=slabs, glowing=glowing, spans=spans, holds=holds)
 
     def names(self, kinds: Optional[Sequence[str]] = None) -> List[str]:
         return [n for n, k, _ in self.objects if kinds is None or k in kinds]
@@ -318,6 +815,37 @@ class View:
 
     def front(self, name: str) -> Tuple[float, float, float]:
         return self.fronts.get(name, (0.0, -1.0, 0.0))
+
+    def held(self, name: str) -> bool:
+        """Another part holds this one (it rests on it, sits on its side or hangs under it: transform.held_by), so
+        ground leaves it where it is; False when that is not known."""
+        try:
+            return bool(self.holds(name)) if self.holds is not None else False
+        except Exception:                             # (words.py also works without the commands loaded)
+            return False
+
+    def height(self, names: Sequence[str]) -> Optional[float]:
+        """How tall these parts are together (lowest bottom to highest top), or None when one is not known."""
+        got = [self.spans.get(n) for n in names]
+        if not got or any(g is None for g in got):
+            return None
+        return max(g[1] for g in got) - min(g[0] for g in got)
+
+    def floors(self) -> List[str]:
+        """The parts that are the floor itself, never a thing put above it: one called floor or ground (floor,
+        ground_plane, floor_slab; never floor_lamp), or a flat plane or slab half a metre across or more whose top is
+        at z=0 (transform reads one as the floor: it holds nothing on it, ground puts a part on it; never a coin or a
+        sticker on the floor)."""
+        out = []
+        for n in self.names(GEOMETRY):
+            words = {w for w in re.split(r"[\W_\d]+", n.lower()) if w}
+            s, d = self.spans.get(n), self.dims.get(n)
+            flat = s is not None and d is not None and abs(s[1]) <= max(0.003, 0.01 * (s[1] - s[0])) and \
+                s[1] - s[0] <= 0.25 * min(d[0], d[1]) and min(d[0], d[1]) >= 0.5
+            if flat or (words & {"floor", "ground"} and words <= {"floor", "ground", "plane", "slab", "base", "tile",
+                                                                 "tiles", "mat", "surface", "level", "mesh"}):
+                out.append(n)
+        return out
 
     def size_of(self, names: Sequence[str]) -> Optional[Tuple[float, float, float]]:
         """The world size of these objects together (each one's size, the largest per axis), or None."""
@@ -394,6 +922,39 @@ def _count(n: str, suffix: Optional[str]) -> float:
 
 def _length(n: str, unit: str) -> float:
     return num(n) * UNITS.get(unit.lower().rstrip("."), UNITS.get(unit.lower(), 1.0))
+
+
+# words that end a noun said for a part ('the rock sits ...', 'the banner hangs across ...', 'the rock until its bottom
+# is ...'): verbs and prepositions after it (absent_noun names the part alone)
+_NOUN_ENDS = set("""is are was were be been being am sit sits sitting sat rest rests resting stand stands standing stood
+hang hangs hanging hung float floats floating hover hovers hovering stay stays staying lie lies lying lay lays go goes
+going get gets end ends ending should must will would could can may might need needs has have had looks look appears
+seems remains remain rise rises rising raised lifted placed positioned mounted suspended moved put set kept held holds
+hold comes come starts begins touches touching reaches reaching spans spanning runs running crosses crossing extends
+extending until till unless so while when where which that who whose across along over above under underneath beneath
+below between from to at on in into onto of off up down with without by about around near next beside behind through
+against for as than if before after and or but then high tall wide exactly just""".split())
+
+
+# words for a part that name none ('a part's bottom', 'each piece'): never a part the scene lacks
+_ANY_PART = {"part", "parts", "piece", "pieces", "item", "items", "element", "elements", "component", "components"}
+
+
+def _noun_words(words: Sequence[str]) -> List[str]:
+    """The noun of the words a clause starts with: up to a verb, a preposition or a direction ('rock sit', 'banner hangs
+    across', 'rock up' -> rock), a possessive's owner ("rock's" -> rock), with no place part or aspect said after it
+    ('shelf top', 'shelf base' -> shelf)."""
+    out: List[str] = []
+    for w in words:
+        if w.endswith("'s"):
+            out.append(w[:-2])
+            break
+        if w in _NOUN_ENDS or w in DIRECTIONS or re.fullmatch(VERBS, w):
+            break
+        out.append(w)
+    while out and (re.fullmatch(PLACE_PARTS, out[-1]) or re.fullmatch(ASPECTS, out[-1])) and len(out) > 1:
+        out.pop()
+    return out
 
 
 class _Span:
@@ -501,7 +1062,11 @@ OP_SAYS = {
 class _Clause:
     def __init__(self, orig: str, index: int):
         self.orig = orig
-        self.low = _words_to_digits(orig.lower())
+        # a decimal comma before a length or an angle ('2,5 m tall' is 2.5 m, '22,5 degrees' 22.5; '1,250 m' stays
+        # 1250 m, '2,1,0.5 m' a list)
+        self.low = re.sub(r"(?<![\d.,])(\d+),(\d{1,2})(?![\d.,])(?=\s*(?:" + _UNIT_RE + r"|degrees?|degs?)(?![\w\"]))",
+                          r"\1.\2", _words_to_digits(orig.lower()))
+        self.full = self.low                 # (low before any rule took words: what followed a word as typed)
         self.index = index
         self.hits = 0
 
@@ -541,21 +1106,24 @@ class _Clause:
 
 def parse(words: str, objects: Iterable[Tuple[str, str, bool]] = (), image: Optional[str] = None,
           options: Optional[Dict[str, Any]] = None, literal_ok: Optional[Callable[[str], Any]] = None,
-          raw_ok: bool = True, base: str = "") -> Request:
+          raw_ok: bool = True, base: str = "", slabs: Optional[Iterable[str]] = None) -> Request:
     """Read a request. objects: the scene's (name, kind, is_text) so names in the words are found.
     image: a photo to turn into 3D (the photo command). options: a Chimera Head's options (filtered with
     filter_options first when they were filled by a model). literal_ok(line): the canonical line (or True)
     when a clause is already a valid command line, so it runs as written; None/False otherwise.
     raw_ok: words that start with 'c3d ' are command lines run as written (False in a Head: they are read
     like other words, so they never write outside the run's folder). base: the name of the file the scene
-    was opened from (a Head's attachment): that file named in the words is not opened again."""
-    return _Parser(words or "", list(objects), image, options or {}, literal_ok, raw_ok, base).run()
+    was opened from (a Head's attachment): that file named in the words is not opened again. slabs: the meshes
+    that stand on a base slab (View.slabs): 'remove the slab' is clean <obj> --slab only for those."""
+    return _Parser(words or "", list(objects), image, options or {}, literal_ok, raw_ok, base,
+                   list(slabs) if slabs is not None else []).run()
 
 
 class _Parser:
-    def __init__(self, words: str, objects, image, options, literal_ok, raw_ok=True, base=""):
+    def __init__(self, words: str, objects, image, options, literal_ok, raw_ok=True, base="", slabs=()):
         self.raw = words
         self.objects = objects
+        self.slabs = list(slabs)
         self.image = image
         self.options = options
         self.literal_ok = literal_ok
@@ -573,7 +1141,14 @@ class _Parser:
         self.cap: Optional[str] = None       # a file-size cap ('8', '500kb'): the shrink recipe
         self.file_talk = False               # the words are about the file's size, not the model's
         self.last_target: Optional[str] = None
+        self.prev_absent: Optional[str] = None    # the last clause's subject that names nothing here (absent_noun)
         self.render_path: Optional[str] = None   # a picture file to write ('render it to shot.png')
+        self.keep_at: Dict[int, bool] = {}   # clauses a 'keep its texture' touches -> it names several
+        self.keep_for: List[Optional[str]] = []   # the objects to keep a texture on (None: every one)
+        self.unrig_at: Dict[int, int] = {}    # clauses an unrig reading touches -> which reading ('drop the
+        #                                       animations and the skeleton of the hero': one reading, two clauses)
+        self.unrig_of: Dict[int, int] = {}    # id(an unrig intent) -> its reading (finish(): one object for it)
+        self.used_nouns: set = set()          # nouns clauses were about that name no object ('the car', said twice)
 
     # ------------------------------------------------------------------ plumbing
     def add(self, op: str, cl: Optional[_Clause], target=None, stage: int = 1, **args) -> Intent:
@@ -618,14 +1193,51 @@ class _Parser:
             re.search(r"\b(?:moves?|movement|motion|animation|animated|animate|shot|fly(?:ing)?|flight|cammove|orbit|"
                       r"bpm|bars?)\b", low))
         text = self.protect(text)
-        clauses = [_Clause(c, i) for i, c in enumerate(self.split(text))]
+        parts = self.split(text)
+        self.keep_at = _keep_clauses(text, parts)
+        self.unrig_at = _rig_clauses(text, parts, [n for n, _, _ in self.objects],
+                                     [n for n, k, _ in self.objects if k == "mesh"])
+        self.kept_objs = self.kept_objects(text.lower())     # ('remove the tree and the bush so only the rock is left')
+        clauses = [_Clause(c, i) for i, c in enumerate(parts)]
         prev_op = None
-        for cl in clauses:
+        listed: List[str] = []         # objects named one after another, nothing said for them yet ('make the crate
+        listed_verb = ""               # and the barrel red': the crate, until 'the barrel red'), the words before the
+        listed_left: List[str] = []    # first ('make', 'scale') and their words no rule used (said if none takes them)
+        self.last_list: List[str] = []    # the objects the last such list named ('then rotate them': each of them)
+        named_only: List[str] = []     # an object said alone after an edit, in a new sentence ('... The barrel.')
+        plan: Dict[int, Tuple[str, Any]] = {}   # what a clause takes from the one with an edit before it: its edits
+        #                                         ('and the barrel'), its verb ('and the barrel by 3') or a join's list
+
+        def list_dropped(last: bool = False) -> None:
+            """A list that got no edit: its words in a note (at the end, an object said alone when no word was)."""
+            if listed and (listed_left or (last and named_only)):
+                self.note("did not use: " + " ".join((listed_left or named_only)[:8]))
+
+        for k, cl in enumerate(clauses):
             self.prev_op = prev_op
             before = len(self.req.intents)
             if self.literal(cl):
                 prev_op = None
+                list_dropped()
+                listed, listed_left, named_only = [], [], []
                 continue
+            # a list goes on in a clause after ',' or 'and' that starts with another object ('the barrel red', 'the
+            # barrel stand on the floor'); one that names no object takes the list as 'them' ('the crate and the
+            # barrel, make them red'); a new sentence ends it
+            if listed and self.sep_of(k) not in LIST_SEPS:
+                list_dropped()
+                listed, listed_left, named_only = [], [], []
+            only_name = self.bare(cl)                   # (before a verb is carried in front of it)
+            how = plan.pop(k, None)
+            head = self.head_object(cl) if listed else None
+            if head is not None and listed_verb and not _has_verb(cl.low):
+                cl.low = listed_verb + " " + cl.low     # ('scale the crate and the barrel by 2': scale the barrel too)
+                cl.orig = listed_verb + " " + cl.orig
+            elif how is not None and how[0] == "verb":
+                cl.low = how[1] + " " + cl.low          # ('scale the crate by 2 and the barrel by 3': scale the barrel)
+                cl.orig = how[1] + " " + cl.orig
+            elif listed and len(listed) > 1:
+                self.last_list = list(listed)
             self.clause(cl)
             new = self.req.intents[before:]
             if not new and cl.hits == 0 and prev_op in ("rotate", "scale", "fit", "move") and \
@@ -633,15 +1245,67 @@ class _Parser:
                            r"counter[\s-]?clockwise)\b"):
                 self.carry(cl, prev_op)                 # 'rotate 90 on z and 45 on x': the verb carries over
                 new = self.req.intents[before:]
+                for it in new:                          # (the clause's object as clause() read it: never all of them)
+                    if it.target is None and it.op not in NO_TARGET:
+                        it.target = getattr(cl, "target", None) or getattr(cl, "inherit", None)
+            if how is not None and how[0] == "edits" and not new and getattr(cl, "target", None) in self.names_of(
+                    GEOMETRY):
+                cl.assigned = self.copy_to(how[1], cl)  # ('scale the crate by 2 and the barrel': the barrel too)
+                new = self.req.intents[before:]
+            elif how is not None and how[0] == "join" and not new and getattr(cl, "target", None) in self.names_of(
+                    GEOMETRY):
+                how[1].args["names"].append(cl.target)  # ('join the crate and the barrel': those two)
+                cl.joined = how[1]
+                cl.hits += 1
+            nxt = clauses[k + 1] if k + 1 < len(clauses) else None
+            nhead = self.head_object(nxt) if nxt is not None else None
+            mine = [it for it in new if any(it is x for x in getattr(cl, "assigned", []))]
+            if new and nhead is not None and nhead != getattr(cl, "target", None) and len(mine) == len(new) and \
+                    self.sep_of(k + 1) in LIST_SEPS and self.verb_only(cl) and (
+                        self.bare(nxt) or not _has_verb(nxt.low) and self.alone_fits(nxt, new)):
+                self.drop(new)                          # ('rotate the crate and the barrel 45 degrees': a verb alone
+                new = mine = []                         # is no edit yet, the list's end says what; 'hide the crate,
+                #                                         the barrel blue' is two edits: the next one's own is no turn)
+            missing = getattr(cl, "missing", None)
+            if missing is not None:
+                names = self.names_of(GEOMETRY) or [n for n, _, _ in self.objects]
+                self.note(("" if listed else f"left out '{self.restore(cl.full).strip()}': ") + f"no {missing} in the "
+                          f"scene (objects: {', '.join(names[:6])}{' ...' if len(names) > 6 else ''})")
+                if not listed:                          # (the edits it took from the object named before it go)
+                    self.drop(getattr(cl, "assigned", []) + getattr(cl, "defaulted", []))
+                    new = self.req.intents[before:]
+            if listed and new and ((head is not None and head == getattr(cl, "target", None)) or missing is not None):
+                # 'make the crate and the barrel red': each object listed gets the edits of the clause that ends the
+                # list, in the order named (one missing from the scene is only named in a note: 'the ball red')
+                names = list(dict.fromkeys(listed + ([head] if head is not None else [])))
+                self.spread(getattr(cl, "assigned", []), names)
+                self.last_list = names
+                listed, listed_left, named_only = [], [], []
+            elif not new and not getattr(cl, "joined", None) and self.list_item(cl):
+                if not listed:
+                    listed_verb = self.words_before(cl)
+                listed.append(cl.target)
+                listed_left += [w for w in cl.leftover() if w not in listed_left]     # (the verb carried: once)
+                named_only += [cl.target] if only_name and prev_op and self.sep_of(k) not in LIST_SEPS else []
+                continue
+            elif listed:
+                list_dropped()
+                listed, listed_left, named_only = [], [], []
+            if getattr(cl, "also", None) and new:       # ('then rotate them 90 degrees': the crate and the barrel)
+                self.spread(getattr(cl, "assigned", []), cl.also)
+            if nxt is not None and nhead is not None and nhead != getattr(cl, "target", None):
+                self.plan_next(cl, nxt, new, mine, k + 1, plan)
             if new:
                 prev_op = new[-1].op
             left = cl.leftover()
             if left and not new and cl.hits == 0:
                 self.req.unknown.append(self.restore(cl.orig).strip())
             elif left and (new or cl.hits):
-                rest = [w for w in left if not re.fullmatch(r"[\d.,%#-]+", w)]
+                rest = [w for w in left if not re.fullmatch(r"[\d.,%#-]+", w) and
+                        w not in (getattr(cl, "missing", None) or "").split()]
                 if rest:
                     self.note("did not use: " + " ".join(rest[:8]))
+        list_dropped(last=True)
         if self.text is not None and not self.req.has("text") and not self.text_taken:
             self.add("text", None, words=self.text, stage=1)
         self.apply_options()
@@ -746,28 +1410,39 @@ class _Parser:
         return tok
 
     def split(self, s: str) -> List[str]:
+        """The clauses, cut at ; , . and 'and', 'then', 'also', 'plus', '&'. self.seps: what came before each one
+        (None, ';', ',', '.', or the word): a list of objects goes on only after ',', 'and', '&' or 'plus'."""
         out, buf, i = [], [], 0
+        seps, sep = [], None
         low = s.lower()
         n = len(s)
+
+        def cut(word: str) -> None:
+            nonlocal buf, sep
+            out.append("".join(buf))
+            seps.append(sep)
+            buf, sep = [], word
         while i < n:
             ch = s[i]
             if ch in ";\n":
-                out.append("".join(buf)); buf = []; i += 1; continue
+                cut(";"); i += 1; continue
             if ch == ",":
                 prev = s[:i].rstrip()[-1:] if s[:i].rstrip() else ""
                 nxt = s[i + 1:].lstrip()[:1]
                 if not (prev.isdigit() and (nxt.isdigit() or nxt == "-")):
-                    out.append("".join(buf)); buf = []; i += 1; continue
+                    cut(","); i += 1; continue
             if ch == "." and (i + 1 == n or s[i + 1] in " \t") and not (i > 0 and s[i - 1].isdigit()
                                                                           and i + 1 < n and s[i + 1].isdigit()):
-                out.append("".join(buf)); buf = []; i += 1; continue
+                cut("."); i += 1; continue
             m = re.match(r"\s(?:and then|and also|then|also|plus|and|&)\s", low[i:i + 12]) if ch in " \t" else None
             if m:
-                out.append("".join(buf)); buf = []; i += m.end() - 1; continue
+                cut(m.group(0).strip()); i += m.end() - 1; continue
             buf.append(ch)
             i += 1
-        out.append("".join(buf))
-        return [c.strip() for c in out if c.strip()]
+        cut("")
+        kept = [(c.strip(), p) for c, p in zip(out, seps) if c.strip()]
+        self.seps = [p for _, p in kept]
+        return [c for c, _ in kept]
 
     def literal(self, cl: _Clause) -> bool:
         if self.literal_ok is None:
@@ -792,23 +1467,55 @@ class _Parser:
                                             r"scale|colou?r|paint)\b"):
             self.info(cl)
             return
+        e = self.export                                    # (what this clause adds to the export: export_slot)
+        cl.export_mark = (len(e.get("paths") or []), list(e["targets"]), list(e["formats"]))
         self.files_in(cl)
-        if getattr(self, "prev_op", None) in ("move", "rotate") and not cl.has(VERBS):
-            cl.low = ("move " if self.prev_op == "move" else "rotate ") + cl.low
-            cl.orig = ("move " if self.prev_op == "move" else "rotate ") + cl.orig
+        # a clause with no verb after a move or a turn carries it ('rotate it 90 on z, 45 on x', ', in place'); a turn
+        # only into words that turn ('rotate it 180 degrees, red' and ', 2 m tall' are a colour and a size, never more
+        # turns; a bare number left over still carries it in run())
+        if getattr(self, "prev_op", None) in ("move", "rotate") and not _has_verb(cl.low) and not texture_says(cl.low):
+            # (', then 2 m to the left' after a turn: a distance with its way is a move, never a fit to 2 m; ', then
+            # half a turn' after a move: a turn)
+            verb = "rotate" if cl.has(_TURN_ONLY) and not cl.has(_DISTANCE) else \
+                "move" if self.prev_op == "move" or (not cl.has(_OWN_TURN) and cl.has(_DISTANCE)) else \
+                "rotate" if cl.has(_OWN_TURN) else None
+            if verb is not None:
+                cl.low = verb + " " + cl.low
+                cl.orig = verb + " " + cl.orig
+                cl.carried = verb
+        self.place_side(cl)                                # 'on the front of the head': read before its object
+        self.pivot_of(cl)                                  # 'around the centre of the table': the same
+        self.height_of(cl)                                 # '1 m above the floor', '... above the table': the same
         target = self.mention(cl)
         if target is None:
             target = getattr(cl, "file_target", None)      # 'broken.stl' when broken is in the scene already
+        cl.named = target is not None                      # (named here, not 'it': a list item names its object)
         inherit = None
-        if target is not None:
+        unsure = getattr(cl, "unsure", None)               # ('make both red' with three objects: which two?)
+        if unsure is not None:
+            target = None
+        elif target is not None:
             self.last_target = target
             self.last_elements = bool(re.search(ELEMENT_WORDS, cl.orig.lower()))
+            if not getattr(cl, "also", None):
+                self.last_list = []                        # (one object named: a list before it is done)
         elif self.last_target and cl.has(r"\b(?:it|them|they|its|their|these|those)\b"):
             target = self.last_target                      # 'the splats look too big; make them 30% smaller'
             cl.elements = getattr(self, "last_elements", False)
+            pair = getattr(self, "last_list", [])
+            if len(pair) > 1 and target in pair and cl.has(r"\b(?:them|they|their|these|those)\b"):
+                cl.also = list(pair)                       # ('make the crate and the barrel red, then rotate them')
         elif self.last_target:
             inherit = self.last_target                     # 'make the rock red, 2 m tall': still the rock
-        cl.target = target
+            pair = getattr(self, "last_list", [])
+            if len(pair) > 1 and inherit in pair:
+                cl.also = list(pair)                       # ('make the crate and the barrel red, 2 m tall': both)
+        cl.target, cl.inherit = target, inherit
+        beside = getattr(cl, "beside", None)
+        if beside is not None:                             # 'move the lamp to the left of the table': no place read
+            who = target if target in self.names_of(GEOMETRY) else "<obj>"
+            self.note(f"did not use '{beside[0]}': beside {beside[1]}, give a point (move {who} to x,y,z); on its "
+                      f"{beside[2]} face: move {who} --onto {beside[1]} --side {beside[2]}")
         if target is not None and not hasattr(cl, "elements"):
             cl.elements = bool(re.search(ELEMENT_WORDS, cl.orig.lower())) and target in ("points", "splats")
         if self.image:
@@ -825,21 +1532,219 @@ class _Parser:
                                             self.raw.lower()):
             cl.take_all(EVEN_WORDS)                        # 'twice as wide, keep the proportions': read in stretch
             cl.take_all(r"\b(?:but|and|while|keep(?:ing)?)\b")
-        for rule in (self.text_words, self.shape, self.lights, self.light_one, self.camera_moves, self.world,
-                     self.gradient, self.material, self.color, self.decimate, self.points_ops, self.move,
-                     self.mesh_ops, self.rotate, self.size, self.center_ground, self.render, self.info):
+        cl.start = len(self.req.intents)                  # (size_list leaves a shape this clause makes its own size)
+        cl.assigned = []                                   # (the edits that took the clause's object: a list spreads)
+        cl.defaulted = []                                  # (and those left to the run's own object: no name said)
+        for rule in (self.text_words, self.slab_said, self.shape, self.stand_up, self.lights, self.light_one,
+                     self.camera_moves,
+                     self.world,
+                     self.texture_words, self.unrig_words, self.cut_words, self.glow_off_words,
+                     self.gradient, self.material, self.color, self.decimate, self.points_ops, self.lift,
+                     self.move, self.mesh_ops, self.rotate, self.size, self.center_ground, self.render, self.info):
             before = len(self.req.intents)
             rule(cl)
             for it in self.req.intents[before:]:
                 if it.target is None and target is not None and it.op not in NO_TARGET:
                     it.target = target
+                    cl.assigned.append(it)
                 elif it.target is None and inherit is not None and it.op not in NO_TARGET + SCENE_OPS:
                     it.target = inherit
+                    cl.assigned.append(it)
+                elif it.target is None and unsure is not None and it.op not in NO_TARGET + SCENE_OPS:
+                    cl.assigned.append(it)
+                elif it.target is None and it.op not in NO_TARGET + SCENE_OPS:
+                    cl.defaulted.append(it)                # (on 'it' as the run finds it: the focus or the one)
+        if unsure is not None and cl.assigned:             # 'make both red' with three objects: no line, a note
+            self.drop(cl.assigned)
+            cl.assigned = []
+            self.note(_both_note(unsure))
+        said = self.subject_of(cl) if target is None and unsure is None else []
+        if said and (cl.assigned or cl.defaulted) and (inherit is not None or self.after_edits(cl)):
+            # 'make the crate red and the barrel blue' (or 'make it red and the barrel blue', 'make the crate red, then
+            # make the barrel blue') with no barrel: the clause is the barrel's, never the crate's (run() leaves it
+            # out, or gives it to the objects listed before it: 'make the crate and the barrel red'); a word for the
+            # object's own surface or look is still about it ('and the edges smooth'), and so is a part that says
+            # where it goes ('the feet on the ground'), or a noun said for it before ('make the car red, the car
+            # shiny'); with no object named before, a shape word may be it ('make it red and the cube shiny')
+            words, after = said
+            if not any(re.fullmatch(ASPECTS, w) for w in words + [after]) and not (
+                    any(re.fullmatch(PLACE_PARTS, w) for w in words) and
+                    all(it.op in PLACE_OPS for it in cl.assigned + cl.defaulted)) and \
+                    not set(words) & (self.used_nouns | set(re.split(r"[\W_]+", self.base.lower()))) and (
+                        inherit is not None or not set(words) & (set(SHAPE_WORDS) - {"floor"})):
+                cl.missing = " ".join(words)
+        elif inherit is not None and cl.assigned and not _has_verb(cl.full) and all(
+                it.op == getattr(self, "prev_op", None) for it in cl.assigned):
+            # 'make the crate red and barrel blue' with no barrel: a word no rule read, where the object was before
+            w = re.match(r"\s*([a-z][a-z-]{2,})\b", cl.full)
+            if w and cl.low[w.start(1):w.end(1)] == w.group(1) and cl.leftover() == [w.group(1)] and not (
+                    w.group(1) in FILLER or w.group(1) in _NOT_NOUNS or w.group(1).endswith(("ly", "er", "est")) or
+                    re.fullmatch(ASPECTS + "|" + PLACE_PARTS, w.group(1)) or w.group(1) in SHAPE_WORDS):
+                cl.missing = w.group(1)
+        self.prev_absent = self.absent_noun(cl) if target is None and inherit is None and unsure is None else None
+        if said and getattr(cl, "missing", None) is None:
+            self.used_nouns.update(said[0])                # ('make the car red, the car shiny': one car)
+
+    def subject_of(self, cl: _Clause) -> Optional[Tuple[List[str], str]]:
+        """The noun a clause starts with ('the barrel blue', 'make the barrel blue', 'please paint the arms blue' ->
+        ['barrel'] ...): up to three words after its 'the' that no rule read (or 'floor' and 'ground', which put it on
+        the floor only after on/to), and the word after them; None when it starts otherwise ('make it look like the
+        barrel', 'put it on the floor')."""
+        off = max(0, len(cl.low) - len(cl.full))           # (a verb carried in front of it)
+        m = re.match(r"\s*((?:[a-z']+\s+){0,3}?)(?:the|this|that|my|our|your)\s+", cl.full)
+        if m is None or not all(re.fullmatch(LIST_VERBS, w) or w in _LEAD_WORDS for w in m.group(1).split()):
+            return None
+        said: List[str] = []                               # (the words after it no rule took: 'the upper half blue')
+        after = ""                                         # (and the word after those: 'the stone texture removed')
+        for t in re.finditer(r"\S+", cl.full[m.end():]):
+            a, b = m.end() + t.start(), m.end() + t.end()
+            w = t.group(0)
+            taken = cl.low[off + a:off + b] != cl.full[a:b]
+            if not said and taken and w in ("floor", "ground"):
+                said.append(w)                             # ('and the floor grey': the floor's, never a ground)
+                continue
+            if len(said) == 3 or not re.fullmatch(r"[a-z][\w-]*", w) or w in FILLER or taken:
+                after = w
+                break
+            said.append(w)
+        return (said, after) if said else None
+
+    def after_edits(self, cl: _Clause) -> bool:
+        """An earlier clause of this request edited an object ('make it red'; never only the background, the lights
+        or the camera: 'the background navy, the car blue' is the car's first word), and none makes or brings in an
+        object (one named here may be what it makes: 'add a cube and make the box red', 'open car.glb, the car red')."""
+        prior = self.req.intents[:getattr(cl, "start", 0)]
+        return any(i.op not in NO_TARGET + SCENE_OPS for i in prior) and not self.image and not any(
+            i.op in ("add", "text", "open", "import", "photo", "duplicate", "raw", "separate") for i in prior)
+
+    def drop(self, its: Sequence[Intent]) -> None:
+        """Take these intents out of the request (by identity: two alike stay apart)."""
+        ids = {id(i) for i in its}
+        self.req.intents[:] = [i for i in self.req.intents if id(i) not in ids]
+
+    def sep_of(self, k: int) -> Optional[str]:
+        """What came before clause k (split: None, ';', ',', '.' or the word)."""
+        seps = getattr(self, "seps", [])
+        return seps[k] if 0 <= k < len(seps) else None
+
+    def head_object(self, cl: _Clause) -> Optional[str]:
+        """The object a clause starts with and the only one it names ('the barrel red', 'barrel blue' -> barrel), or
+        None ('the box red like the ball' names two: no list goes on in it)."""
+        names = [n for n, _, _ in self.objects if len(n) > 1 and n.lower() not in FILLER]
+        said = [n for n in names if any(re.search(r"(?<![\w-])%s(?![\w'-])" % re.escape(f), cl.low)
+                                        for f in {n.lower(), n.lower().replace("_", " ")})]
+        for n in sorted(said, key=len, reverse=True):
+            for form in {n.lower(), n.lower().replace("_", " ")}:
+                if re.match(r"\s*(?:(?:the|my|our|this|that)\s+)?%s(?![\w'-])" % re.escape(form), cl.low):
+                    return n if all(m == n or m.lower() in n.lower() for m in said) else None
+        return None
+
+    def list_item(self, cl: _Clause) -> bool:
+        """The clause names one object and asks nothing yet: 'make the crate', 'scale the crate', 'the barrel' (a list
+        cut at 'and' or a comma: what to do comes in a later clause)."""
+        return getattr(cl, "target", None) in {n for n, _, _ in self.objects} and getattr(cl, "named", False) and \
+            getattr(cl, "unsure", None) is None and not getattr(cl, "also", None) and \
+            all(re.fullmatch(LIST_VERBS, w) for w in cl.leftover())
+
+    def verb_only(self, cl: _Clause) -> bool:
+        """The clause is a verb and the object it names, nothing more ('rotate the crate', 'smooth the crate'; never
+        with an amount of its own: 'scale the crate by 2')."""
+        t = getattr(cl, "target", None)
+        if t not in {n for n, _, _ in self.objects}:
+            return False
+        low = cl.orig.lower()
+        for form in (t.lower(), t.lower().replace("_", " ")):
+            low = re.sub(r"(?<![\w-])%s(?![\w'-])" % re.escape(form), " ", low)
+        if re.search(r"\d", re.sub(_PH, " ", low)):
+            return False
+        rest = [w for w in re.findall(r"[a-z][\w'-]*", low) if w not in FILLER]
+        return bool(rest) and all(re.fullmatch(LIST_VERBS, w) for w in rest)
+
+    def bare(self, cl: _Clause) -> bool:
+        """The clause, not run yet, is an object's name and nothing more ('the barrel', 'and the barrel too')."""
+        t = self.head_object(cl)
+        if t is None:
+            return False
+        low = cl.low
+        for form in (t.lower(), t.lower().replace("_", " ")):
+            low = re.sub(r"(?<![\w-])%s(?![\w'-])" % re.escape(form), " ", low)
+        return all(w in ("the", "my", "our", "this", "that", "too", "also", "as", "well", "please")
+                   for w in re.findall(r"[^\s!?.,;:]+", low))
+
+    def alone_fits(self, nxt: _Clause, new: Sequence[Intent]) -> bool:
+        """The clause after one that made new, read on its own (a trial on a copy of the parser: nothing here
+        changes), makes no edit, or only edits of the same kind: 'the barrel 45 degrees' after a turn is the turn's
+        angle; 'the barrel blue' is an edit of its own."""
+        trial = copy.deepcopy(self, {id(self.literal_ok): self.literal_ok, id(self.objects): self.objects})
+        trial.prev_op = new[-1].op if new else None
+        n = len(trial.req.intents)
+        trial.clause(_Clause(nxt.orig, nxt.index))
+        return {i.op for i in trial.req.intents[n:]} <= {i.op for i in new}
+
+    def plan_next(self, cl: _Clause, nxt: _Clause, new: Sequence[Intent], mine: Sequence[Intent], k: int,
+                  plan: Dict[int, Tuple[str, Any]]) -> None:
+        """What clause k, which starts with another object (nxt), takes from cl when cl made an edit: 'and the barrel'
+        (or '; the barrel too') its edits; 'and the barrel by 3' its verb, when the words alone make no other edit
+        ('scale the crate by 2 and the barrel by 3'); a join's list the object ('join the crate and the barrel')."""
+        joins = [i for i in new if i.op == "join" and "names" in i.args] + (
+            [cl.joined] if getattr(cl, "joined", None) is not None else [])
+        too = re.search(r"\b(?:too|also|as well)\b", nxt.low) is not None
+        if self.sep_of(k) not in LIST_SEPS + ("and also", "also", "then", "and then") and not too:
+            return                                     # (a new sentence: 'make it red. The barrel.' is no 'too')
+        if joins and self.bare(nxt):
+            plan[k] = ("join", joins[-1])
+        elif not mine or len(mine) != len(new) or getattr(cl, "target", None) not in self.names_of(GEOMETRY):
+            return
+        elif self.bare(nxt):
+            plan[k] = ("edits", list(mine))
+        elif not too and not _has_verb(nxt.low):
+            verb = self.words_before(cl)
+            if _has_verb(verb) and self.alone_fits(nxt, new):
+                plan[k] = ("verb", verb)
+
+    def copy_to(self, its: Sequence[Intent], cl: _Clause) -> List[Intent]:
+        """A copy of each edit for the object cl names ('make the crate red and the barrel': the barrel red too)."""
+        out = []
+        for it in its:
+            if it.op in NO_TARGET + SCENE_OPS + ("delete",):
+                continue
+            self.order += 1
+            out.append(Intent(op=it.op, args=copy.deepcopy(it.args), target=cl.target, clause=cl.orig,
+                              stage=it.stage, order=self.order))
+            self.req.intents.append(out[-1])
+        cl.hits += len(out)
+        cl.take_all(r"\b(?:too|also|as well)\b")
+        return out
+
+    def words_before(self, cl: _Clause) -> str:
+        """The words before the object a list item names ('please paint the crate' -> 'please paint'), as said."""
+        low = cl.orig.lower()
+        for form in (cl.target.lower(), cl.target.lower().replace("_", " ")):
+            m = re.search(r"(?<![\w-])%s(?![\w'-])" % re.escape(form), low)
+            if m:
+                return re.sub(r"\b(?:the|my|our|this|that|both)\s*$", "", low[:m.start()]).strip()
+        return ""
+
+    def spread(self, its: Sequence[Intent], names: Sequence[str]) -> None:
+        """Each object in names gets the edits its (made for one of them by a clause), in the order named: a copy
+        for each other one, before or after it in the run."""
+        for it in its:
+            k = next((i for i, x in enumerate(self.req.intents) if x is it), None)
+            if k is None:
+                continue
+            p = names.index(it.target) if it.target in names else len(names)
+            copies = []
+            for j, n in enumerate(names):
+                if j != p and n != it.target:
+                    copies.append((j, Intent(op=it.op, args=copy.deepcopy(it.args), target=n, clause=it.clause,
+                                             stage=it.stage, order=it.order + (j - p) / (len(names) + 1))))
+            self.req.intents[k:k + 1] = [c for j, c in copies if j < p] + [it] + [c for j, c in copies if j > p]
 
     def carry(self, cl: _Clause, op: str) -> None:
         """'rotate 90 on z and 45 on x': a clause without a verb keeps the previous one."""
         if op == "rotate":
             cl.low = "rotate " + cl.low
+            cl.carried = "rotate"
             self.rotate(cl)
         elif op in ("scale", "fit"):
             self.size(cl)
@@ -914,10 +1819,36 @@ class _Parser:
                     cl.take(m)
                     cl.take(cl.find(r"\bthe\s+(?=\s*$)"))
                     return n
-        m = cl.find(r"\b(everything|all of (?:it|them)|all (?:the )?objects|every object|both of them|both|"
-                    r"the whole (?:scene|thing)|(?<!is )(?<!are )(?<!it's )(?<!was )all)\b")
+        m = next((x for x in cl.finditer(r"\b(everything|all of (?:it|them)|all (?:the )?objects|every object|both of "
+                                         r"them|both|the whole (?:scene|thing)|(?<!is )(?<!are )(?<!it's )(?<!was )"
+                                         r"(?<!at )all)\b")
+                  if not (x.group(1) == "both" and re.match(r"\s+(?:(?:the\s+)?[xyz](?:[\s-]?ax[ie]s)?\b|of\s+(?:its|"
+                                                            r"his|her|their)\b)", cl.low[x.end():]))), None)
+        # (not 'both' about axes or its own parts: 'on both x and y', 'both of its sides')
+        tex = re.match(r"\s+(of\s+)?(?:(?:the|its|their|his|her|my|your|our)\s+)?(?:[a-z][\w'-]*\s+)?" + _TEX + r"\b",
+                       cl.low[m.end():]) if m and m.group(1) in ("all", "both") else None
+        if tex and (tex.group(1) or re.search(r"\b(?:with|and|plus|keep(?:s|ing)?|preserv\w*|retain\w*|maintain\w*)"
+                                              r"\s+$", cl.low[:m.start()])):
+            m = None                               # ('keep it 2 m tall with all of its textures': the keep's words)
         if m and not cl.has(r"\ball (?:three|kinds|types|holes|the holes|sides|angles|four sides)\b"):
             cl.take(m)
+            nxt = re.match(r"\s+([a-z]+)", cl.low[m.end():])
+            ones = re.match(r"\s+(?:of\s+the\s+)?" + _BOTH_NOUNS + r"\b", cl.low[m.end():]) \
+                if m.group(1) == "both" else None
+            if ones:                                   # ('delete both objects', 'remove both models': the two)
+                cl.take(_Span(m.end(), m.end() + ones.end(), ones.group(0)))
+            if m.group(1).startswith("both") and (ones or not (nxt and nxt.group(1).endswith("s") and nxt.group(1)
+                                                               not in FILLER)):  # ('fill both holes': all, as before)
+                # 'make both red', 'remove both of them': the two a list named last, or the scene's two objects; with
+                # three or more 'both' names none for sure (no line: clause() and delete_words say which there are)
+                pair = getattr(self, "last_list", [])
+                geo = self.names_of(GEOMETRY)
+                if len(pair) == 2:
+                    cl.also = list(pair)
+                    return pair[-1]
+                if len(geo) > 2:
+                    cl.unsure = geo
+                    return None
             return "all"
         if self.image:
             return None
@@ -1093,6 +2024,95 @@ class _Parser:
         if m and (hit or e["asked"]):
             e["with_scene"] = True                     # 'export it for blender with the lights'
             cl.take(m)
+            for said in re.finditer(r"\b(?:with|including|include|keep(?:ing)?|plus)\s+(?:the\s+|its\s+|my\s+|all\s+"
+                                    r"(?:the\s+)?)?(lights?|lighting|cameras?)(?:\s+(?:and|&|plus)\s+(?:the\s+|its\s+|"
+                                    r"my\s+|all\s+(?:the\s+)?)?(lights?|lighting|cameras?))?\b", self.raw.lower()):
+                e.setdefault("with_kinds", set()).update("camera" if w.startswith("camera") else "light"
+                                                         for w in said.groups() if w)   # (what a named export adds)
+        self.export_slot(cl, hit)
+
+    def export_slot(self, cl: _Clause, hit: bool) -> None:
+        """What this clause adds to the export (export_mark: the paths, targets and formats it added) and the objects
+        it names for it (export_names), kept per clause so each export line writes its own objects (add_exports)."""
+        e = self.export
+        mark = getattr(cl, "export_mark", None)
+        if mark is None:
+            return
+        paths = list(range(mark[0], len(e.get("paths") or [])))
+        targets = [t for t in e["targets"] if t not in mark[1]]
+        formats = [f for f in e["formats"] if f not in mark[2]]
+        if hit or paths or targets or formats:
+            names, every = self.export_names(cl, bool(paths or targets or formats))
+        elif e.get("slot_at") == cl.index - 1:          # ('export the crate, the key light and the camera': the
+            names, every = self.export_names(cl, False, alone=True)       # list goes on in a clause of its own)
+            if not names and not every:
+                return
+        else:
+            return
+        if names:                                       # (used: never 'did not use: only', or 'crate' when the
+            cl.take_all(r"\b(?:only|just)\b")           # clause's object was read as the camera it names too)
+            for n in names:
+                cl.take_all(r"(?<![\w-])" + re.escape(n.lower()).replace("_", "[_ ]") +
+                            r"(?:\s+(?:model|mesh|object|part|prop|light|lamp|camera))?(?![\w-])")
+        e.setdefault("slots", []).append({"paths": paths, "targets": targets, "formats": formats, "names": names,
+                                          "all": every})
+        e["slot_at"] = cl.index
+
+    # ('export it', 'export everything', 'export all of it', 'save the whole scene': every object, as export all)
+    _EXPORT_ALL = (r"(?:it|them|this|that|these|those|everything|all(?:\s+of\s+(?:it|them))?|every\s+(?:object|part|"
+                   r"thing)|the\s+(?:whole\s+|entire\s+|full\s+)?(?:scene|model|lot|thing|project|set))\b")
+
+    def export_names(self, cl: _Clause, element: bool, alone: bool = False) -> Tuple[List[str], bool]:
+        """The objects a clause's export names right after its verb (export, output, write, save), one or a list, before
+        its file, its target or the clause's end ('export the crate', 'save the barrel as barrel.obj', 'export crate
+        and barrel as props.glb' in two clauses; a light or a camera by its name or as 'the lights', 'the camera':
+        'export the crate with the camera'); with no verb, at the clause's start when it adds a file, a target or a
+        format (element: 'the barrel for blender'), or as the whole clause (alone: 'the camera' after an export's
+        list). Never what a send, a download or 'save the barrel's color' says. -> (the names, every: it says every
+        object: 'export it', 'everything as all.glb')."""
+        def alt(names: Sequence[str]) -> str:
+            return "|".join(re.escape(n.lower()).replace("_", "[_ ]") for n in sorted(names, key=len, reverse=True))
+        geo = [n for n, k, _ in self.objects if k in GEOMETRY and len(n) > 1 and n.lower() not in FILLER]
+        rig = [n for n, k, _ in self.objects if k in ("light", "camera") and len(n) > 1 and n.lower() not in FILLER]
+        kinds = ([r"(?P<g>" + alt(geo) + r")(?:\s+(?:model|mesh|object|part|prop))?"] if geo else []) + \
+            ([r"(?P<r>" + alt(rig) + r")(?:\s+(?:light|lamp|camera))?"] if rig else []) + \
+            [r"(?P<k>cameras?|lights?|lighting|lamps?)"]
+        one = r"(?:(?:the|my|this|that|our|its)\s+)?(?:" + "|".join(kinds) + r")(?![\w-]|\.\w|'\s*s\b)"
+        plain = re.sub(r"\(\?P<\w+>", "(?:", one)       # (crate.glb is a file; the barrel's colour no part)
+        many = plain + r"(?:\s*(?:,\s*(?:and\s+)?|\band\b|&|\bplus\b|\bwith\b|\bincluding\b|\balong\s+with\b)\s*" + \
+            plain + r")*"
+        end = r"(?:\s+only)?(?=\s*(?:$|[,;.!?]|\b(?:as|for|to|in|into|with|using|then|and|please)\b|" + \
+            re.escape(PH_OPEN) + r"))"
+        said = r"(?:(?P<all>" + self._EXPORT_ALL + r")|(?:(?:only|just)\s+)?(?P<names>" + many + r")" + end + r")"
+        text = cl.orig.lower()
+        lead = r"\s*(?:(?:and|plus|also|with|then|please|now)\s+)*"
+        verb = r"\b(?:export|output|write|save)(?:\s+out)?\s+"
+        if alone:
+            m = re.fullmatch(lead + r"(?P<all>(?!))?(?P<names>" + many + r")\s*[.!?]?\s*", text)
+        else:
+            m = re.search(verb + said, text)
+            if m is None and element:
+                m = re.match(lead + said, text)
+        if m is None:
+            # a thing the scene has no part for ('export the box and the crate' with the box still to be added, 'the
+            # red crate'): every object, as before, never the parts named beside it alone ("save the barrel's color"
+            # names no thing to export: no word with 's)
+            thing = r"(?:the|my|this|that|our|its|a|an|some)\s+[a-z][\w-]*\b(?!')"
+            said_thing = re.fullmatch(lead + thing + r"(?:\s+[a-z][\w-]*)?\s*[.!?]?\s*", text) if alone else \
+                re.search(verb + thing, text) or (re.match(lead + thing, text) if element else None)
+            return [], bool(said_thing)
+        if m.group("all"):
+            return [], True
+        by = {n.lower().replace("_", " "): n for n in geo + rig}
+        names: List[str] = []
+        for x in re.finditer(one, m.group("names")):
+            got = x.groupdict()
+            if got.get("g") or got.get("r"):
+                names.append(by[(got.get("g") or got.get("r")).replace("_", " ")])
+            else:                                        # ('the camera', 'the lights': each one the scene has)
+                kind = "camera" if got["k"].startswith("camera") else "light"
+                names += [n for n, k, _ in self.objects if k == kind]
+        return list(dict.fromkeys(names)), False
 
     def text_words(self, cl: _Clause) -> None:
         m = cl.find(PH_OPEN + r"t(\d+)" + PH_CLOSE)
@@ -1148,6 +2168,13 @@ class _Parser:
     def shape(self, cl: _Clause) -> None:
         pat = r"\b(" + "|".join(sorted((re.escape(k) for k in SHAPE_WORDS), key=len, reverse=True)) + r")e?s?\b"
         m = cl.find(pat)
+        place = getattr(cl, "place", None)
+        part = None
+        if not m and place is not None:                # 'a nose sticking out of the front of the head': a cone
+            m = cl.find(r"\b(" + "|".join(PART_SHAPES) + r")s?\b")    # ('two horns on top of the head': a horn)
+            if not m or m.group(1) in {n.lower() for n, _, _ in self.objects}:
+                return                                 # (a nose that is there already: the move rule's)
+            part = m.group(1)
         if not m:
             return
         word = m.group(1)
@@ -1159,26 +2186,166 @@ class _Parser:
             return
         if not re.search(r"\b(?:add|make|create|put|place|build|give|new|another|an?|one|\d+)\b", before):
             return
-        shape = SHAPE_WORDS[word]
+        shape = PART_SHAPES[part] if part else SHAPE_WORDS[word]
         cl.take(m)
         cl.take_all(r"\b(?:add|create|build|place|another|new|second|third|one more)\b")
         args: Dict[str, Any] = {"shape": shape}
+        if part:
+            args["name"] = part
         m = cl.find(r"\b(?:called|named|name it|with the name)\s+[\"']?([A-Za-z][\w.-]{0,47})[\"']?")
         if m and m.group(1).lower() not in FILLER:     # 'a cube called box': add cube box
             args["name"] = m.group(1)
             cl.take(m)
+        elif place is not None and not part:           # 'an orange cone for a nose ...': the cone is the nose
+            m = cl.find(r"\b(?:for|as)\s+(?:an?|the|its)\s+(" + "|".join(PART_SHAPES) + r")\b")
+            if m and m.group(1) not in {n.lower() for n, _, _ in self.objects}:
+                args["name"] = m.group(1)
+                cl.take(m)
+        if place is not None:                          # --onto the object, on that side, pointing out of it
+            args["onto"], args["side"] = place
+            cl.place = None
+            cl.take_all(PLACE_WORDS + r"|\b(?:sticking|poking|coming|jutting)\s+out\b")
         c = self.colour_in(cl)
         if c:
             args["color"] = c
+        m = cl.find(SIZE_LIST) if shape != "grid" else None          # ('a cube 2 by 1 by 0.5 m': --size 2,1,0.5)
+        if m and not re.search(r"\b(?:at|to)\s*\(?\s*$", cl.low[:m.start()]):
+            sizes, seps, units = _list_sizes(m)
+            if units or any(s != "," for s in seps):
+                args["size"] = tuple(sizes)
+                cl.take(m)
         m = cl.find(r"(" + NUM + r")\s*" + _UNIT_RE + r"\s*(?:wide|across|big|tall|high|long|in size|diameter)?\b")
-        if m:
+        if m and "size" not in args:
             args["size"] = _length(m.group(1), m.group(2))
             cl.take(m)
         m = cl.find(r"\bat\s+(" + _SNUM + r")\s*,\s*(" + _SNUM + r")\s*,\s*(" + _SNUM + r")")
-        if m:
+        if m and "onto" not in args:
             args["at"] = tuple(num(m.group(i)) for i in (1, 2, 3))
             cl.take(m)
+        if shape in STAND_UP_SHAPES and (cl.has(UPRIGHT_WORDS) or cl.has(HOLE_FACING)):
+            args["upright"] = True                     # 'a torus standing upright with its hole facing the front'
+            cl.take_all(UPRIGHT_WORDS + "|" + HOLE_FACING)
         self.add("add", cl, **args)
+
+    def stand_up(self, cl: _Clause) -> None:
+        """'a gold torus 0.3 m across, standing upright with its hole facing the front': the words after the torus
+        stand the new one up (add --upright), never a turn after it; 'make the ring stand up with its hole facing the
+        front' on a ring that is there turns its hole to the front (face <obj> z when it lies flat)."""
+        upright, hole = cl.find(UPRIGHT_WORDS), cl.find(HOLE_FACING)
+        if upright is None and hole is None:
+            return
+        last = self.req.intents[-1] if self.req.intents else None
+        if getattr(cl, "target", None) is None and last is not None and last.op == "add" and \
+                last.args.get("shape") in STAND_UP_SHAPES and self.about_the_shape(cl):
+            last.args["upright"] = True
+            cl.take_all(UPRIGHT_WORDS + "|" + HOLE_FACING)
+            cl.take_all(r"\b(?:and|it|them|make|with|so|that|turn(?:ed)?|rotate[ds]?|set|put|place[ds]?|flip(?:ped)?|"
+                        r"have|get|stand(?:s|ing)?|stood|be|is|should|now)\b")
+            return
+        if hole is not None and not (last is not None and last.op == "add" and getattr(cl, "target", None) is None):
+            cl.take_all(UPRIGHT_WORDS + "|" + HOLE_FACING)        # (a ring that is there: its hole to the front)
+            cl.take_all(r"\b(?:make|turn|rotate|set|put|get|stand|so|that|the)\b")
+            self.add("face", cl, axis="auto", hole=True)
+
+    def about_the_shape(self, cl: _Clause) -> bool:
+        """Is a clause with an upright word about the shape the clause before it made ('add a torus, make it stand
+        upright', 'standing on its edge in gold')? Not when it names something else: 'a light shining vertically down
+        on it', 'a sun pointing vertically down', 'a vertical pole', 'a camera looking at it vertically' (the words
+        are those rules')."""
+        rest = re.sub(UPRIGHT_WORDS + "|" + HOLE_FACING, " ", cl.low)
+        for _, sp in reversed(_colours_in(rest, {n.lower() for n, _, _ in self.objects})):
+            rest = rest[:sp.start()] + " " * (sp.end() - sp.start()) + rest[sp.end():]
+        ok = FILLER | set(MATERIAL_WORDS) | set(UNITS) | {
+            "turn", "turned", "rotate", "rotated", "set", "put", "place", "placed", "flip", "flipped", "have", "stand",
+            "stands", "standing", "stood", "up", "on", "edge", "edges", "hole", "holes", "be", "tall", "wide", "high",
+            "across", "big", "size", "diameter", "around", "round", "about", "too", "instead", "please",
+            # (where it stands: 'standing upright on the floor with its hole facing the front (-Y)')
+            "floor", "ground", "middle", "centre", "center", "origin", "x", "y", "z", "front", "back", "left", "right",
+            "facing", "faces", "forward", "forwards", "towards", "toward"}
+        return not [w for w in re.findall(r"[a-z]+", rest) if w not in ok]
+
+    def place_side(self, cl: _Clause) -> None:
+        """Where a part goes on another object: 'put a cone on the front of the head', 'a nose sticking out of the
+        front of the head', 'put the nose on top of the head' -> cl.place = (that object, side), for the shape rule
+        (add ... --onto --side) or the move rule (move ... --onto --side). Only with a placing word (put, stick,
+        attach, add, move ...) and something to place (a shape, a part like a nose, another object, or it); the
+        words are taken here, so the object they name is the place, not the clause's object, and 'on the front of'
+        is no pose. 'to the left of the table' (beside it) and 'from the top of the table' (where it comes from) are
+        no place: with another object named they are taken too (cl.beside: clause() notes what to type)."""
+        names = sorted({n for n, k, _ in self.objects if k in GEOMETRY and len(n) > 1}, key=len, reverse=True)
+        if not names or not cl.has(PLACE_WORDS):
+            return
+        forms = {f: n for n in names for f in (n.lower(), n.lower().replace("_", " "))}
+        alt = "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True))
+        # 'the top sphere': the object called top, the shape word only says what it is (no new sphere)
+        noun = r"(?:\s+(?:" + _SHAPE_ALT + r"|one|part|piece|object|model|mesh|shape)(?:e?s)?)?(?![\w-])"
+        of = r"(?:\s+(?:side|face|end))?\s+of\s+(?:the\s+|its\s+|this\s+|that\s+)?"
+
+        def side_of(lead: str):
+            return cl.find(lead + r"\s+(?:the\s+|its\s+)?(?P<side>" + "|".join(SIDES) + r")" + of + r"(?P<obj>" + alt +
+                           r")" + noun)
+        # on that side ('on the front of the head'), sticking out of it ('a nose sticking out of the front of the
+        # head'), on top ('on top of', 'to the top of'), hung from it ('hang a lamp from the bottom of the shelf'), or
+        # 'to the front of' for a part (a nose) or with an attaching word (attach, stick, glue). 'to/at the left of the
+        # table' is beside it (no place this reads: the move command says where), 'from the top of the table' where
+        # it comes from
+        top = cl.find(r"\b(?:on\s*top|(?:on|onto|on to|to|at)\s+the\s+top)\s+of\s+(?:the\s+|its\s+)?(?P<obj>" + alt +
+                      r")" + noun)
+        if top is None:                                # 'move the nose onto the head': on top of it; "onto the head's
+            sides = "|".join(SIDES)                    # front", 'onto the head at the front': on that side
+            top = cl.find(r"\b(?:onto|on to)\s+(?:the\s+|its\s+)?(?P<obj>" + alt + r")" + noun + r"(?:'s\s+(?P<side>" +
+                          sides + r")(?:\s+(?:side|face|end))?\b|\s*,?\s+(?:at|on|to)\s+(?:the\s+|its\s+)?(?P<side2>" +
+                          sides + r")(?:\s+(?:side|face|end))?\b)?")
+            if top is None:                            # ("put the nose on the head's left side")
+                top = cl.find(r"\b(?:on|upon)\s+(?:the\s+)?(?P<obj>" + alt + r")'s\s+(?P<side>" + sides +
+                              r")(?:\s+(?:side|face|end))?\b")
+        on = side_of(r"\b(?:on|onto|on to)")
+        out = side_of(r"\b(?:stick(?:s|ing)?|stuck|pok(?:e|es|ed|ing)|com(?:e|es|ing)|jut(?:s|ting)?|protrud(?:e|es|"
+                      r"ing))\s+out\s+(?:of|from)")
+        to = side_of(r"\b(?:to|at)")
+        src = side_of(r"\b(?:away\s+)?(?:from|off(?:\s+of)?)")
+        parts = r"\b(?:" + "|".join(PART_SHAPES) + r")s?\b"
+
+        def rest_of(x) -> str:
+            return cl.low[:x.start()] + " " + cl.low[x.end():]
+
+        def others_in(x) -> List[str]:
+            obj = forms[x.group("obj")]
+            return [f for f, n in forms.items() if n != obj and re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(f),
+                                                                           rest_of(x))]
+        m = top or on or out
+        if m is None and src is not None and src.group(0).startswith("from") and re.search(
+                r"\b(?:hang(?:s|ing)?|hung|dangl(?:e|es|ing)|suspend(?:s|ed|ing)?)\b", cl.low[:src.start()]):
+            m = src                                    # 'hang a sphere from the bottom of the table'
+        if m is None and to is not None and (re.search(
+                r"\b(?:attach(?:es|ed|ing)?|stick(?:s|ing)?|stuck|glue[sd]?|gluing|pin(?:s|ned)?|mount(?:s|ed|ing)?|"
+                r"fasten(?:s|ed|ing)?|weld(?:s|ed|ing)?|bolt(?:s|ed|ing)?|tape[sd]?)\b", cl.low[:to.start()]) or
+                re.search(parts, rest_of(to))):
+            m = to                                     # 'add a nose to the front of the head', 'glue it to the back'
+        # no place (beside it, where it comes from): with another object named those words go, so the clause is about
+        # that one: 'move the lamp from the top of the table to the floor' grounds the lamp, off the table (came_from),
+        # and for 'to the left of the table' clause() notes what to type (beside)
+        for x in (src, to):
+            if x is not None and x is not m and others_in(x) and (m is None or x.end() <= m.start() or
+                                                                   x.start() >= m.end()):
+                cl.take(x)
+                if x is to:
+                    cl.beside = (" ".join(x.group(0).split()), forms[x.group("obj")], SIDES[x.group("side")])
+                else:
+                    cl.came_from = forms[x.group("obj")]
+        if m is None:
+            return
+        obj = forms[m.group("obj")]
+        rest = rest_of(m)
+        others = others_in(m)
+        shapes = r"\b(?:" + _SHAPE_ALT + "|" + "|".join(PART_SHAPES) + r")e?s?\b"
+        kind = re.search(r"\bthe (?:text|letters|lettering|title|logo|word)\b", rest) and \
+            any(t and n != obj for n, _, t in self.objects)
+        if not (others or kind or re.search(shapes, rest) or re.search(r"\b(?:it|them)\b", rest)):
+            return                                     # ('put a red material on the front of the box': no part)
+        side = m.groupdict().get("side") or m.groupdict().get("side2")
+        cl.place = (obj, SIDES[side] if side else "top")
+        cl.take(m)
 
     def lights(self, cl: _Clause) -> None:
         rigs = "|".join(LIGHT_RIGS + tuple(MOOD_RIGS))
@@ -1219,22 +2386,7 @@ class _Parser:
 
     def light_one(self, cl: _Clause) -> None:
         """One light: 'add a red spotlight shining down on the logo' -> light spot --color red --aim logo."""
-        found = None
-        for m in cl.finditer(r"\b(?:(two|three|four|[234])\s+)?" + LIGHT_NOUNS + r"\b"):
-            word = m.group(2)
-            nxt = re.match(r"[ \t-]+([a-z]+)", cl.low[m.end():])
-            if word == "light" and nxt and ("light" + nxt.group(1)) in COLOR_WORDS:
-                continue                                    # 'light blue' is a colour
-            kind_said = word not in ("light", "lights")
-            before = cl.low[:m.start()]
-            if not kind_said and not m.group(1) and not re.search(
-                    r"\b(?:add|put|place|create|set up|with|plus|new|another|an?|one|single|some|extra|more)\s+"
-                    r"(?:[\w#-]+\s+){0,2}$", before):
-                continue                                    # 'make it light' is no lamp
-            if re.search(r"\bthe\s+(?:\w+\s+)?$", before) and not re.search(r"\b(?:add|put|place|create)\b", before):
-                continue                                    # 'make the lights red': lights that are there
-            found = m
-            break
+        found = self.light_word(cl)
         if found is None:
             return
         word = found.group(2)
@@ -1243,6 +2395,38 @@ class _Parser:
         key = re.sub(r"[\s-]+", "", word)
         kind, name = LIGHT_KIND.get(key.rstrip("s") if key.rstrip("s") in LIGHT_KIND else key, ("point", None))
         cl.take(found)
+        self.light_args(cl, kind, name, n)
+
+    @staticmethod
+    def light_word(cl: _Clause):
+        """The words for one new light as light_one reads them ('a lamp', 'two spotlights', 'a soft box'), as a match
+        (group 1 the count, group 2 the light's word), or None: never 'light blue' or 'a light wood finish' (a
+        colour), 'make it light' (no lamp) or 'make the lights red' (lights that are there)."""
+        for m in cl.finditer(r"\b(?:(two|three|four|[234])\s+)?" + LIGHT_NOUNS + r"\b"):
+            word = m.group(2)
+            nxt = re.match(r"[ \t-]+([a-z]+)", cl.low[m.end():])
+            before = cl.low[:m.start()]
+            if word == "light" and nxt and (("light" + nxt.group(1)) in COLOR_WORDS or nxt.group(1) in SHADE_NOUNS):
+                continue                                    # 'light blue', 'a light wood finish', 'a light shade of'
+            col = next((s for _, s in _colours_in(cl.low[m.end():]) if not cl.low[m.end():m.end() + s.start()].strip(
+                " \t-")), None) if word == "light" and nxt else None
+            if col is not None:                             # 'light' and a colour ('a light red ...'): a lamp only
+                then = re.match(r"[ \t-]+([a-z]+)", cl.low[m.end() + col.end():])     # after add, put or place
+                if (then and (then.group(1) in SHADE_NOUNS or re.fullmatch(LIGHT_NOUNS, then.group(1)))) or \
+                        not re.search(r"\b(?:add|put|place|create|set up|hang|mount)\b", before):
+                    continue                                # ('give it a light red colour', 'make it a light red')
+            kind_said = word not in ("light", "lights")
+            if not kind_said and not m.group(1) and not re.search(
+                    r"\b(?:add|put|place|create|set up|with|plus|new|another|an?|one|single|some|extra|more)\s+"
+                    r"(?:[\w#-]+\s+){0,2}$", before):
+                continue                                    # 'make it light' is no lamp
+            if re.search(r"\bthe\s+(?:\w+\s+)?$", before) and not re.search(r"\b(?:add|put|place|create)\b", before):
+                continue                                    # 'make the lights red': lights that are there
+            return m
+        return None
+
+    def light_args(self, cl: _Clause, kind: str, name: Optional[str], n: int) -> None:
+        """light_one's light (n of them): its colour, side and power from the clause."""
         args: Dict[str, Any] = {"kind": kind}
         if name:
             args["name"] = name
@@ -1264,6 +2448,9 @@ class _Parser:
                 side = {"behind": "back", "top": "above", "overhead": "above", "underneath": "below"}.get(w, w)
             args["side"] = side
             cl.take(m)
+            fl = re.match(r"\s+(?:the\s+|its\s+)?(?:floor|ground)\b", cl.low[m.end():]) if side == "above" else None
+            if fl:                                      # ('a lamp 2 m above the floor': no part goes on the floor)
+                cl.take(_Span(m.end() + fl.start(), m.end() + fl.end(), fl.group(0)))
         m = cl.find(r"(" + NUM + r")\s*(kw|w|watts?)\b")
         if m:
             args["power"] = (m.group(1).replace(",", "") + ("kw" if m.group(2) == "kw" else ""))
@@ -1388,6 +2575,167 @@ class _Parser:
             self.add("world", cl, color=c)
             cl.take_all(r"\b(?:on|with|in)?\s*(?:an?|the)?\s*(?:background|backdrop|world|sky|bg)\b")
 
+    def texture_words(self, cl: _Clause) -> None:
+        """'remove the texture', 'take the texture off', 'no textures': texture <obj> none (taken before the
+        delete rule sees 'remove'; 'remove the texture seams' is neither: no take-off, no delete). 'keep its
+        texture' (also read over the whole request in run(): 'keeping its size and its texture' is cut at 'and') is
+        taken here, so it is no clause nobody understood, and kept for this clause's object (every object for
+        'their textures'): finish() gives those colour lines --keep-texture. Of 'keep it under 5000 triangles with its
+        textures' only 'keep' and 'with its textures' are taken: the words between are an edit the later rules read.
+        A texture's size ('no textures over 1024 px', "reduce the crate's textures to 512 px") is no edit ask can make:
+        its words and the verb that leads them go to the clauses no rule understood, so no rule reads their number as a
+        size, a scale or a triangle count, nor the verb as a decimate or a scale. A texture taken off that names its
+        size ("remove the crate's 4k textures") still comes off: the size only says which."""
+        full = cl.low[:max(0, len(cl.low) - len(cl.full))] + cl.full      # (a carried 'move ' in front of both)
+        says = texture_says(cl.low, full)                  # (read before a size takes its words)
+        offs = [(a, b) for w, a, b, _ in says if w == "off"]
+        for m in cl.finditer(TEXTURE_SIZE):                # (taking puts spaces in: the places stay)
+            if any(m.start() < b and a < m.end() for a, b in offs):
+                continue
+            a = m.start()
+            back = re.search(_TEX_SIZE_BACK, cl.low[:a])
+            if back is not None:
+                a = back.start()
+            said = cl.orig[a:m.end()] if len(cl.orig) == len(cl.low) else cl.low[a:m.end()]
+            self.req.unknown.append(self.restore(re.sub(r"\s+", " ", said)).strip())
+            cl.take(_Span(a, m.end(), cl.low[a:m.end()]))
+        for what, a, b, _ in says:
+            seg = cl.low[a:b]
+            k = re.match(_KEEP_VERB + r"\b", seg) if what == "keep" else None
+            t = re.search(_KEEP_NP, seg) if k else None
+            if k and t and t.start() > k.end() and not re.fullmatch(_KEEP_SAME, seg[k.end():t.start()]):
+                cl.take(_Span(a, a + k.end(), seg[:k.end()]))     # ('keep it 2 m tall with its texture': the size
+                cl.take(_Span(a + t.start(), b, seg[t.start():]))     # is the size rule's)
+            else:
+                cl.take(_Span(a, b, seg))
+        if any(w == "off" for w, *_ in says):
+            self.add("texture", cl, image="none")
+            return
+        if cl.index in self.keep_at or any(w == "keep" for w, *_ in says):
+            several = self.keep_at.get(cl.index, False) or any(s for w, _, _, s in says if w == "keep")
+            self.keep_for.append(None if several else cl.target if cl.target is not None else self.last_target)
+            if re.fullmatch(r"\s*(?:(?:and|also|its|the|their)\s+)*" + _TEX + r"\s*", cl.low):
+                cl.take_all(r"\S+")                         # '... keeping its size and its texture': 'its texture'
+            cl.take(cl.find(r"\b" + _KEEP_VERB + r"\b" + _KEEP_SAME + r"$"))     # ('keeping its size': no change)
+
+    def unrig_words(self, cl: _Clause) -> None:
+        """'make it a static mesh', 'no skeleton', 'remove the rig', 'without its bones': unrig <obj> (its skeleton and
+        animations go). Read over the whole request (run(): 'drop the animations and the skeleton' is cut at 'and'),
+        taken before the delete rule sees 'remove' (a rig removed is no object deleted); one unrig an object (the
+        pieces of one reading cut at 'and' are about the object one of them names: finish())."""
+        if cl.index not in self.unrig_at:
+            return
+        cl.take_all(r"\b(?:turn|convert|change|bak(?:e|es|ed|ing))\b(?=[^,;]*\bstatic\b)|"
+                    r"\b(?:into|to)\b(?=\s+(?:an?\s+|one\s+)?static\b)")
+        for a, b in rig_says(cl.low, [n for n, _, _ in self.objects], [n for n, k, _ in self.objects if k == "mesh"]):
+            cl.take(_Span(a, b, cl.low[a:b]))
+        # ('drop the animations' and the skeleton; 'remove the hero's skeleton': no delete rule may read 'remove')
+        cl.take_all(_RIG_VERB + r"\b|\b(?:" + _RIG_NOUN + r"|" + _ANIM_NOUN + r")\b")
+        it = self.add("unrig", cl)
+        self.unrig_of[id(it)] = self.unrig_at[cl.index]
+
+    def cut_words(self, cl: _Clause) -> None:
+        """A height cut off the model's bottom or top: 'cut off the bottom 3 cm', 'remove the top 10%', 'trim 3 cm
+        from the bottom' -> cut <obj> bottom 0.03 (never a fit to 3 cm: the size rule would read the length). A base
+        slab that is part of the mesh: 'remove the slab', 'cut the base off', 'without the base plate' -> clean <obj>
+        --slab, only for a mesh that stands on one (self.slabs) and when no object has that name (then it is a
+        delete); 'so only the robot is left' says what stays, never a delete of the robot."""
+        amt = r"(" + NUM + r")\s*(?:" + _UNIT_RE + r"|(%|\s*percent\b))"
+        verb = (r"\b(?:cut(?:ting)?|chop(?:ping)?|slic(?:e|ing)|trim(?:ming)?|shav(?:e|ing)|lop(?:ping)?|"
+                r"remov(?:e|ing)|tak(?:e|ing)|saw(?:ing)?)(?:\s+(?:off|away))?\s+")
+        m = cl.find(verb + r"(?:the\s+|its\s+)(bottom|top)(?:most)?\s+" + amt + r"(?:\s+(?:off|away))?")
+        side = n = u = pct = None
+        if m:
+            side, n, u, pct = m.group(1), m.group(2), m.group(3), m.group(4)
+        else:
+            m = cl.find(verb + amt + r"\s+(?:off|from|of)\s+(?:the\s+|its\s+)(bottom|top)\b")
+            if m:
+                n, u, pct, side = m.group(1), m.group(2), m.group(3), m.group(4)
+        if m is None and not cl.has(VERBS) and any(i.op == "cut" or (i.op == "clean" and i.args.get("slab"))
+                                                  for i in self.req.intents):
+            # a second height after 'and' or 'then' has no verb of its own: 'remove the bottom 3 cm and the top 5 cm',
+            # 'cut 3 cm off the bottom and 5 cm off the top', 'remove the slab and the bottom 1 cm'
+            m = cl.find(r"(?:\b(?:the|its)\s+)?\b(bottom|top)(?:most)?\s+" + amt +
+                        r"(?!\s*(?:wide|tall|high|deep|long|thick|across|big)\b)(?:\s+(?:off|away))?")
+            if m:
+                side, n, u, pct = m.group(1), m.group(2), m.group(3), m.group(4)
+            else:
+                m = cl.find(amt + r"\s+(?:off|from|of)\s+(?:the\s+|its\s+)(bottom|top)\b")
+                if m:
+                    n, u, pct, side = m.group(1), m.group(2), m.group(3), m.group(4)
+        if m:
+            value = fmt(num(n)) + "%" if pct else fmt(_length(n, u))
+            cl.take(m)
+            cl.take_all(r"\b(?:off|of|it|from|the)\b")
+            self.add("cut", cl, side=side, value=value)
+            return
+        noun = (r"(?P<noun>(?:base|floor|ground)\s+slab|slab|base\s*plate|floor\s+plate|ground\s+plate|plinth|pedestal|"
+                r"platform|base)s?(?!\s+(?:colou?rs?|coat|layer|mesh|textures?|materials?|maps?|shape|model)\b)")
+        adj = (r"(?:(?:thin|thick|flat|square|round|big|large|huge|wide|extra|ugly|generated|grey|gray|white|black)"
+               r"\s+){0,3}")
+        m = cl.find(r"\b(?:remov(?:e|ing)|delet(?:e|ing)|get(?:ting)? rid of|drop(?:ping)?|strip(?:ping)?|"
+                    r"los(?:e|ing)|ditch(?:ing)?|discard(?:ing)?|(?:cut(?:ting)?|chop(?:ping)?|slic(?:e|ing)|"
+                    r"saw(?:ing)?|tak(?:e|ing))\s+(?:off|away))\s+(?:the\s+|its\s+|that\s+|this\s+)?" + adj +
+                    noun + r"\b(?:\s+(?:off|away))?|"
+                    r"\b(?:cut(?:ting)?|chop(?:ping)?|saw(?:ing)?|tak(?:e|ing)|break(?:ing)?)\s+(?:the\s+|its\s+)?" +
+                    adj + noun.replace("P<noun>", "P<noun2>") + r"\s+(?:off|away)\b|"
+                    r"\bwithout\s+(?:the\s+|its\s+|a\s+)?" + adj + r"(?P<noun3>(?:base|floor|ground)\s+slab|slab|"
+                    r"base\s*plate|floor\s+plate|plinth|pedestal)\b")
+        if m is None:
+            return
+        word = (m.group("noun") or m.group("noun2") or m.group("noun3")).split()[-1]
+        if {word, word + "s", word.replace(" ", "")} & {n.lower() for n, _, _ in self.objects}:
+            return                                     # (an object called base: the delete rule's)
+        who = getattr(cl, "target", None)
+        cl.take(m)
+        cl.take_all(r"\b(?:so\s+(?:that\s+)?|leaving\s+)?only\s+(?:the\s+|its\s+)?(?:[\w-]+\s+)?(?:is|are|stays?|"
+                    r"remains?|left)(?:\s+(?:left|behind|there|over))?\b|\b(?:under|below|beneath)\s+(?:it|them)\b|"
+                    r"\bfrom\s+(?:it|them|the\s+bottom)\b")
+        if not self.slabs or (who is not None and who not in self.slabs and who != "all"):
+            # no base slab there (no clean line that would fail): said, and the words taken, so the delete rule never
+            # reads 'remove the slab from the box' as a delete of the box
+            on = who if who not in (None, "all") else ", ".join(self.names_of(("mesh",))[:3]) or "the model"
+            self.note(f"no base slab found on {on}: nothing to cut off")
+            cl.take_all(r"\bfrom\b")
+            return
+        self.add("clean", cl, slab=True)
+
+    def slab_said(self, cl: _Clause) -> None:
+        """Words that describe the base slab a model stands on ('which put it on a big flat floor slab about 3 cm thick
+        at the very bottom', 'it stands on a slab about 3 cm thick'): no edit, so never a plane for 'floor' or a fit to
+        '3 cm thick'. Taking it off is cut_words' ('remove the slab': clean <obj> --slab); words that would change the
+        slab itself ('make the slab red') are an edit ask cannot make: not understood."""
+        m = cl.find(SLAB_NOUN)
+        if m is None or cl.has(SLAB_OFF):
+            return
+        word = re.split(r"[\s-]+", m.group(0))[-1]
+        if {word, word.rstrip("s"), word + "s"} & {n.lower() for n, _, _ in self.objects}:
+            return                                     # (an object called slab: the other rules')
+        # where something stands ('on a big flat floor slab about 3 cm thick at the very bottom'): those words only, so
+        # 'add a cube on a pedestal' still adds the cube
+        size = r"(?:" + NUM + r")\s*" + _UNIT_RE + r"(?:\s+(?:thick|tall|high|deep|wide|across|in\s+size))?"
+        p = cl.find(r"\b(?:on|onto|upon|atop|with|under(?:neath)?|beneath|below|from|off|of)\s+(?:(?:a|an|the|its|this|"
+                    r"that|one|some)\s+)?(?:" + size + r"\s+|[a-z][\w-]*\s+){0,4}?(?:" + _SLAB_NOUN + r")\b"
+                    r"(?:\s*,?\s+(?:(?:about|around|roughly|approximately|some|nearly|almost|only|just)\s+)?" + size +
+                    r")?(?:\s+(?:at|on)\s+(?:the\s+)?(?:very\s+)?(?:bottom|base))?")
+        if p is not None:
+            cl.take(p)
+            return
+        if cl.has(r"\b(?:make|paint|colou?r|scale|resize|rotate|turn|move|shift|add|give|change|stretch|fit|export|"
+                  r"save|smooth|thicken|widen|shrink|grow)\b"):
+            self.req.unknown.append(self.restore(cl.orig).strip())   # ('make the slab red': no edit ask can make)
+        cl.take_all(r"\S+")                                         # ('there is a 3 cm slab under the robot')
+
+    def glow_off_words(self, cl: _Clause) -> None:
+        """'no glow', 'turn off the glow', "it shouldn't glow": the glow comes off (glowoff: text --no-glow for
+        letters, material <obj> matte for a mesh), never 'material <obj> emissive' (taken before the look rule)."""
+        said = glow_off_says(cl.low)
+        if not said:
+            return
+        for a, b in said:
+            cl.take(_Span(a, b, cl.low[a:b]))
+        self.add("glowoff", cl)
+
     def gradient(self, cl: _Clause) -> None:
         if not cl.has(r"\b(?:gradient|fade|fading|ombre|ramp|from)\b"):
             return
@@ -1444,15 +2792,27 @@ class _Parser:
         self.add("material", cl, **args)
 
     def color(self, cl: _Clause) -> None:
+        cols = self.colours(cl)
+        shade = re.search(r"\b(light|dark)\s+(?:shade|tint|tone|hue)\s+of\s+(?:the\s+)?$",
+                          cl.low[:cols[0][1].start()]) if cols else None
         c = self.colour_in(cl)
         if not c:
             return
+        if shade and (shade.group(1) + c) in COLOR_WORDS:   # 'a light shade of blue': lightblue (a name the core knows)
+            c = COLOR_WORDS[shade.group(1) + c]
+            cl.take(shade)
         cl.take_all(r"\b(?:colou?r(?:ed)?|recolou?r|paint(?:ed)?|tint|turn|change)\b(?:\s+it)?(?:\s+to)?")
         self.add("color", cl, color=c)
 
     def decimate(self, cl: _Clause) -> None:
         verb = r"\b(?:decimate|reduce|simplify|optimi[sz]e|lighten|cut down|cut|lower|drop|trim|shrink)\b"
-        has_poly = cl.has(r"\b" + POLY + r"\b")
+        # ('the rifle faces the wrong way: turn it half a turn' is no polygon count: 'faces' is the verb there; 'bring
+        # the faces down to 5k' and 'faces up to 3000' count faces: a 'the' in front, or 'to <number>' after it)
+        has_poly = bool(re.search(r"\b" + POLY + r"\b", re.sub(
+            r"(?<!\bthe )(?<!\bits )(?<!\btheir )(?<!\bof )(?<!\bmany )(?<!\bfewer )(?<!\bless )(?<!\bmore )"
+            r"\bfaces\s+(?=(?:the\s+|to\s+|towards?\s+)?(?:wrong|right|other|camera|front|back|forwards?|backwards?|"
+            r"away|left|(?:up|down)(?!\s+to\s+(?:about\s+|around\s+)?(?:" + NUM + r"))|viewer|[+-]?\s?[xyz]\b))", " ",
+            cl.low)))
         has_verb = cl.has(verb)
         lowpoly = cl.find(r"\blow[\s-]?poly(?:gon)?\b")
         pts = cl.find(r"(" + NUM + r")\s*" + _COUNT_SUFFIX + r"\s*(?:points?|dots|splats?)\b")
@@ -1536,7 +2896,7 @@ class _Parser:
                 extra["each"] = True
             cl.take(each)
         cl.take_all(verb + r"|\b(?:fewer|less|lighter|triangles?|tris|polys?|polygons?|faces?|poly ?count|"
-                    r"to|by|keep|only|of)\b")
+                    r"to|by|keep|only|of|under|below|at most|max(?:imum)?|no more than)\b")
         self.add("decimate", cl, amount=amount, **extra)
 
     def points_ops(self, cl: _Clause) -> None:
@@ -1620,6 +2980,31 @@ class _Parser:
             self.add("downsample", cl, amount=amount or "50%")
 
     def move(self, cl: _Clause) -> None:
+        place = getattr(cl, "place", None)
+        if place is not None:                          # 'put the nose on the front of the head': --onto --side
+            who = getattr(cl, "target", None)
+            geo = [n for n, k, _ in self.objects if k in GEOMETRY and n != place[0]]
+            texts = [n for n, _, t in self.objects if t and n != place[0]]
+            said_it = re.search(r"\b(?:it|them)\b", cl.low) is not None
+            last = next((i for i in reversed(self.req.intents) if i.op == "add"), None)
+            if who is None and said_it and last is not None and not last.args.get("onto"):
+                # 'add an orange cone and put it on the front of the head': it is the new cone, made there (no object
+                # named since: 'it' would be that one)
+                last.args["onto"], last.args["side"] = place
+                last.args.pop("at", None)
+                cl.place = None
+                cl.take_all(PLACE_WORDS + r"|\b(?:sticking|poking|coming|jutting)\s+out\b|\b(?:it|them)\b")
+                return
+            if who == "text" and len(texts) == 1:     # 'put the text on the front of the wall'
+                who = texts[0]
+            if who is None and len(geo) == 1 and said_it and not re.search(
+                    r"\b(?:" + _SHAPE_ALT + "|" + "|".join(PART_SHAPES) + r")e?s?\b", cl.low):
+                who = geo[0]                           # 'put it on top of the crate': the only other object (never
+            if who in {n for n, _, _ in self.objects} and who != place[0]:     # for 'two horns': no horn is there)
+                self.add("move", cl, target=who, onto=place[0], side=place[1])
+                cl.place = None
+                cl.take_all(PLACE_WORDS + r"|\b(?:sticking|poking|coming|jutting)\s+out\b|\bit\b")
+            return
         verbs = r"\b(?:move|shift|raise|lift|lower|push|slide|nudge|put|place|translate|drop)\b"
         if not cl.has(verbs):
             return
@@ -1728,7 +3113,24 @@ class _Parser:
             cl.take(m); self.add("merge", cl); return
         m = cl.find(r"\b(?:join|combine)\b|\bmerge (?:them|everything|all|the objects)\b|\binto (?:one|1) (?:object|mesh)\b")
         if m:
-            cl.take(m); self.add("join", cl, target="all"); return
+            cl.take(m)
+            if getattr(cl, "unsure", None) is not None:
+                self.note(_both_note(cl.unsure))      # ('join both' with three objects: which two?)
+                return
+            it = self.add("join", cl, target="all")
+            if getattr(cl, "also", None):             # ('make the crate and the barrel red, then join them')
+                it.args["names"] = list(cl.also)
+            elif getattr(cl, "target", None) in self.names_of(GEOMETRY):  # 'join the crate with the barrel': those
+                forms = {f: n for n in self.names_of(GEOMETRY) if len(n) > 1 for f in (n.lower(), n.lower().replace(
+                    "_", " "))}                       # (and the objects the clauses after it name: run())
+                hits = sorted(((x, n) for f, n in forms.items()
+                               for x in re.finditer(r"(?<![\w-])%s(?![\w'-])" % re.escape(f), cl.full)),
+                              key=lambda h: (h[0].start(), h[1]))
+                it.args["names"] = list(dict.fromkeys([n for _, n in hits] + [cl.target]))   # (in the order said)
+                for x, _ in hits:
+                    if cl.low[x.start():x.end()] == x.group(0):
+                        cl.take(x)
+            return
         m = cl.find(r"\bseparate\b|\bsplit (?:it )?(?:into|in) (?:parts|pieces)\b|\bloose parts\b")
         if m:
             cl.take(m); self.add("separate", cl); return
@@ -1791,10 +3193,22 @@ class _Parser:
             self.add("rename", cl, name=new)
             return
         m = cl.find(r"\b(?:delete|remove|get rid of|erase)\b")
-        if m and self.mention_target_word(cl):
-            cl.take(m)
-            self.add("delete", cl)
+        carried = m is None and getattr(self, "prev_op", None) == "delete" and not cl.has(VERBS)
+        others = getattr(self, "kept_objs", None) and re.search(r"\b(?:the\s+rest|(?:all\s+)?the\s+others|all\s+others|"
+                                                               r"every(?:thing|\s+other)\b)", cl.orig.lower())
+        if (m is not None or carried) and (self.mention_target_word(cl) or others):
+            self.delete_words(cl, m)               # ('keep the rock, remove the rest': the tree and the bush)
             return
+        if m is None and not cl.has(VERBS) and getattr(self, "kept_objs", None) and re.search(
+                r"\b(?:delete|remove|get rid of|erase)\b", self.raw.lower()):
+            off = max(0, len(cl.low) - len(cl.full))
+            full = cl.low[:off] + cl.full          # (as said: mention took the name)
+            said = [x for p in getattr(self, "kept_pats", []) for x in re.finditer(p, full)]
+            if said and not [w for w in re.findall(r"[a-z][\w'-]*", re.sub(
+                    "|".join(getattr(self, "kept_pats", [])), " ", cl.full)) if w not in FILLER]:
+                for x in said:                     # ('only the rock should stay, delete the others': what stays)
+                    cl.take(x)
+                return
         m = cl.find(r"\b(?:unhide|show)\b")
         if m and self.mention_target_word(cl) and not cl.has(r"\b(?:sides|angles|views?|preview|render)\b"):
             cl.take(m); self.add("show", cl); return
@@ -1802,12 +3216,121 @@ class _Parser:
         if m and self.mention_target_word(cl):
             cl.take(m); self.add("hide", cl); return
 
+    def delete_words(self, cl: _Clause, verb) -> None:
+        """The objects a delete names, in the order said: 'remove the bush', 'delete the rock and the tree' (after 'and'
+        with no verb of its own: 'remove the tree and the bush', verb None), 'remove everything' (delete all). Never one
+        the words keep anywhere in the request (kept_objects: 'so only the rock and the tree are left', 'but keep the
+        rock'); 'remove everything except the rock' deletes every other object. Not after a 'not' ("don't remove the
+        rock"), and never an object named after the delete's own ('remove the lamp from the table': the lamp)."""
+        neg = _negation(cl.low, verb.start()) if verb is not None else None
+        if neg is not None:
+            cl.take(_Span(neg, verb.end(), cl.low[neg:verb.end()]))     # ("don't remove the rock": it stays)
+            return
+        forms = {f: n for n, _, _ in self.objects if len(n) > 1 and n.lower() not in FILLER
+                 for f in (n.lower(), n.lower().replace("_", " "))}
+        off = max(0, len(cl.low) - len(cl.full))
+        full = cl.low[:off] + cl.full                      # (the clause as said: mention took its first name)
+        start = verb.end() if verb is not None else off
+        named: List[Tuple[str, int, int]] = []             # (object, start, end of its words)
+        if forms:
+            alt = "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True))
+            one = re.compile(r"\s*(?:,\s*(?:and\s+)?|\band\b\s*|&\s*|\bplus\s+|\bas well as\s+)?"
+                             r"(?:(?:the|that|this|those|these|its|my|our|both|all\s+(?:of\s+)?the)\s+)?"
+                             r"(?:(?!(?:from|off|on|of|in|into|onto|under|at|to|with|by|it|them|so|only|just|but|"
+                             r"except)\b)[a-z]+\s+){0,2}?(" + alt + r")(?!['\w-])")
+            pos = start
+            while True:
+                mm = one.match(full, pos)
+                if mm is None:
+                    break
+                named.append((forms[mm.group(1)], mm.start() + len(mm.group(0)) - len(mm.group(0).lstrip()), mm.end()))
+                pos = mm.end()
+        # what stays, said here (also the pieces of one cut at 'and': 'so only the rock' | 'the tree are left')
+        said = [(m.start(), m.end()) for p in getattr(self, "kept_pats", []) + getattr(self, "kept_edges", [])
+                for m in re.finditer(p, full)]
+        every = re.search(r"\b(?:everything(?:\s+else)?|every\s+(?:other\s+)?(?:object|thing|one)|all\s+(?:the\s+)?"
+                          r"(?:other\s+)?objects|(?:all\s+)?the\s+others|all\s+others|the\s+rest|the\s+whole\s+scene|"
+                          r"all)\b(?!\s+of\s+it\b)", full[start:]) if verb is not None else None
+        if verb is None:                               # (no verb of its own: only names and what stays, 'the bush so
+            rest = list(full)                          # only the rock is left'; 'the tree is fine' is no delete)
+            for a, b in [(a, b) for _, a, b in named] + said:
+                rest[a:b] = " " * (b - a)
+            if [w for w in re.findall(r"[a-z][\w'-]*", "".join(rest)[off:]) if w not in FILLER]:
+                return
+        kept = set(getattr(self, "kept_objs", set()))
+        gone = [n for n, _, _ in named]
+        if every is not None and not gone:
+            if re.search(r"\b(?:else|others?|other|rest)\b", every.group(0)):
+                # 'make the rock red and delete everything else': the others than those the request names elsewhere
+                low = self.raw.lower()
+                kept |= {n for f, n in forms.items() if len(re.findall(r"(?<![\w-])%s(?!['\w-])" % re.escape(f), low)) >
+                         len(re.findall(r"(?<![\w-])%s(?!['\w-])" % re.escape(f), full))}
+                gone = [n for n, _, _ in self.objects if n not in kept] if kept else []
+            else:
+                gone = [n for n, _, _ in self.objects if n not in kept] if kept else ["all"]
+        both = re.search(r"\b(?:both(?:\s+of\s+(?:them|these|those)|\s+(?:of\s+the\s+)?" + _BOTH_NOUNS +
+                         r")?|them\s+both)\b(?!\s+[a-z]+s\b)", full[start:]) \
+            if verb is not None and every is None and not gone else None
+        if both is not None:                           # 'remove both of them': the two (mention: a list's or the
+            unsure = getattr(cl, "unsure", None)       # scene's), each by name; with three or more, which two?
+            if unsure is not None:
+                cl.take(verb)
+                cl.take(_Span(start + both.start(), start + both.end(), both.group(0)))
+                self.note(_both_note(unsure))
+                return
+            gone = list(getattr(cl, "also", None) or self.names_of(GEOMETRY))
+            every = both
+        gone = [n for n in dict.fromkeys(gone) if n not in kept]
+        if not gone and verb is not None:
+            return                                     # ('remove the slab so only the box is left': nothing named goes)
+        if verb is not None:
+            cl.take(verb)
+        for a, b in [(a, b) for _, a, b in named] + said:
+            cl.take(_Span(a, b, full[a:b]))
+        if every is not None:
+            cl.take(_Span(start + every.start(), start + every.end(), every.group(0)))
+        for n in gone:
+            self.add("delete", cl, target=n)
+
+    def kept_objects(self, low: str) -> set:
+        """The objects the words say stay, read over the whole request (a delete is cut at 'and'): 'so only the rock
+        and the tree are left', 'leaving only the rock', 'everything except the rock', 'but keep the rock', 'not the
+        tree', 'the rock stays'. Keeps the patterns in self.kept_pats, so delete_words takes those words too."""
+        forms = {f: n for n, _, _ in self.objects if len(n) > 1 and n.lower() not in FILLER
+                 for f in (n.lower(), n.lower().replace("_", " "))}
+        self.kept_pats: List[str] = []
+        self.kept_edges: List[str] = []
+        if not forms:
+            return set()
+        alt = "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True))
+        one = r"(?:(?:the|its|my|our|that|this|both)\s+)?(?:" + alt + r")(?!['\w-])"
+        lst = one + r"(?:\s*(?:,\s*(?:and\s+)?|\band\s+|&\s*|\bplus\s+)" + one + r")*"
+        self.kept_pats = [
+            r"\b(?:so\s+(?:that\s+)?|leaving\s+|until\s+)?(?:only|just)\s+(" + lst + r")\s+(?:is|are|stays?|remains?|"
+            r"survives?|left)(?:\s+(?:left|behind|there|over|standing))?\b",
+            r"\b(?:leav(?:e|es|ing)|keep(?:s|ing)?)\s+(?:only|just)\s+(" + lst + r")",
+            r"\b(?:except|excepting|apart from|other than|besides|aside from|save for|but(?:\s+not)?)\s+(?:for\s+)?(" +
+            lst + r")",
+            r"\b(?:(?:but|and)\s+)?(?:keep(?:s|ing)?|leav(?:e|es|ing)|spar(?:e|es|ing))\s+(" + lst + r")",
+            r"(?<![\w-])(?:(?:only|just)\s+)?(" + lst + r")\s+(?:stays?|remains?|(?:should|must|can|will)\s+(?:stay|"
+            r"remain)|(?:is|are)\s+(?:kept|staying))\b",
+            r"\bnot\s+(" + lst + r")"]
+        # the two pieces of one cut at 'and' ('so only the rock' | 'the tree are left'): delete_words takes them
+        self.kept_edges = [r"\b(?:so\s+(?:that\s+)?|leaving\s+|until\s+)?(?:only|just)\s+(?:" + lst + r")\s*$",
+                           r"^\s*(?:" + lst + r")\s+(?:is|are|stays?|remains?|survives?|left)(?:\s+(?:left|behind|"
+                           r"there|over|standing))?\b"]
+        kept = set()
+        for p in self.kept_pats:
+            for m in re.finditer(p, low):
+                kept.update(forms[f] for f in re.findall(r"(?<![\w-])(" + alt + r")(?!['\w-])", m.group(1)))
+        return kept
+
     def mention_target_word(self, cl: _Clause) -> bool:
-        """delete/hide/show only act on a named object (never on 'it' by surprise)."""
+        """delete/hide/show only act on a named object (never on 'it' by surprise), all or both."""
         names = [n.lower() for n, _, _ in self.objects]
         o = cl.orig.lower()
         return any(re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(n), o) for n in names) or \
-            bool(re.search(r"\b(?:everything|all)\b", o))
+            bool(re.search(r"\b(?:everything|all|both)\b", o))
 
     def rotate(self, cl: _Clause) -> None:
         if self.facing(cl):
@@ -1820,19 +3343,20 @@ class _Parser:
             return
         # lying on its face (front down) is a file made Z-up read as Y-up: its head points to -y, so -y stands it up
         # facing the camera; on its back (or just 'upright') is the usual Y-up file: y. One upaxis per model.
+        # ('a cone on the front of the head' is a place on another object, never a pose: no 'of' after it)
         face_down = re.search(r"\b(?:(?:lying|lies|lay|laid|fell|fallen|landed|came in|is)\s+)?on (?:its|his|her|"
-                              r"their|the) (?:face|front|belly|stomach|nose)\b|\bface[\s-]?down\b",
+                              r"their|the) (?:face|front|belly|stomach|nose)\b(?!\s+of\b)|\bface[\s-]?down\b",
                               self.raw.lower())
         m = cl.find(r"\b(?:stand(?:s)? (?:it )?up(?:right)?|upright|lying (?:down|on its back|flat)|lies (?:down|flat)|"
                     r"on its back)\b")
-        if m is None and face_down and cl.has(r"\bon (?:its|his|her|their|the) (?:face|front|belly|stomach|nose)\b|"
-                                               r"\bface[\s-]?down\b"):
+        if m is None and face_down and cl.has(r"\bon (?:its|his|her|their|the) (?:face|front|belly|stomach|nose)\b"
+                                               r"(?!\s+of\b)|\bface[\s-]?down\b"):
             m = cl.find(r"\b(?:(?:lying|lies|lay|laid|fell|fallen|landed|came in|is)\s+)?on (?:its|his|her|their|the) "
-                        r"(?:face|front|belly|stomach|nose)\b|\bface[\s-]?down\b")
+                        r"(?:face|front|belly|stomach|nose)\b(?!\s+of\b)|\bface[\s-]?down\b")
         if m and not cl.has(r"\b(?:floor|ground)\b"):
             cl.take(m)
             cl.take_all(r"\b(?:came in|lying|lies|fell|fallen|landed|on (?:its|his|her|their|the) (?:face|front|belly|"
-                        r"stomach|nose)|face[\s-]?down)\b")
+                        r"stomach|nose)(?!\s+of\b)|face[\s-]?down)\b")
             if face_down:
                 self.add("upaxis", cl, axis="-y")
                 self.note("upaxis -y: lying on its face, a file made Z-up stands up facing the camera; if it stands "
@@ -1879,6 +3403,18 @@ class _Parser:
             else:
                 axis = "z" if m.group(3).startswith("vertical") else "x"
             cl.take(m)
+        back = 1.0
+        m = cl.find(r"\b(?:about|around|round|along)\s+(?:the\s+)?(?:axis\s+|vector\s+|direction\s+)?\(?\s*(" + _SNUM +
+                    r")\s*,\s*(" + _SNUM + r")\s*,\s*(" + _SNUM + r")\s*\)?(?!\s*m\b)") if axis is None else None
+        if m:                                          # 'around 1,0,0' with no axis named: the x axis, not a point
+            v = [num(m.group(i)) for i in (1, 2, 3)]
+            nz = [i for i in range(3) if abs(v[i]) > 1e-12]
+            if len(nz) == 1 and abs(abs(v[nz[0]]) - 1.0) < 1e-9:
+                axis, back = "xyz"[nz[0]], (1.0 if v[nz[0]] > 0 else -1.0)
+                cl.take(m)
+        pivot = self.pivot(cl)                         # 'about the origin': rotate --about origin
+        if pivot is not None:
+            cl.take(pivot[0])
         if deg is None:
             m = cl.find(r"(?<![\w.])(" + _SNUM + r")(?![\w.%])")
             if m and abs(num(m.group(1))) <= 720:
@@ -1897,22 +3433,101 @@ class _Parser:
             axis = axis or "y"
             deg = 90.0 if deg is None else deg
         m = cl.find(r"\b(counter[\s-]?clockwise|anti[\s-]?clockwise|ccw|clockwise|cw)\b")
-        sign = 1.0
+        sign, way = 1.0, False                         # (way: a direction was said; left is the plain +1 too)
         if m:
             if m.group(1) in ("clockwise", "cw"):
                 sign = -1.0
+            way = True
             cl.take(m)
         m = cl.find(r"\b(?:to the\s+)?(left|right)\b")
         if m and axis in (None, "z"):
             sign = 1.0 if m.group(1) == "left" else -1.0
+            way = True
             cl.take(m)
-        if cl.has(r"\baround\b") and deg is None and axis is None and not side:
+        other = getattr(cl, "target", None) is None and cl.has(
+            r"\b(?:rotate[ds]?|rotating|turn(?:s|ed|ing)?|spin(?:s|ning)?|spun|tilt(?:s|ed)?|twist|roll|flip)\s+"
+            r"(?:the\s+|my\s+|that\s+|this\s+|your\s+)?(?:cam(?:era)?s?|lights?|lamps?|suns?|spot[\s-]?lights?|"
+            r"views?|viewport|background|screen)\b")       # ('turn the camera to the left', 'rotate the camera 90')
+        switch = deg is None and axis is None and pivot is None and not side and cl.has(
+            r"\bturn(?:s|ed|ing)?\s+(?:it\s+|them\s+)?(?:on|off|up|down)\b|\boff\b")   # ('turn off the light ...')
+        if other or switch:
+            return                                     # (no turn of the model)
+        around = pivot is not None and pivot[0].group(0).startswith(("around", "round"))   # 'turn it around its grip'
+        bare = pivot is not None and deg is None and axis is None and not side and not way  # (no angle: finish())
+        said_deg = deg                                 # (an angle 'around' fills in is none said: one after it merges)
+        if (cl.has(r"\baround\b") or around) and deg is None and axis is None and not side:
             deg = 180.0
-        if deg is None and axis is None and sign == 1.0 and not cl.has(r"\b(?:rotate|spin|tilt|twist|roll)\b"):
+        if deg is None and axis is None and not way and pivot is None and \
+                not cl.has(r"\b(?:rotate|spin|tilt|twist|roll)\b"):
             return
         cl.take(verb)
         cl.take_all(r"\b(?:rotate|turn|spin|tilt|twist|roll|flip|it|by|around|about|degrees?)\b")
-        self.add("rotate", cl, axis=axis or "z", degrees=sign * (90.0 if deg is None else deg))
+        args: Dict[str, Any] = {"about": pivot[1]} if pivot is not None else {}
+        if bare:
+            args["bare"] = True
+        # what this turn says (finish(): a clause with no verb that only adds what the turn before it left open, its
+        # direction, axis, pivot or angle, belongs to that turn: 'turn it half a turn, clockwise' is one turn)
+        args["said"] = {"deg": said_deg, "dflt": 90.0 if deg is None else deg, "axis": axis,
+                        "way": sign if way else None, "back": back,
+                        "about": pivot[1] if pivot is not None else None,
+                        "carried": getattr(cl, "carried", None) == "rotate"}
+        who = None
+        if getattr(cl, "about_obj", None) is not None and getattr(cl, "target", None) is None:
+            rest = [n for n in self.names_of(GEOMETRY) if n != pivot[1]]
+            who = rest[0] if len(rest) == 1 else None  # 'rotate it around the centre of the table': the other one
+        self.add("rotate", cl, target=who, axis=axis or "z", degrees=back * sign * (90.0 if deg is None else deg),
+                 **args)
+
+    def pivot(self, cl: _Clause):
+        """The point a turn goes around, when the words name one -> (the words, rotate's --about) or None: 'about the
+        origin', 'around its pivot' and 'around its grip at the origin' -> origin (its own: the grip or base of an
+        imported prop); 'about its centre' and 'in place' -> center (the middle of its box); 'about the world origin',
+        'about zero' and 'around the centre of the scene' -> 0,0,0; 'about the point 1,2,0' -> 1,2,0; 'around the
+        centre of the table' -> table (pivot_of: that object's centre). Never an axis ('around the x axis' is read
+        before this); never its base or grip alone (where the turn goes then is rotate's own choice)."""
+        if getattr(cl, "about_obj", None) is not None:
+            return cl.about_obj
+        m = cl.find(r"\b(?:about|around|round|through)\s+(?:the\s+)?(?:point\s+)?(?:at\s+)?\(?\s*(" + _SNUM +
+                    r")\s*,\s*(" + _SNUM + r")\s*,\s*(" + _SNUM + r")\s*\)?(?:\s*m\b)?")
+        if m:                                          # 'about the point 1,2,0': that world point
+            return m, ",".join(fmt(num(m.group(i))) for i in (1, 2, 3))
+        art = r"(?:(?:the|its|it's|their|his|her)\s+)?(?:own\s+)?"
+        m = cl.find(r"\b(?:about|around|round)\s+(?:the\s+)?(?:world|scene)(?:'s)?\s+(?:origin|cent(?:er|re)|middle|"
+                    r"zero)\b|\b(?:about|around|round)\s+(?:the\s+)?(?:origin|cent(?:er|re)|middle|zero)(?:\s+point)?"
+                    r"\s+of\s+(?:the\s+)?(?:world|scene)\b|\b(?:about|around|round)\s+(?:the\s+)?(?:world(?:'s)?\s+)?"
+                    r"zero\b|\b(?:about|around|round)\s+the\s+world\b(?!['\w-])")
+        if m:                                          # (the world's origin or the scene's centre: never its own)
+            return m, "0,0,0"
+        m = cl.find(r"\bin[\s-]?place\b|\b(?:about|around|round)\s+itself\b")
+        if m:                                          # 'turn it 90 degrees in place': about the centre of its box
+            return m, "center"
+        m = cl.find(r"\b(?:about|around|round)\s+" + art + r"(?:origin|pivot)(?:\s+point)?\b(?!\s+of\b)|"
+                    r"\b(?:about|around|round)\s+(?:(?:the|its|their|his|her)\s+)?(?:[a-z-]+\s+){0,2}?(?:at|on|"
+                    r"through)\s+(?:the\s+)?origin\b|\bthrough\s+(?:the\s+|its\s+)?origin\b")
+        if m:
+            return m, "origin"
+        m = cl.find(r"\b(?:about|around|round)\s+" + art + r"(?:cent(?:er|re)|middle)(?:\s+point)?"
+                    r"(?:\s+of\s+(?:(?:its|the)\s+(?:bounding\s+)?box|mass|gravity))?\b(?!\s+of\b)")
+        if m:                                          # ('the centre of something else' is not its own)
+            return m, "center"
+        return None
+
+    def pivot_of(self, cl: _Clause) -> None:
+        """'rotate the lamp around the centre of the table': the turn goes around another object's centre (rotate
+        --about table); read before the clause's object, so the table is the point and the lamp what turns."""
+        if not cl.has(r"\b(?:rotate[ds]?|rotating|turn(?:s|ed|ing)?|spin(?:s|ning)?|spun|orbit(?:s|ing)?|swing|"
+                      r"twist|roll)\b"):
+            return
+        forms = {f: n for n, k, _ in self.objects if k in GEOMETRY and len(n) > 1
+                 for f in (n.lower(), n.lower().replace("_", " "))}
+        if not forms:
+            return
+        alt = "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True))
+        m = cl.find(r"\b(?:about|around|round)\s+(?:the\s+)?(?:cent(?:er|re)|middle)(?:\s+point)?\s+of\s+"
+                    r"(?:the\s+)?(?P<obj>" + alt + r")(?![\w-])")
+        if m:
+            cl.about_obj = (_Span(m.start(), m.end(), m.group(0)), forms[m.group("obj")])
+            cl.take(m)
 
     def facing(self, cl: _Clause) -> bool:
         """Which way the model faces or stands: 'it is upside down', 'the right way up', 'make it face the
@@ -1957,12 +3572,15 @@ class _Parser:
             self.add("face", cl, axis="auto")
             return True
         m = cl.find(r"\b(?:make|have|get|let|turn|rotate|spin)\s+(?:it\s+|them\s+)?(?:to\s+)?(?:face|look|point)\s+"
-                    r"(?:to(?:wards?)?\s+)?(?:the\s+)?(left|right|back(?:wards?)?|away|front)\b")
-        if m:                                           # 'make it face left': its front to that side
-            d = {"left": (-1.0, 0.0), "right": (1.0, 0.0), "front": (0.0, -1.0)}.get(m.group(1), (0.0, 1.0))
+                    r"(?:to(?:wards?)?\s+)?(?:the\s+)?(left|right|back(?:wards?)?|away|front)\b|"
+                    r"\b(?:turn|rotate|spin|point)\s+(?:its|the)\s+front\s+(?:to(?:wards?)?\s+|at\s+)?(?:the\s+)?"
+                    r"(left|right|back(?:wards?)?|away)\b")
+        if m:                                           # 'make it face left', 'turn its front to the left': that side
+            way = m.group(1) or m.group(2)
+            d = {"left": (-1.0, 0.0), "right": (1.0, 0.0), "front": (0.0, -1.0)}.get(way, (0.0, 1.0))
             cl.take(m)
             cl.take_all(verbs)
-            if m.group(1) == "front":
+            if way == "front":
                 self.add("face", cl, axis="auto")
             else:
                 self.add("aim", cl, dir=d)
@@ -1984,17 +3602,25 @@ class _Parser:
             cl.take(m)
             cl.take_all(r"\b(?:make|it|them|the|letters|text|so|that|its|is|are|with|and)\b")
             return
-        m = cl.find(r"(" + NUM + r")\s*" + _UNIT_RE + r"\s*(?:in\s+)?(" + dimw + r")\b")
+        if self.size_list(cl):
+            return
+        # a side named with its size ('2 m wide', 'height 50 cm'): a fit of that side; sides named one after another
+        # ('2m wide 1m deep', '2 m wide, 1 m deep and 0.5 m tall') are one size line (tidy_sizes): fit after fit
+        # scales in proportion, so only the last side would hold
+        one = r"(" + NUM + r")\s*" + _UNIT_RE + r"\s*(?:in\s+)?(" + dimw + r")\b"
+        two = r"\b(" + dimw + r")\s*(?:side)?\s*(?:of|to|=|:|is|at)?\s*(" + NUM + r")\s*" + _UNIT_RE + r"\b"
+        m, form = cl.find(one), 1
         if m is None:
-            m2 = cl.find(r"\b(" + dimw + r")\s*(?:side)?\s*(?:of|to|=|:|is|at)?\s*(" + NUM + r")\s*" + _UNIT_RE + r"\b")
-            if m2:
-                self.add("fit", cl, size=_length(m2.group(2), m2.group(3)), axis=dims[m2.group(1)])
-                cl.take(m2)
-                cl.take_all(r"\b(?:make|resize|scale|fit|it|to|so|that|its|is)\b")
-                return
-        if m:
-            self.add("fit", cl, size=_length(m.group(1), m.group(2)), axis=dims[m.group(3)])
-            cl.take(m)
+            m, form = cl.find(two), 2
+        if m is not None:
+            sep = r"\s*(?:,|\band\b|&|\bby\b|\bx\b|\bplus\b)?\s*"
+            while m is not None:
+                n, u, word = (m.group(1), m.group(2), m.group(3)) if form == 1 else (m.group(2), m.group(3),
+                                                                                       m.group(1))
+                self.add("fit", cl, size=_length(n, u), axis=dims[word], word=word)
+                cl.take(m)
+                nxt = re.compile(sep + "(?:" + one + ")").match(cl.low, m.end())
+                m, form = (nxt, 1) if nxt else (re.compile(sep + "(?:" + two + ")").match(cl.low, m.end()), 2)
             cl.take_all(r"\b(?:make|resize|scale|fit|it|to|so|that|its|is)\b")
             return
         # stretch along one axis
@@ -2008,6 +3634,16 @@ class _Parser:
             cl.take(m)
             return
         m = cl.find(r"(" + NUM + r")\s*" + _UNIT_RE + r"\b(?!\s*" + _COUNT_NOUNS + r")")
+        if m and re.match(r"\s+(?:high\s+|up\s+|down\s+)?(?:above|over|below|beneath|under(?:neath)?|off|up\s+from|"
+                          r"clear\s+of)\s+(?![\d.])(?!" + _SIZE_AFTER + r")|\s+from\s+(?:the\s+)?(?:floor|ground)\b",
+                          cl.full[m.end() - max(0, len(cl.low) - len(cl.full)):]):
+            m = None                                   # ('1 m above the table': a place, never a size; '2 m over its
+            #                                            longest side' is one)
+        if m and (re.search(r"\b(?:top|bottom)(?:most)?\s*$", cl.low[:m.start()]) or re.match(
+                r"\s+(?:off|from|of)\s+(?:the\s+|its\s+)?(?:top|bottom)\b(?!\s+(?:up|down)\b)", cl.low[m.end():]) or
+                re.match(r"\s+(?:to\s+the\s+)?(?:" + _DIRS + r")\b", cl.low[m.end():])):
+            m = None                                   # ('the top 5 cm', '5 cm off the top': a height cut; '2 m up': a
+            #                                            way to move, never a fit)
         if m and not cl.has(r"\b(?:move|raise|lift|lower|solidify|thick|noise|point size|offset)\b"):
             self.add("fit", cl, size=_length(m.group(1), m.group(2)), axis="longest")
             cl.take(m)
@@ -2064,7 +3700,8 @@ class _Parser:
             m = cl.find(r"\b(?:a (?:bit|little) |slightly )?(smaller|tinier|bigger|larger)\b|"
                         r"\b(shrink|grow|enlarge)(?:\s+it)?(?:\s+(?:a bit|a little|slightly))?\b")
             if m and not re.search(r"\bfiles?\b", cl.orig.lower()) and not self.file_talk and \
-                    not cl.has(r"\b(?:move|raise|lift|lower|push|shift|slide|put|place)\b"):   # 'raise it higher'
+                    not cl.has(r"\b(?:move|raise|lift|lower|push|shift|slide|put|place)\b") and \
+                    not _compared(cl, m):                  # ('raise it higher'; 'much bigger than the robot')
                 word = m.group(1) or m.group(2)
                 small = word in ("smaller", "tinier", "shrink")
                 bit = bool(re.search(r"\b(?:a bit|a little|slightly)\b", m.group(0)))
@@ -2077,6 +3714,43 @@ class _Parser:
         it = self.add("scale", cl, factor=f)
         if getattr(cl, "elements", False):              # 'the splats look too big; make them smaller': each splat
             it.args["elements"] = True
+
+    def size_list(self, cl: _Clause) -> bool:
+        """Sizes as a list: '2 by 1 by 0.5 m', '2x1x0.5 m', 'resize it to 2 x 1 x 0.5 m', 'size it 2,1,0.5' -> size
+        <obj> 2,1,0.5 (width, depth, height); two ('2 by 1 m') -> size <obj> 2,1 (the size command reads two: width
+        and height, or a flat object's two sides). A unit after the last counts for each. 'scale it 2,1,0.5' (no unit)
+        scales by those. Never one number ('scale it 2x'), a picture's size ('a 1080x1080 render') or a grid's count.
+        True when one was read."""
+        m = cl.find(SIZE_LIST)
+        if m is None or any(i.op in ("add", "text", "photo") for i in self.req.intents[getattr(cl, "start", 0):]) or \
+                re.search(r"\b(?:render\w*|preview|picture|image|screenshot|snapshot|thumbnail|png|jpe?g|resolution|"
+                          r"res|px|pixels?|views?|gif|video|textures?|grid|array|rows?|columns?|copies|times|percent|"
+                          r"degrees?|add|create|new|bpm|bars?|move|position|put|place|shift|rotate|turn|spin|points?|"
+                          r"splats?|light\w*|camera)\b|%", cl.full):
+            return False                               # (a new shape's own size is the shape rule's)
+        before = cl.low[:m.start()]
+        sized = cl.has(r"\b(?:size[ds]?|resiz\w*|dimensions?|measur\w*|make|made|scale\s+(?:it\s+|them\s+)?to)\b")
+        if re.search(r"\bat\s*\(?\s*$", before) or (re.search(r"\bto\s*\(?\s*$", before) and not sized):
+            return False                               # ('at 1,2,0': a place)
+        sizes, seps, units = _list_sizes(m)
+        if len(sizes) == 2 and all(s == "," for s in seps) and re.match(r"\s*(?:in\s+)?(?:tall|high|wide|deep|long|"
+                                                                         r"thick|across|height|width|depth|length)\b",
+                                                                         cl.low[m.end():]):
+            return False                               # ('make it 2, 1 m tall': one side named, the fit's)
+        if cl.has(r"\bscale\b") and not cl.has(r"\bscale\s+(?:it\s+|them\s+)?to\b") and not units:
+            if len(sizes) != 3:
+                return False
+            cl.take(m)                                 # 'scale it 2,1,0.5': by those
+            cl.take_all(r"\b(?:scale|it|by|them)\b")
+            self.add("scale", cl, factor=tuple(sizes))
+            return True
+        if all(s == "," for s in seps) and not units and not sized:
+            return False                               # (three numbers alone may be a place)
+        cl.take(m)
+        cl.take_all(r"\b(?:make|resize|size|scale|set|fit|it|them|to|so|that|its|is|dimensions?|measuring|big|"
+                    r"in size)\b")
+        self.add("size", cl, values=sizes)
+        return True
 
     def stretch(self, cl: _Clause) -> bool:
         """A share of one size: 'twice as wide', '2x wider', '50% taller', 'double the width', 'a bit wider' ->
@@ -2101,6 +3775,8 @@ class _Parser:
                  "half": 0.5, "halve": 0.5}.get(word, num(nm.group(1)) if nm else None)
         if f is None:
             m = cl.find(r"(" + NUM + r")\s*(x|times|%|percent)\s+(" + "|".join(list(grow) + list(cut)) + r")\b")
+            if m and _compared(cl, m):
+                m = None                               # ('50% wider than the robot' says what it is, asks no edit)
             if m:
                 n, word = num(m.group(1)), m.group(3)
                 dim = grow.get(word) or cut[word]
@@ -2110,6 +3786,8 @@ class _Parser:
                     f = n if word in grow else 1.0 / max(n, 1e-9)
         if f is None:
             m = cl.find(r"\b(?:(a (?:bit|little)|slightly|much|a lot)\s+)?(" + "|".join(list(grow) + list(cut)) + r")\b")
+            if m and _compared(cl, m):
+                m = None                               # ('much wider than the robot': a slab described, no stretch)
             if m and not cl.has(r"\b(?:move|raise|lift|lower|push|shift|slide|put|place)\b"):    # 'raise it higher'
                 word, bit = m.group(2), m.group(1) in ("a bit", "a little", "slightly")
                 dim = grow.get(word) or cut[word]
@@ -2137,7 +3815,224 @@ class _Parser:
             return None
         return texts[-1]
 
+    def height_of(self, cl: _Clause) -> None:
+        """A height over the floor or over a part, which is a place, never a size: '1 m above the floor', '30 cm off
+        the ground', 'with its bottom at 1 m', 'the rock bottom at z=1', 'its base is 50 cm above the floor', 'at a
+        height of 2 m', '2 m above the table' (a part here), or its top's ('with its top at 1 m', 'whose upper surface
+        is 0.75 m above the floor': said_of_top) -> cl.height = (metres, the part or None for the floor, the top's
+        words or None), its words taken before the clause's object is read (a part called floor, or the table, is the
+        place, never what moves). Not about a light or a camera (they have no bottom: the light and camera rules read
+        them: 'a lamp 2 m above the product' is a light over it, never the product moved), nor about a cut ('cut the
+        rock 1 m above the floor': where a cut goes, never a place: its height words are taken, with no line), nor a
+        height of 0 (the floor itself: center_ground). Also 'at height 1 m', 'at 1 m height' and 'the bottom of the
+        rock at 1 m' (the part's words stay the clause's object)."""
+        cl.height = None
+        forms = {f: n for n, k, _ in self.objects if k in GEOMETRY and len(n) > 1 and n.lower() not in FILLER
+                 for f in (n.lower(), n.lower().replace("_", " "))}
+        alt = "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True))
+        if self.lit_said(cl, alt):
+            return
+        cut = any(not re.search(r"\b(?:without|not|don'?t|never|no)\s+(?:\w+\s+)?$", cl.low[:m.start()])
+                  for m in cl.finditer(r"\b(?:cut(?:s|ting)?|slic(?:e[sd]?|ing)|chop(?:s|ped|ping)?|trim(?:s|med|"
+                                       r"ming)?|crop(?:s|ped|ping)?|saw|lop|shave|clip|remov(?:e[sd]?|ing)|"
+                                       r"delet(?:e[sd]?|ing))\b"))   # ('without removing its texture': no cut)
+        floor = r"(?:the\s+|its\s+)?(?:floor|ground)\b"
+        up = r"(?:above|over|off(?:\s+of)?|up\s+(?:off|from)|from|clear\s+of)"
+        tail = r"(?:\s+(?:high\s+|up\s+)?" + up + r"\s+" + floor + r")?"
+        length = r"(" + NUM + r")\s*" + _UNIT_RE
+        ends = (r"(?P<end>bottom|base|underside|lowest\s+point|top|upper\s+surface|top\s+surface|highest\s+point)")
+        says = r"(?:(?:is|sits|rests|stays|should\s+be|must\s+be|ends\s+up|now|then)\s+)*"
+        value = (r"(?P<to>(?:at|to|on)\s+(?:a\s+height\s+of\s+)?|=\s*)?(?P<z>z\s*=?\s*)?(?P<n>" + NUM + r")\s*(?P<u>" +
+                 _UNIT_RE + r")?" + tail)
+
+        def placed(m) -> bool:                 # ('the bottom 3 cm' is a height cut, never a place)
+            return bool((m.group("u") or m.group("z")) and (m.group("to") or m.group("z") or
+                                                            m.group(0).rstrip().endswith(("floor", "ground"))))
+        got, top, part = None, None, None
+        # its bottom (or top) at a height: 'with its bottom at 1 m', 'the bottom at z=1', 'its base is 50 cm above the
+        # floor', 'its top at 1 m' (the words from 'bottom' on: the part named before it stays the clause's object)
+        for m in cl.finditer(r"\b" + ends + r"\s+" + says + value):
+            before = cl.low[:m.start()]
+            owner = re.search(r"\b(?:its|the|their|his|her|whose)\s+$", before) or (
+                alt and re.search(r"(?<![\w-])(?:" + alt + r")(?:'s)?\s+$", before))
+            if owner and placed(m):
+                got = (m, m.group("n"), m.group("u") or "m")
+                if m.group("end").split()[0] in ("top", "upper", "highest"):
+                    top = _Span(m.start(), m.end(), m.group(0))
+                break
+        if got is None:
+            # 'put the bottom of the rock at 1 m', 'set the top of the shelf to 2 m': all its words but the part's
+            for m in cl.finditer(r"\b(?:the|its|their)\s+" + ends + r"\s+of\s+(?:the\s+|its\s+|this\s+|that\s+|my\s+)?"
+                                 r"(?P<part>[a-z][\w'-]*(?:\s+[a-z][\w'-]*){0,2}?)\s+" + says + value):
+                if placed(m):
+                    got = (m, m.group("n"), m.group("u") or "m")
+                    part = m.span("part")
+                    if m.group("end").split()[0] in ("top", "upper", "highest"):
+                        top = _Span(m.start(), m.end(), m.group(0))
+                    break
+        if got is None:
+            m = cl.find(length + r"\s+(?:high\s+|up\s+)?" + up + r"\s+" + floor +
+                        r"|\bat\s+(?:a\s+)?height\s+(?:of\s+)?" + length + r"|\bat\s+(?:a\s+)?" + length +
+                        r"\s+(?:of\s+)?height\b")
+            if m is not None:
+                got = (m, m.group(1) or m.group(3) or m.group(5), m.group(2) or m.group(4) or m.group(6))
+                top = self.said_of_top(cl.low[:m.start()], alt)  # ('whose upper surface is 0.75 m above the floor')
+        if got is not None:
+            m, n, u = got
+            h = _length(n, u)
+            if h > 0:
+                if not cut:                    # (a cut's height: its words taken, with no line)
+                    cl.height = (h, None, top)
+                    cl.height_said = True
+                if part is not None:           # (the part's own words stay: mention reads them)
+                    cl.take(_Span(m.start(), part[0], ""))
+                    cl.take(_Span(part[1], m.end(), ""))
+                else:
+                    cl.take(m)
+                if top is not None and top.start() < m.start():
+                    cl.take(top)
+            return
+        if not forms:
+            return
+        m = cl.find(length + r"\s+(?:high\s+|up\s+)?(?:above|over)\s+(?:the\s+|its\s+)?(?P<obj>" + alt +
+                    r")(?![\w-])")
+        if m is not None and _length(m.group(1), m.group(2)) > 0:
+            top = self.said_of_top(cl.low[:m.start()], alt)
+            if not cut:
+                cl.height = (_length(m.group(1), m.group(2)), forms[m.group("obj")], top)
+                cl.height_said = True
+            cl.take(m)
+            if top is not None:
+                cl.take(top)
+
+    def lit_said(self, cl: _Clause, alt: str) -> bool:
+        """The clause is about a light or a camera, which height_of leaves to the light and camera rules: a light's or
+        a camera's name here, the words light, sun or camera, or a new light as light_one reads one ('a lamp', 'the
+        bulb' after put or place, 'a soft box'); never such a word in a part's name here ('the lamp post' for
+        lamp_post, a mesh called lamp)."""
+        lit = [n.lower() for n, k, _ in self.objects if k in ("light", "camera")]
+        if any(re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(f), cl.low) for n in lit
+               for f in {n, n.replace("_", " ")}):
+            return True
+        parts = [x.span() for x in re.finditer(r"(?<![\w-])(?:" + alt + r")(?![\w-])", cl.low)] if alt else []
+
+        def free(a: int, b: int) -> bool:
+            return not any(p0 <= a and b <= p1 for p0, p1 in parts)
+
+        def shade(x) -> bool:                  # ('the light blue box', 'a light wood shelf': a colour, no lamp)
+            nxt = re.match(r"[ \t-]+([a-z]+)", cl.low[x.end():]) if x.group(0) == "light" else None
+            return nxt is not None and (("light" + nxt.group(1)) in COLOR_WORDS or nxt.group(1) in SHADE_NOUNS)
+        if any(free(*x.span()) and not shade(x)
+               for x in cl.finditer(r"\b(?:lights?|spot\s?lights?|sun|cameras?|cam)\b")):
+            return True
+        m = self.light_word(cl)
+        return m is not None and free(*m.span(2))
+
+    @staticmethod
+    def said_of_top(before: str, alt: str) -> Optional[_Span]:
+        """The words before a height that say it is the top's ('whose upper surface is 0.75 m above the floor', 'with
+        its top 1 m above the floor', "the rock's top should be 1 m above the floor") -> their span (lift puts the top
+        there, never the bottom), else None. Only right after its, the, whose, their or a part's name: 'on top' is no
+        such word, nor a part whose name ends in top ('the table top' for table_top)."""
+        own = r"(?:" + alt + r")(?:'s)?\s+" if alt else ""
+        lead = r"(?:(?:its|the|whose|their)\s+" + (r"(?:" + own + r")?|" + own if own else "") + r")"
+        m = re.search(r"(?<![\w'-])" + lead + r"(top|upper|uppermost|highest)(?:\s+(?:surface|side|face|edge|point))?"
+                      r"(?:\s+(?:is|sits|stays|should\s+be|must\s+be|ends\s+up|now|then|at|to|of\s+it))*\s*$",
+                      before)
+        return None if m is None else _Span(m.start(1), m.end(), before[m.start(1):m.end()])
+
+    def lift(self, cl: _Clause) -> None:
+        """The height height_of read: ground the part, then up by it (lift: ground <obj>, move <obj> 0,0,h; over a
+        part: move <obj> --onto <part>, then up). The clause's part, the one before it ('it'), or a new shape this
+        clause makes; when its words name a part the scene does not have ('put the rock 1 m above the floor' with no
+        rock, or 'move the rock up, the bottom at 1 m'), no edit: cl.missing says so, as for any clause about a part
+        that is not there."""
+        got = getattr(cl, "height", None)
+        if got is None:
+            return
+        cl.height = None
+        h, onto, top = got
+        made = any(i.op in ("add", "text") for i in self.req.intents[getattr(cl, "start", 0):])
+        if getattr(cl, "target", None) is None and getattr(cl, "inherit", None) is None and not made:
+            gone = self.absent_noun(cl) or self.prev_absent
+            if gone:
+                cl.missing = gone
+                cl.take_all(_LIFT_VERBS + r"|\b(?:keep|have|get)\b")
+                return
+        if onto is not None and getattr(cl, "target", None) == onto:
+            return                                     # (a part over itself: no place)
+        args: Dict[str, Any] = {"height": h}
+        if onto is not None:
+            args["onto"] = onto
+        if top is not None:                            # (its top at that height: up by the height less its own)
+            args["top"] = True
+        self.add("lift", cl, **args)
+        cl.take_all(_LIFT_VERBS)
+
+    def absent_noun(self, cl: _Clause) -> Optional[str]:
+        """The noun a clause is about ('put the rock ...', 'move the rock up', 'the banner hangs across ...') when it
+        plainly names a part the scene does not have: its words up to a verb or a preposition ('the rock sit', 'the
+        rock until', 'the banner hangs across' -> rock, banner), a possessive's owner ("the rock's bottom" -> rock),
+        never a part or side of it said after ('the shelf top' -> shelf). In a clause that gives a height (height_of)
+        also after any verb or 'a' ('elevate the rock 1 m above the floor', 'put a shelf 1 m above the floor') and
+        through 'the bottom of the shelf'. None when that noun is an object's name or part of one ('snowman' for
+        snowman_bottom), a word for the model itself, a part of it, a shape (a 'ball' may be the sphere) or the
+        request's file, or a noun said before for an object."""
+        said = self.subject_of(cl)
+        words: List[str] = list(said[0]) if said else []
+        if not said:                                   # ('hang the lamp 2 m above the floor': verbs of a place too)
+            m = re.match(r"\s*(?:hang|hangs|float|floats|hover|hovers|suspend|mount|position|hold|have)\s+(?:the|this|"
+                         r"that|my|our|your|an?)\s+([a-z][\w-]*)", cl.full)      # ('hang a banner across the poles')
+            off = max(0, len(cl.low) - len(cl.full))
+            if m is not None and cl.low[off + m.start(1):off + m.end(1)] == m.group(1) and m.group(1) not in FILLER:
+                words = [m.group(1)]
+        if (not words or all(re.fullmatch(PLACE_PARTS, w) for w in words)) and getattr(cl, "height_said", False):
+            words = self.height_subject(cl)            # ('elevate the rock ...', "the rock's bottom", 'a shelf')
+        words = _noun_words(words)
+        if not words:
+            return None
+        parts = {p for n, _, _ in self.objects for p in re.split(r"[\W_\d]+", n.lower()) if p}
+        base = set(re.split(r"[\W_]+", self.base.lower()))
+        if any(re.fullmatch(ASPECTS, w) or re.fullmatch(PLACE_PARTS, w) or w in parts or w in SHAPE_WORDS or
+               w in _NOT_NOUNS or w in _ANY_PART for w in words) or set(words) & (self.used_nouns | base):
+            return None
+        return " ".join(words)
+
+    @staticmethod
+    def height_subject(cl: _Clause) -> List[str]:
+        """For a clause that gives a height: the words no rule took after a the, this, that, my, our, your, a or an,
+        whatever verb comes before it ('elevate the rock 1 m above the floor', 'put a shelf 1 m above the floor'),
+        through a place part ('the bottom of the shelf at 1 m' -> shelf) and up to a possessive's owner ("the rock's
+        bottom" -> rock); [] when there is none ('put it 1 m above the ground': its words are the height's)."""
+        off = max(0, len(cl.low) - len(cl.full))           # (a verb carried in front of it)
+        for art in re.finditer(r"\b(?:the|this|that|my|our|your|an?)\s+", cl.full):
+            toks = [(t.group(0), cl.low[off + art.end() + t.start():off + art.end() + t.end()] != t.group(0))
+                    for t in re.finditer(r"[a-z][\w'-]*|\S+", cl.full[art.end():])]
+            if len(toks) > 2 and re.fullmatch(PLACE_PARTS, toks[0][0]) and toks[1][0] == "of":
+                toks = toks[2:]                            # ('the bottom of the shelf')
+                if toks and toks[0][0] in ("the", "this", "that", "my", "our", "your", "its"):
+                    toks = toks[1:]
+            out: List[str] = []
+            for w, taken in toks[:3]:
+                if taken:
+                    break
+                if w.endswith("'s"):                       # ("the rock's bottom": the rock)
+                    out.append(w[:-2])
+                    break
+                if not re.fullmatch(r"[a-z][\w-]*", w) or w in FILLER:
+                    break
+                out.append(w)
+            if out:
+                return out
+        return []
+
     def center_ground(self, cl: _Clause) -> None:
+        m = cl.find(r"\bits\s+[a-z-]+\s+(?:is|sits|stays|lies|rests|remains)\s+(?:already\s+|right\s+|exactly\s+)?"
+                    r"(?:at|on)\s+the\s+origin\b")
+        if m and not re.search(r"\b(?:cent(?:er|re)(?:ed|d|s|ing)?|mov(?:e|es|ed|ing)|put(?:s|ting)?|plac(?:e|es|ed|"
+                               r"ing)|position|set|bring|shift|translate|snap|make|ensure|get)\b", cl.low[:m.start()]):
+            cl.take(m)                                 # 'its grip is at the origin': where it turns (a fact), no move
+            return                                     # ('move it so its centre is at the origin' asks for one)
         cen = cl.find(r"\bcent(?:er|re)(?:ed|d)?\b(?:\s+it)?|\b(?:to|at|on) the (?:origin|middle)\b|\bin the middle\b")
         gnd = cl.find(r"\b(?:on|onto|to|at)\s+(?:the\s+)?(?:floor|ground)\b|\bground(?:ed)?\s+it\b|\bfloor it\b|"
                       r"\bbottom (?:at|on) (?:z\s*=?\s*)?(?:0|zero)\b|\b(?:on|to) z\s*=?\s*0\b|\bground\b|\bfloor\b")
@@ -2150,8 +4045,8 @@ class _Parser:
             else:
                 self.add("center", cl)
         elif gnd:
-            cl.take(gnd)
-            self.add("ground", cl)
+            cl.take(gnd)                               # ('from the top of the table to the floor': off it, --force)
+            self.add("ground", cl, **({"force": True} if getattr(cl, "came_from", None) else {}))
         else:
             return
         cl.take_all(r"\b(?:put|stand|set|sit|place|drop|it|on|the|of|move|bring)\b")
@@ -2339,7 +4234,86 @@ class _Parser:
         for a, b in zip(mats, mats[1:]):               # 'neon pink and glowing': neon already glows
             if a.args.get("preset") == "neon" and b.args.get("preset") == "emissive" and not b.args.get("color"):
                 self.req.intents.remove(b)
+        # 'make it matte, no glow': matte glows not; 'make 3d text HELLO in pink, no glow': the new letters glow not;
+        # 'make it neon pink but not glowing': the look keeps its colour and glows not (matte pink), whichever way round
+        makes = any(i.op == "add" or (i.op == "text" and not i.args.get("edit")) for i in self.req.intents)
+        for g in [i for i in self.req.intents if i.op == "glowoff"]:
+            lit = [i for i in self.req.intents if i.op == "material" and i.args.get("preset") in ("emissive", "neon")
+                   and i.target == g.target]
+            for i in lit:
+                i.args["preset"] = "matte"
+            glows = any(i.op == "material" and i.args.get("preset") in ("emissive", "neon") for i in self.req.intents)
+            if lit or any(i.op == "material" and i.args.get("preset") not in ("emissive", "neon") and
+                          i.target == g.target for i in self.req.intents) or (g.target is None and makes and not glows):
+                self.req.intents.remove(g)
+            elif glows:
+                g.args["others_glow"] = True           # (another object is made to glow: the note names this one)
+        self.tidy_textures()
         self.tidy_fixes()
+        self.tidy_sizes()
+        # 'drop the animations and the skeleton of the hero' is one reading cut at 'and': the piece that names no
+        # object is about the hero too (never 'unrig all' beside it); 'no skeleton, no rig': one unrig an object
+        unrigs = [i for i in self.req.intents if i.op == "unrig"]
+        named = {self.unrig_of.get(id(i)) for i in unrigs if i.target is not None}
+        seen = set()
+        for i in unrigs:
+            if i.target in seen or (i.target is None and self.unrig_of.get(id(i)) in named):
+                self.req.intents.remove(i)
+                continue
+            seen.add(i.target)
+        # an unrig runs before the other edits ('make it 2 m tall, 5k triangles, one static mesh': join, decimate, fit
+        # and the rest see a static mesh), after the lines that make what it is about
+        for u in [i for i in self.req.intents if i.op == "unrig"]:
+            seq = sorted(self.req.intents, key=lambda i: (i.stage, i.order))       # (the run order: sorted below)
+            k = j = seq.index(u)
+            while j > 0 and seq[j - 1].stage == u.stage and seq[j - 1].op not in ("add", "text", "raw", "duplicate",
+                                                                                   "unrig"):
+                j -= 1
+            if j < k:
+                u.order = seq[j].order - 0.5
+        # 'turn it half a turn ..., so turn it about the origin': a pivot named with no angle after a turn of the same
+        # object says where that turn goes around (a face turns about its origin when that lies on it); no second turn
+        for i in [i for i in self.req.intents if i.op == "rotate" and i.args.get("bare")]:
+            k = self.req.intents.index(i)
+            prev = [j for j in self.req.intents[:k]
+                    if j.op in ("rotate", "face", "flip", "aim") and j.target == i.target]
+            if prev:
+                if prev[-1].op == "rotate":
+                    prev[-1].args.setdefault("about", i.args["about"])
+                    if prev[-1].args.get("said"):
+                        prev[-1].args["said"]["about"] = prev[-1].args["about"]
+                self.drop([i])
+        # 'turn it half a turn, clockwise', 'rotate it 90 degrees, around the x axis': a clause with no verb that adds
+        # only what the turn before it left open (its direction, axis, pivot or angle) is that turn, not a second one;
+        # one that says again what the turn said is its own ('rotate 90 on z and 45 on x', '90 degrees, then 45')
+        for i in [i for i in self.req.intents if i.op == "rotate" and (i.args.get("said") or {}).get("carried")]:
+            k = next(n for n, x in enumerate(self.req.intents) if x is i)
+            prev = [j for j in self.req.intents[:k]
+                    if j.op in ("rotate", "face", "flip", "aim") and j.target == i.target]
+            if not prev or prev[-1].op != "rotate" or not prev[-1].args.get("said"):
+                continue
+            a, b = prev[-1].args["said"], i.args["said"]
+            if any(a[x] is not None and b[x] is not None for x in ("deg", "axis", "way", "about")):
+                continue
+            said = {x: a[x] if a[x] is not None else b[x] for x in ("deg", "axis", "way", "about")}
+            said["back"] = a["back"] if a["axis"] is not None else b["back"]
+            said["carried"], said["dflt"] = a["carried"], a["dflt"]       # ('turn it around ...': half a turn)
+            prev[-1].args.update(said=said, axis=said["axis"] or "z", degrees=said["back"] * (said["way"] or 1.0) * (
+                said["dflt"] if said["deg"] is None else said["deg"]))
+            if said["about"] is not None:
+                prev[-1].args["about"] = said["about"]
+            self.drop([i])
+        for i in self.req.intents:
+            if i.op == "rotate":
+                i.args.pop("said", None)
+        # a height above the floor is where a part ends up: it runs after the request's size changes and turns (a fit,
+        # scale or turn keeps the centre, so it would move the bottom the height set), planned on the size they leave
+        # ('make the crate 0.5 m tall with its top at 2 m': fit, then ground and up by 1.5)
+        for i in [i for i in self.req.intents if i.op == "lift"]:
+            later = [j.order for j in self.req.intents
+                     if j.op in LIFT_AFTER and j.stage == i.stage and j.order > i.order]
+            if later:
+                i.order = max(later) + 0.5
         if self.cap:                                   # 'under 8 MB': the shrink recipe exports until it fits
             t = next(iter(e["targets"]), None) or ("mixxer" if e.get("hint") == "mixxer" else None)
             it = self.add("shrink", None, stage=2, mb=self.cap, dest=t)
@@ -2356,6 +4330,60 @@ class _Parser:
                       "blender to keep the lights and camera")
         self.req.intents.sort(key=lambda i: (i.stage, i.order))
 
+    def tidy_textures(self) -> None:
+        """'keep its texture': the colour lines of the object it was said about keep it (--keep-texture: the
+        colour tints it), and every colour line when it named no object or several ('keep their textures'); a look
+        alone keeps a texture by itself. 'no textures' beside a colour for the same object: the colour line takes
+        the texture off already."""
+        ints = self.req.intents
+
+        def replaces(i: Intent) -> bool:                 # (a look alone keeps the texture; gold and chrome do not)
+            return i.op in ("color", "gradient") or (i.op == "material" and (
+                bool(i.args.get("color")) or i.args.get("preset") in ("gold", "chrome")))
+        for i in ints:
+            if i.op in ("material", "color") and replaces(i) and any(
+                    k is None or i.target in (None, "all", k) for k in self.keep_for):
+                i.args["keep_texture"] = True
+            elif i.op == "raw" and self.keep_for:        # 'material crate glossy red, keep the texture': the line as
+                obj = _raw_colour_line(i.args["line"])   # typed, given --keep-texture
+                if obj is not None and any(k is None or obj in ("all", k) for k in self.keep_for):
+                    i.args["line"] += " --keep-texture"
+        for t in [i for i in ints if i.op == "texture" and i.args.get("image") == "none"]:
+            if any(replaces(i) and not i.args.get("keep_texture") and i.target == t.target for i in ints):
+                ints.remove(t)
+
+    def tidy_sizes(self) -> None:
+        """Sides named one after another for the same object ('2 m wide, 1 m deep and 0.5 m tall', '2 m long and 30 cm
+        wide'): one size line that sets them together, the sides not named kept (size box 2,-,0.5). A fit alone scales
+        in proportion, so fit after fit kept only the last side. A colour or a look between them changes no size;
+        anything else does (a turn: which side is wide changes), and a side named twice is two sizes."""
+        ints = self.req.intents
+        runs: List[List[Intent]] = []
+        cur: List[Intent] = []
+        for it in ints:
+            side = _SIDE_WORDS.get(it.args.get("word")) if it.op == "fit" else None
+            if side is not None:
+                if cur and (it.target != cur[0].target or it.stage != cur[0].stage or
+                            side in {_SIDE_WORDS[f.args["word"]] for f in cur}):
+                    runs.append(cur)
+                    cur = []
+                cur.append(it)
+            elif it.op not in ("color", "material", "gradient", "texture", "world", "light", "lights", "camera",
+                               "cammove", "info"):
+                if cur:
+                    runs.append(cur)
+                cur = []
+        if cur:
+            runs.append(cur)
+        for run in runs:
+            sides = [_SIDE_WORDS[f.args["word"]] for f in run]
+            if len(run) < 2 or {"length", "x", "y"} <= set(sides):
+                continue                               # (a length with a width and a depth: no side left for it)
+            first = run[0]
+            first.op, first.args = "size", {"sides": {s: f.args["size"] for s, f in zip(sides, run)}}
+            for f in run[1:]:
+                ints.remove(f)
+
     def tidy_fixes(self) -> None:
         """'repair it' does clean, weld, fill holes and normals: the same steps asked one by one go; a bare 'fix
         it' next to other edits ('fix it: it is upside down') is about those. A flip or a face said twice
@@ -2369,7 +4397,8 @@ class _Parser:
             fixes = []
         for f in fixes:
             for i in list(ints):
-                if i.op in ("clean", "merge", "fill-holes") or (i.op == "normals" and i.args.get("mode") == "recalc"):
+                if (i.op in ("clean", "merge", "fill-holes") and not i.args.get("slab")) or (
+                        i.op == "normals" and i.args.get("mode") == "recalc"):        # (a slab is no repair step)
                     if i.target == f.target or i.target is None or f.target is None:
                         ints.remove(i)
         for f in fixes[1:]:
@@ -2400,16 +4429,55 @@ class _Parser:
         extra = {"photo": True, "want": list(want), "kind_formats": dict(e.get("kind_formats") or {})} if want else {}
         if _makes_scene(self.req) or e.get("with_scene"):
             extra["with_scene"] = True
+            if e.get("with_kinds") and not _makes_scene(self.req):
+                extra["with_kinds"] = sorted(e["with_kinds"])     # ('with the lights': a named export adds those)
+        made = []
         n = 0
         for t in targets:
             for f in formats:
                 args = dict({"dest": t, "format": f, "draco": e["draco"]}, **extra)
                 if n < len(paths):
                     args["path"] = paths[n]
-                self.add("export", None, stage=2, **args)
+                made.append((self.add("export", None, stage=2, **args), n if n < len(paths) else None, t, f))
                 n += 1
-        for p in paths[n:]:
-            self.add("export", None, stage=2, dest=None, format=None, draco=e["draco"], path=p, **extra)
+        for i, p in enumerate(paths[n:], n):
+            made.append((self.add("export", None, stage=2, dest=None, format=None, draco=e["draco"], path=p,
+                                  **extra), i, None, None))
+        if not want:                                     # ('export the crate and the barrel': those, not all)
+            self.export_objects(made)
+
+    def export_objects(self, made) -> None:
+        """Each export line's objects: the ones named in the clause that gave it its file, target or format (slots from
+        export_slot; a clause that names objects and adds none of these goes with the next one that does, else the
+        last: 'export the crate and the barrel as props.glb'). None (every object) when a clause says it or everything,
+        when its things came from different clauses, or when the names are every object. made: [(the intent, its path's
+        index or None, its target, its format)]."""
+        slots: List[Dict[str, Any]] = []
+        names: List[str] = []
+        every = False
+        for s in self.export.get("slots") or []:         # (a clause with names only goes with the next one)
+            names, every = names + s["names"], every or s["all"]
+            if s["paths"] or s["targets"] or s["formats"]:
+                slots.append(dict(s, names=names, all=every))
+                names, every = [], False
+        if names or every:
+            if slots:
+                slots[-1] = dict(slots[-1], names=slots[-1]["names"] + names, all=slots[-1]["all"] or every)
+            else:
+                slots.append({"paths": [], "targets": [], "formats": [], "names": names, "all": every})
+        geo = set(self.names_of(GEOMETRY))
+        for it, p, t, f in made:
+            src = {i for i, s in enumerate(slots) if (p is not None and p in s["paths"]) or
+                   (t is not None and t in s["targets"]) or (f is not None and f in s["formats"])}
+            if not src and len(made) == 1 and len(slots) == 1:
+                src = {0}                                # ('export the crate and the barrel': one line, one list)
+            if len(src) != 1:
+                continue
+            s = slots[src.pop()]
+            objs = list(dict.fromkeys(s["names"]))
+            parts = [n for n in objs if n in geo]        # (a light or a camera alone: every object, as before)
+            if parts and not s["all"] and set(parts) != geo:
+                it.args["objs"] = objs
 
 
 def _split_script(text: str) -> List[str]:
@@ -2430,6 +4498,25 @@ def _split_script(text: str) -> List[str]:
             buf.append(ch)
     out.append("".join(buf))
     return [s.strip() for s in out if s.strip() and not s.strip().startswith("#")]
+
+
+def _raw_colour_line(line: str) -> Optional[str]:
+    """The object of a command line that puts a colour on it (color, or material with a colour, gold or chrome) and
+    keeps no texture yet: a typed line a 'keep its texture' is about. None for any other line."""
+    try:
+        toks = shlex.split(str(line))
+    except ValueError:
+        toks = str(line).split()
+    if len(toks) < 3 or any(t.lower() in ("--keep-texture", "--keep_texture", "keep-texture") for t in toks):
+        return None
+    cmd, rest = toks[0].lower(), [t.lower() for t in toks[2:]]
+    if cmd in ("color", "colour", "paint", "recolor"):
+        return toks[1]
+    if cmd in ("material", "mat", "look", "shader") and ("--color" in rest or any(
+            t in ("gold", "chrome") or t.replace(" ", "") in COLOR_WORDS or
+            re.fullmatch(r"#?[0-9a-f]{6}|#[0-9a-f]{3}", t) for t in rest if not t.startswith("--"))):
+        return toks[1]
+    return None
 
 
 def default_export(req: Request) -> Intent:
@@ -2514,10 +4601,17 @@ def lines_for(it: Intent, view: View) -> List[Line]:
         return [Line(" ".join(parts), creates=True, predicted=[(name, "mesh")])]
     if op == "add":
         parts = ["add", a["shape"]] + ([quote(a["name"])] if a.get("name") else [])
-        if "size" in a:
-            parts += ["--size", fmt(a["size"])]
+        if a.get("onto"):                  # on that object's side, pointing out of it (top: the default)
+            parts += ["--onto", quote(a["onto"])]
+            if a.get("side") not in (None, "top"):
+                parts += ["--side", a["side"]]
+        if "size" in a:                    # (a list: width, depth, height)
+            s = a["size"]
+            parts += ["--size", ",".join(fmt(v) for v in s) if isinstance(s, (tuple, list)) else fmt(s)]
         if "at" in a:
             parts += ["--at", ",".join(fmt(v) for v in a["at"])]
+        if a.get("upright"):               # (a torus or disc stood up, its hole facing the front)
+            parts.append("--upright")
         if "color" in a:
             parts += ["--color", quote(a["color"])]
         return [Line(" ".join(parts), creates=True, predicted=[(view.unique(a.get("name") or a["shape"]), "mesh")])]
@@ -2552,20 +4646,66 @@ def lines_for(it: Intent, view: View) -> List[Line]:
     if op == "export":
         return _export_lines(it, view)
     if op == "join":
+        names = [n for n in dict.fromkeys(a.get("names") or []) if n in view.names(GEOMETRY)]
+        if len(names) > 1:                 # ('join the crate and the barrel': those two, never all)
+            return [Line("join " + quote(",".join(names)))]
         return [Line("join all")] if len(view.names(GEOMETRY)) > 1 else []
     if op in ("light", "camera", "cammove", "camexport", "views", "shrink"):
         return _scene_lines(it, view)
+    if op == "lift":                       # a height over the floor or a part: a place, never a size
+        return _lift_lines(it, view)
     if op in ("fix", "flip", "aim", "stretch"):
         return _turn_lines(it, view)
+    if op == "size" and len(a.get("values") or ()) == 2:
+        # 'make the table 2 by 1 m': its two long sides, the thin one kept (a sign standing up: width and height), or
+        # its footprint with the height kept when no side is thin (never the size command's 'a width and a height')
+        names = resolve(it.target, view, GEOMETRY)
+        if not names:
+            raise WordsError("no object in the scene for size. open a file or add one first")
+        out = []
+        for n in names:
+            d = view.size_of(view.names(GEOMETRY) if n == "all" else [n])
+            keep = 2
+            if d is not None:
+                order = sorted(range(3), key=lambda i: d[i])
+                keep = order[0] if d[order[0]] < 0.25 * d[order[1]] else 2
+            two = iter(a["values"])
+            out.append(Line(f"size {n} " + ",".join("-" if i == keep else fmt(next(two)) for i in range(3))))
+        return out
+    if op == "glowoff":                    # 'no glow': letters lose it (text --no-glow keeps their colour), a mesh
+        names = resolve(it.target, view, ("mesh",))           # gets a look that does not glow
+        if names == ["all"]:
+            names = view.names(("mesh",))
+        texts = {n for n, _, t in view.objects if t}
+        # only meshes that glow, or one made in this request; never a light or a camera (no look: glow_off_note)
+        return [Line(f"text --name {n} --no-glow" if n in texts else f"material {n} matte") for n in names
+                if n in view.glowing or (view.kind_of(n) == "mesh" and n not in view.tris)]
+    if op == "face" and a.get("hole"):     # 'its hole facing the front': a ring lying flat turns its hole (+z) there
+        names = resolve(it.target, view, GEOMETRY)
+        if not names:
+            raise WordsError("no object in the scene for face. open a file or add one first")
+        out = []
+        for n in names:
+            d = view.size_of(view.names(GEOMETRY) if n == "all" else [n])
+            out.append(Line(f"face {n} z" if d is not None and d[2] < 0.5 * min(d[0], d[1]) else f"face {n}"))
+        return out
     kinds = {"decimate": GEOMETRY, "downsample": ("points", "splats"), "denoise": ("points", "splats"),
              "pointsize": ("points", "splats"), "points-to-mesh": ("points", "splats"),
              "to-points": ("splats", "mesh"), "lowpoly": ("mesh",), "color": GEOMETRY, "gradient": GEOMETRY,
              "material": ("mesh",), "smooth": ("mesh",), "subdivide": ("mesh",), "fill-holes": ("mesh",),
              "clean": ("mesh",), "merge": ("mesh",), "mirror": ("mesh",), "solidify": ("mesh",),
-             "normals": ("mesh",), "noise": ("mesh",), "separate": ("mesh",)}.get(op, GEOMETRY)
+             "normals": ("mesh",), "noise": ("mesh",), "separate": ("mesh",), "texture": ("mesh",),
+             "unrig": ("mesh",), "cut": ("mesh",)}.get(op, GEOMETRY)
     if op == "decimate" and a.get("poly") and view.names(("mesh",)) and it.target not in ("points", "splats"):
         kinds = ("mesh",)     # '20k triangles' after a photo is the mesh's, not the points' or the splats'
     names = resolve(it.target, view, kinds)
+    rigged = [n for n in view.rigged if n in view.names(("mesh",))] if op == "unrig" else []
+    if rigged and it.target is None:       # 'make it a static mesh': the meshes with a skeleton (unrig all: those)
+        names = rigged if len(rigged) == 1 else ["all"]
+    elif op == "unrig" and it.target is None and names and all(n in view.tris for n in names if n != "all"):
+        return []                          # (no mesh keeps a skeleton: static already, nothing to unrig)
+    if op == "clean" and a.get("slab") and it.target is None and view.slabs:
+        names = [n for n in view.slabs if n in view.names(("mesh",))] or names     # (the meshes on a slab)
     if not names:
         what = "/".join(kinds) if kinds != GEOMETRY else "object"
         raise WordsError(f"no {what} in the scene for {op}. open a file or add one first")
@@ -2583,6 +4723,64 @@ def lines_for(it: Intent, view: View) -> List[Line]:
         # 'the splats look too big; make them smaller': each splat (point), not the cloud they make
         return [Line(f"splat-tune {n} --scale {fmt(a['factor'])} --prune 0") for n in names]
     return [Line(_one(op, n, a)) for n in names]
+
+
+def _lift_lines(it: Intent, view: View) -> List[Line]:
+    """'put the rock 1 m above the floor': its bottom on the floor, then up by the height (ground rock; move rock
+    0,0,1; ground --force for a part another holds: ground alone leaves it on that part); over a part ('2 m above the
+    table'): stood on its top, then up (move rock --onto table; move rock 0,0,2). Its top there ('whose upper surface
+    is 0.75 m above the floor'): up by the height less its own (View.height; no line when that is not known). When
+    'all' is meant, everything but the floor itself (View.floors: a floor plane is never lifted with the rest) and the
+    part it goes over, as one list."""
+    a = it.args
+    onto = a.get("onto")
+    names = resolve(it.target, view, GEOMETRY)
+    floors = set(view.floors()) if names == ["all"] or (it.target is None and len(names) > 1) else set()
+    if names == ["all"]:                   # (never the floor itself, nor the part it goes over: one list of the rest)
+        geo = view.names(GEOMETRY)
+        rest = [n for n in geo if n != onto and n not in floors]
+        if not rest and floors and onto is None:
+            raise WordsError(f"only the floor is here ({', '.join(n for n in geo if n in floors)}): add or open what "
+                             f"goes above it first")
+        if onto is not None or len(rest) < len(geo):
+            names = [",".join(rest)] if rest else []
+    elif floors:                           # ('put them 1 m above the floor' after 'add a floor plane and a ball')
+        names = [n for n in names if n not in floors] or names
+    names = [n for n in names if n != onto]
+    if not names:
+        raise WordsError("no object in the scene to put there. open a file or add one first")
+    out = []
+    for n in names:
+        up = float(a["height"])
+        if a.get("top"):                   # (its top there: up by the height less its own)
+            tall = view.height(view.names(GEOMETRY) if n == "all" else n.split(","))
+            if tall is None:
+                raise WordsError(f"no height known for {n} yet: say its bottom's height, like: put the {n} with its "
+                                 f"bottom at 1 m")
+            up -= tall
+        if onto is not None:
+            out.append(Line(f"move {quote(n)} --onto {quote(onto)}"))
+        else:
+            out.append(Line(f"ground {quote(n)}" + (" --force" if n != "all" and view.held(n) else "")))
+        if abs(up) > 1e-9:
+            out.append(Line(f"move {quote(n)} 0,0,{fmt(up)}"))
+    return out
+
+
+def glow_off_note(it: Intent, view: View) -> str:
+    """What ask says for a glow taken off that gives no line: a light or a camera has no look to glow ('turn off the
+    glow of the lamp': its power dims it), an object that does not glow has none to lose; 'nothing here glows' only
+    when nothing does and the request makes nothing glow."""
+    names = resolve(it.target, view, ("mesh",)) if it.target not in (None, "all") else []
+    for n in names:
+        kind = view.kind_of(n)
+        if kind in ("light", "camera"):
+            return f"{n} is a {kind}, not a glowing mesh: no glow to turn off"
+    names = [n for n in names if n != "all"]
+    if names and (view.glowing or it.args.get("others_glow")):
+        return f"{', '.join(names[:3])} {'does' if len(names) == 1 else 'do'} not glow: no glow to turn off"
+    return "nothing glows yet: no glow to turn off" if it.args.get("others_glow") else \
+        "nothing here glows: no glow to turn off"
 
 
 def _scene_lines(it: Intent, view: View) -> List[Line]:
@@ -2703,19 +4901,31 @@ def _one(op: str, obj: str, a: Dict[str, Any]) -> str:
     if op == "fit":
         ax = a.get("axis") or "longest"
         return f"fit {obj} {fmt(a['size'])}" + ("" if ax == "longest" else f" {ax}")
+    if op == "size":                       # sides named (- keeps a side), or a list: 2,1,0.5
+        if a.get("values"):
+            return f"size {obj} " + ",".join(fmt(v) for v in a["values"])
+        s = a["sides"]
+        if "length" in s:                  # (the size command finds which level side is the long one)
+            return f"size {obj} length {fmt(s['length'])}" + "".join(
+                f" {w} {fmt(s[k])}" for k, w in (("x", "width"), ("y", "depth"), ("z", "height")) if k in s)
+        return f"size {obj} " + ",".join(fmt(s[k]) if k in s else "-" for k in ("x", "y", "z"))
     if op == "scale":
         f = a["factor"]
         return f"scale {obj} " + (",".join(fmt(v) for v in f) if isinstance(f, (tuple, list)) else fmt(f))
-    if op == "rotate":
-        return f"rotate {obj} {a['axis']} {fmt(a['degrees'], 2)}"
+    if op == "rotate":                     # (--about: the point named, 'about the origin')
+        return f"rotate {obj} {a['axis']} {fmt(a['degrees'], 2)}" + (f" --about {quote(a['about'])}" if a.get("about")
+                                                                    else "")
     if op == "face":
         return f"face {obj}" + ("" if a.get("axis", "auto") == "auto" else f" {a['axis']}")
     if op == "upaxis":
         return f"upaxis {obj} {a['axis']}"
+    keep = " --keep-texture" if a.get("keep_texture") else ""      # ('keep its texture': the colour tints it)
     if op == "color":
-        return f"color {obj} {quote(a['color'])}"
+        return f"color {obj} {quote(a['color'])}{keep}"
     if op == "material":
-        return f"material {obj} {a['preset']}" + (f" {quote(a['color'])}" if a.get("color") else "")
+        return f"material {obj} {a['preset']}" + (f" {quote(a['color'])}" if a.get("color") else "") + keep
+    if op == "texture":
+        return f"texture {obj} {quote(a.get('image') or 'none')}"
     if op == "gradient":
         s = f"gradient {obj} {quote(a['c1'])} {quote(a['c2'])}"
         if a.get("axis", "z") != "z":
@@ -2726,8 +4936,11 @@ def _one(op: str, obj: str, a: Dict[str, Any]) -> str:
     if op == "center":
         return f"center {obj}" + ("" if a.get("axes", "xyz") == "xyz" else f" {a['axes']}")
     if op == "ground":
-        return f"ground {obj}"
+        return f"ground {obj}" + (" --force" if a.get("force") else "")
     if op == "move":
+        if a.get("onto"):
+            return f"move {obj} --onto {quote(a['onto'])}" + (f" --side {a['side']}" if a.get("side") not in
+                                                               (None, "top") else "")
         if "to" in a:
             return f"move {obj} --to " + ",".join(fmt(v) for v in a["to"])
         return f"move {obj} " + ",".join(fmt(v) for v in a["offset"])
@@ -2751,7 +4964,12 @@ def _one(op: str, obj: str, a: Dict[str, Any]) -> str:
         return f"duplicate {obj}" + (" --offset " + ",".join(fmt(v) for v in a["offset"]) if a.get("offset") else "")
     if op == "rename":
         return f"rename {obj} {a['name']}"
-    if op in ("fill-holes", "clean", "merge", "separate", "points-to-mesh", "to-points", "delete", "hide", "show"):
+    if op == "cut":                        # ('cut off the bottom 3 cm': metres in from its bottom, or a share: 10%)
+        return f"cut {obj} {a['side']} {a['value']}"
+    if op == "clean" and a.get("slab"):
+        return f"clean {obj} --slab"
+    if op in ("fill-holes", "clean", "merge", "separate", "points-to-mesh", "to-points", "delete", "hide", "show",
+              "unrig"):
         return f"{op} {obj}"
     raise WordsError(f"no command for '{op}'")
 
@@ -2792,12 +5010,23 @@ def _export_lines(it: Intent, view: View) -> List[Line]:
     fmt_ = a.get("format")
     draco = " --draco" if a.get("draco") else ""
     focus = resolve(it.target, view, GEOMETRY)
+    named = [n for n in (a.get("objs") or []) if n in view.names(GEOMETRY)]
+    if named and set(named) != set(view.names(GEOMETRY)):
+        focus = named                          # ('export the crate and the barrel': those two, one line for both)
     if not focus:
         raise WordsError("nothing to export: open a file or make something first")
     if focus == ["all"]:
         objs = view.names(GEOMETRY)
     else:
         objs = focus
+    several = None                             # (export's own list: crate,barrel; with the lights asked: crate,key)
+    if focus is named:
+        scene_too = [] if target == "mixxer" else \
+            [n for n in (a.get("objs") or []) if n in view.names(("light", "camera"))] + \
+            (view.names(tuple(a.get("with_kinds") or ("light", "camera"))) if a.get("with_scene") else [])
+        scene_too = [n for n in dict.fromkeys(scene_too) if n not in named]
+        if len(named) + len(scene_too) > 1:
+            several = ",".join(list(named) + scene_too)
     if a.get("want"):
         objs = [n for n in objs if view.kind_of(n) in a["want"]] or objs
     kinds = {view.kind_of(n) for n in objs}
@@ -2808,7 +5037,7 @@ def _export_lines(it: Intent, view: View) -> List[Line]:
         set(objs) == set(view.names(GEOMETRY)) and not a.get("photo")
     if path:
         t = f" {target}" if target else ""
-        sel = "" if focus == ["all"] or len(objs) == len(view.names(GEOMETRY)) else f" --obj {objs[0]}"
+        sel = "" if focus == ["all"] or len(objs) == len(view.names(GEOMETRY)) else f" --obj {several or objs[0]}"
         return [Line(f"export {quote(path)}{t}{sel}{draco}", post="photo_png" if target == "mixxer" else None)]
     if whole:                  # lights and a camera move made by the request travel in the file (GLB lights)
         if view.out is None:
@@ -2824,7 +5053,7 @@ def _export_lines(it: Intent, view: View) -> List[Line]:
                 t = target if k == "mesh" or target != "mixxer" else None
                 out.append(_short_export(n, k, t, fmt_ if (k != "mesh" or t != "mixxer") else None, draco))
             return out
-        what = "all" if (focus == ["all"] or len(objs) > 1) else objs[0]
+        what = several or ("all" if (focus == ["all"] or len(objs) > 1) else objs[0])
         return [_short_export(what, None if what == "all" else view.kind_of(what), target, fmt_, draco)]
     base = _base(view, objs)
     if per_kind:
@@ -2843,8 +5072,8 @@ def _export_lines(it: Intent, view: View) -> List[Line]:
             out.append(_out_export(view, n, k, base + {"mesh": "__mesh", "points": "__points", "splats": "__splat"}[k],
                                    t, f, draco, photo_flow=True))
         return out
-    sel = objs[0] if len(objs) == 1 else "all"
-    k = view.kind_of(sel) if sel != "all" else (kinds.pop() if len(kinds) == 1 else "mesh")
+    sel = several or (objs[0] if len(objs) == 1 else "all")
+    k = view.kind_of(sel) if sel != "all" and not several else (kinds.pop() if len(kinds) == 1 else "mesh")
     if a.get("photo"):                         # photo runs name every file by kind: <name>__splat.ply ...
         if k == "mesh" and target is None:
             target = "mixxer"

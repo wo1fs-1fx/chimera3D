@@ -1,7 +1,7 @@
 # lowpoly: low-poly look: clean, decimate to a budget, flat shading, export
 # param: file  model file (.glb .obj .ply .stl) or a mesh in the scene
 # param: tris=auto  triangle budget like 1500 (auto = 2,000 per metre of its longest side)
-# param: out=auto  folder for the file (auto = the out folder)
+# param: out=auto  folder for the file, or the file itself like rock_low.glb (auto = the out folder)
 # example: recipe lowpoly rock.glb 1500
 clean {obj}
 lowpoly {obj} {tris}

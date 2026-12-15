@@ -5,6 +5,7 @@
 # param: out=auto  folder for the file (auto = the out folder)
 # param: draco=no|yes  yes: also try a Draco GLB (Mixxer and Blender read it; Blender must be on this computer)
 # example: recipe shrink rock.glb mb=2
+# writes: the target's own file names, like <name>__mesh.glb for mixxer
 """shrink: export -> too big? -> keep (limit / size x 0.92) of the triangles or points -> export again,
 at most 8 rounds. Meshes are decimated, points and splats thinned with downsample."""
 import re

@@ -4,7 +4,7 @@
 # param: detail=normal|draft|high  draft is fast, high is dense
 # param: format=spz|ply  spz = small (about 8x), ply = the standard 3DGS file
 # param: name=auto  object name (auto = the photo's file name)
-# param: out=auto  folder for the files (auto = the out folder)
+# param: out=auto  folder for the splat file, or the file itself like cat.spz (auto = the out folder)
 # example: recipe photo-splats cat.jpg detail=high
 photo {image} splats --points {splats} --detail {detail} --name {name}
 denoise {name}

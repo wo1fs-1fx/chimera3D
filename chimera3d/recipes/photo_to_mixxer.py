@@ -6,6 +6,7 @@
 # param: out=auto  folder for the files (auto = out/<photo name>/)
 # param: draco=no|yes  yes: a Draco-compressed Mixxer mesh (smaller; Blender must be on this computer)
 # example: recipe photo-to-mixxer cat.jpg
+# writes: several files
 """photo-to-mixxer: one photo -> everything a job ships (docs/research/mixxer-ingest.md 6.2):
 
   <slug>__mesh.glb            Mixxer "Your Object" (Memory Scan, Point Cloud Scan); plain Blender too

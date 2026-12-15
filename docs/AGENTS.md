@@ -23,7 +23,7 @@ export [file] [blender|mixxer|web] .. - write a file for Blender, Mixxer or the 
 import <file> [name] .. - add a file's objects to the scene
 info [obj] - show the scene: objects, sizes, materials
 [shape]
-add <shape> [name] [size] .. - add a shape standing on the floor: add cube box
+add <shape> [name] [size] .. - add a shape on the floor: add cube top 1.2,0.8,0.05 (x,y,z)
 [text]
 text [words] .. - 3D letters standing on the floor: text HELLO
 [edit]
@@ -31,23 +31,25 @@ array <obj> <count> [offset:x,y,z] .. - copies in a row (step x,y,z) or ring (--
 center <obj> [xyz|xy|x|y|z|xz|yz] - move its center to 0,0,0 (xy keeps height)
 duplicate <obj> [name] .. - copy an object (optionally moved by --offset)
 fit <obj> <size> [longest|height|width|depth|x|y|z] - scale evenly so its size is N metres
-ground <obj> - put its bottom on the floor (z=0)
-move <obj> [offset] .. - move by x,y,z, or --to x,y,z (its centre), or --onto obj
-rotate <obj> <axis> [degrees] - turn around world x/y/z by degrees
+ground <obj> .. - put its bottom on the floor (z=0)
+move <obj> [offset] .. - move by x,y,z; --to x,y,z (centre); --onto obj --side front
+rotate <obj> <axis> [degrees] .. - turn around world x/y/z by degrees
 scale <obj> <factor> .. - resize: 2 = double, 0.5 = half, or x,y,z
+size <obj> <dims> - set its size in metres: size rail 2.5,0.1,0.1
+unrig <obj> - make a rigged mesh static: no skeleton or animations
 upaxis <obj> <y|-y|x|-x|z|-z> - fix the up axis: upaxis rock y (was Y-up)
 [mesh]
-clean <obj> .. - remove bad faces, NaNs, specks; --bits: floating bits too
-cut <obj> <x|y|z> <value> [above|below|both] .. - cut with a plane: cut rock z 0.5 keeps above
+clean <obj> .. - remove bad faces; --bits: floating bits, --slab: a base slab
+cut <obj> <x|y|z|bottom|top> <value> [above|below|both] .. - plane cut: cut rock z 0.5 keeps above
 decimate <obj> <amount> .. - reduce triangles: 0.3, 30% or a count like 5000
 fill-holes <obj> [max_edges] - close holes up to max_edges edges (0 = any size)
 lowpoly <obj> [tris] .. - low-poly look: decimate to a budget + flat shading
 merge <obj> [distance] .. - weld vertices closer than distance (auto)
 normals <obj> [recalc|flip|smooth|flat] - fix normals: recalc, flip, smooth or flat
 [color]
-color <obj> <color> - paint an object one colour: color cube red
+color <obj> <color> .. - paint an object one colour: color cube red
 gradient <obj> <color1> <color2> .. - colour ramp across an object: gradient cube red blue
-material <obj> [preset] [color] - set a look: matte glossy metal chrome gold glass neon..
+material <obj> [preset] [color] .. - set a look: matte glossy metal chrome gold glass neon..
 world <color> .. - background colour and its light: world 0b0b12
 [light]
 light <sun|point|spot|area> [name] .. - add or edit a light aimed at the scene: light spot key

@@ -124,8 +124,10 @@ def test_usage_labels_are_values_not_whole_options():
     assert not [(c.name, a.name, a.show) for c in R.COMMANDS.values() for a in c.args
                 if a.show.strip().startswith(("[", "<", "-"))]
     assert not [(c.name, a.name) for c in R.COMMANDS.values() for a in c.args if "[--" in a.usage()[1:]]
-    assert R.COMMANDS["move"].usage() == "move <obj> [offset] [--to x,y,z] [--onto obj]"
-    assert R.COMMANDS["add"].usage().endswith(" [--color color] [--onto obj]")
+    assert R.COMMANDS["move"].usage() == ("move <obj> [offset] [--to x,y,z] [--onto obj] "
+                                          "[--side top|front|back|left|right|bottom]")
+    assert R.COMMANDS["add"].usage().endswith(" [--color color] [--onto obj] "
+                                              "[--side top|front|back|left|right|bottom]")
 
 
 def test_a_whole_option_as_show_is_warned_about(reg):
@@ -290,6 +292,31 @@ def test_error_hints():
     assert err(c, "rock", sc) == "t: missing <size> (size in m). usage: t <obj> <size> [--mode alpha]  example: t rock 2"
     assert "t: unexpected 'what now'. usage:" in err(c, "rock 2 what now", sc)
     assert "mode: 'gamma' is not one of alpha, beta" in err(c, "rock 2 --mode gamma", sc)
+
+
+def test_a_command_may_word_its_own_missing_positional():
+    """Command.missing (@command(missing=...)): the command's own words for a needed positional left out, given the
+    arg's name, what was read and the names typed; None keeps the parser's error. The usage is unchanged (rotate's
+    axis stays <axis>: 'rotate rock --about 0 0 0' says give the turn too, the point kept: integration review F9)."""
+    seen = []
+
+    def own(arg, kwargs, given):
+        seen.append((arg, dict(kwargs), set(given)))
+        return f"t: give the {arg} too, like: t {kwargs['obj']} 2 --mode beta" if "mode" in given else None
+    c = mk(Arg("obj", "obj", ""), Arg("size", "float", "size in m"), Arg("mode", "choice", "", default="alpha",
+           choices=["alpha", "beta"], flag=True), example="t rock 2")
+    c.missing = own
+    sc = scene("rock", "tree")
+    assert err(c, "rock --mode beta", sc) == "t: give the size too, like: t rock 2 --mode beta"
+    assert seen[-1][0] == "size" and seen[-1][1]["obj"] == "rock" and seen[-1][2] == {"obj", "mode"}
+    assert err(c, "rock", sc) == ("t: missing <size> (size in m). usage: t <obj> <size> [--mode alpha]  example: "
+                                  "t rock 2")                                       # (None: the parser's own)
+    assert c.usage() == "t <obj> <size> [--mode alpha]"
+    rot = R.COMMANDS["rotate"]
+    assert rot.usage().startswith("rotate <obj> <axis> [degrees]") and rot.missing is not None
+    assert err(rot, "rock --about 0 0 0", sc) == ("rotate: 0 0 0 is the point to turn around; give the turn too, "
+                                                 "like: rotate rock z 90 --about 0,0,0")
+    assert "missing <axis>" in err(rot, "rock", sc)
 
 
 def test_fuzzy_choices_add_a_note():
@@ -517,7 +544,7 @@ def test_near_miss_object_names_are_not_skipped():
     msg = err(col, "sphre", scene("sphere", cams=["Camera"]))
     assert "no object named 'sphre'. did you mean sphere?" in msg
     kw, given, _ = P(col, "red", scene("bed"))                            # a real colour still skips ('bed' ~ 'red')
-    assert kw == {"obj": "bed", "color": "red"}
+    assert kw == {"obj": "bed", "color": "red", "keep-texture": False}
     kw, _, _ = P(col, "cbe red", scene("cube"))                           # bare hex that is a typo: kept as the object
     assert kw["obj"] == "cbe" and kw["color"] == "red"
     assert "did you mean cube?" in err(col, "cbe", scene("cube"))
@@ -538,12 +565,28 @@ def test_unknown_object_beats_a_later_missing_arg():
 
 def test_object_typed_after_the_values_moves_first():
     sc = scene("rock", "tree")
-    assert P(R.COMMANDS["color"], "red tree", sc)[0] == {"obj": "tree", "color": "red"}
+    assert P(R.COMMANDS["color"], "red tree", sc)[0] == {"obj": "tree", "color": "red", "keep-texture": False}
     kw = P(R.COMMANDS["gradient"], "red blue tree", sc)[0]
     assert (kw["obj"], kw["color1"], kw["color2"]) == ("tree", "red", "blue")
     assert P(R.COMMANDS["fit"], "2 rock", sc)[0]["obj"] == "rock"
     kw = P(R.COMMANDS["rename"], "2 rock", sc)[0]                         # a name slot never moves
     assert kw == {"obj": "2", "name": "rock"}
+
+
+def test_a_name_from_its_file_is_an_object_word():
+    """crate.glb's 'asset' opened as crate: 'scale asset 2' names the object (Scene.get finds crate by it), never a
+    value with the only object filled in ('duplicate asset' made a copy called asset)."""
+    sc = scene("crate")
+    sc.objects["crate"].meta["name_in_file"] = "asset"
+    for line, want in (("scale asset 2", {"obj": "asset"}), ("duplicate asset", {"obj": "asset", "name": None}),
+                       ("rename asset box", {"obj": "asset", "name": "box"}), ("move asset 1,0,0", {"obj": "asset"}),
+                       ("decimate asset 0.5", {"obj": "asset"})):
+        name, rest = line.split(" ", 1)
+        kw = P(R.COMMANDS[name], rest, sc)[0]
+        assert {k: kw[k] for k in want} == want, line
+    assert R._object_words(sc) == {"crate", "asset"} and R._object_words(None) == set()
+    sc.add(Obj("crate2", "mesh", box(), meta={"name_in_file": "asset"}))   # two from files called asset: neither
+    assert R._object_words(sc) == {"crate", "crate2"}
 
 
 def test_glued_choice_and_value():
@@ -595,6 +638,32 @@ def test_successful_parses_are_unchanged():
 
 # ---------------------------------------------------------------- R12 cheat sheet
 
+def test_no_dict_literal_repeats_a_key():
+    """Python keeps only the last of a key typed twice in a dict literal, silently: two branches merged into one table
+    (OPTION_SYNONYMS, OPTION_READS, OPTION_HINTS, VERB_HINTS ...) could each add the same key. Every dict literal in
+    the package, read with ast."""
+    import ast
+    import pathlib
+    root = pathlib.Path(R.__file__).parent
+    twice = []
+    for f in sorted(root.rglob("*.py")):
+        for node in ast.walk(ast.parse(f.read_text(), str(f))):
+            if not isinstance(node, ast.Dict):
+                continue
+            seen = set()
+            for k in node.keys:
+                if k is None:                                   # (**other)
+                    continue
+                try:
+                    key = ast.literal_eval(k)
+                except ValueError:
+                    key = ast.dump(k)
+                if key in seen:
+                    twice.append(f"{f.relative_to(root)}:{k.lineno} {key!r}")
+                seen.add(key)
+    assert not twice, twice
+
+
 def test_cheat_sheet_lines():
     sheet = R.cheat_sheet()
     lines = sheet.splitlines()
@@ -608,7 +677,7 @@ def test_cheat_sheet_lines():
             continue
         ln = body[c.name]
         assert ln.startswith(f" {c.name}")
-        assert (" .." in ln) == (any(a.flag for a in c.args) or ln.count("<") + ln.count("[") <
+        assert (" .." in ln) == (any(a.flag and not a.hidden for a in c.args) or ln.count("<") + ln.count("[") <
                                  len([a for a in c.args if not a.flag]))
         assert " - " in ln
         summary = ln.split(" - ", 1)[1]
@@ -616,7 +685,10 @@ def test_cheat_sheet_lines():
         assert summary == c.summary or c.summary[len(summary)] in " :,"
     assert body["fit"].startswith(" fit <obj> <size> [longest|height|width|depth|x|y|z] - ")
     assert body["decimate"].startswith(" decimate <obj> <amount> .. - ")
-    assert body["clean"] == " clean <obj> .. - remove bad faces, NaNs, specks; --bits: floating bits too"
+    assert body["clean"] == " clean <obj> .. - remove bad faces; --bits: floating bits, --slab: a base slab"
+    assert body["cut"] == " cut <obj> <x|y|z|bottom|top> <value> [above|below|both] .. - plane cut: cut rock z 0.5 keeps above"
+    assert body["size"] == " size <obj> <dims> - set its size in metres: size rail 2.5,0.1,0.1"
+    assert body["move"] == " move <obj> [offset] .. - move by x,y,z; --to x,y,z (centre); --onto obj --side front"
 
 
 def test_help_group_line_wraps_instead_of_dropping(reg):
@@ -787,7 +859,8 @@ def test_help_leaves_placeholder_defaults_out():
     assert "(default scene)" in R.COMMANDS["light"].help()                 # a real default stays
     props = R.tool_schema(R.COMMANDS["camera"])["function"]["parameters"]["properties"]
     assert not props["at"]["description"].endswith(")") and props["lens"]["description"].endswith("(default 35)")
-    assert R.COMMANDS["camera"].usage() == "camera [name] [--at x,y,z] [--aim obj] [--lens 35] [--keep-active]"
+    # (--aim takes a point too, typed apart or not: review B10)
+    assert R.COMMANDS["camera"].usage() == "camera [name] [--at x,y,z] [--aim obj|x,y,z] [--lens 35] [--keep-active]"
 
 
 def test_apostrophes_inside_words_are_letters():
@@ -878,11 +951,13 @@ def test_f2_verbs_models_guess_run_or_say_the_line(reg):
                        ("lift rock 1", "use: move rock 0,0,1 "), ("raise rock 50cm", "use: move rock 0,0,0.5 "),
                        ("lower rock 0.5", "use: move rock 0,0,-0.5 "), ("place rock 0,0,1", "move rock --to x,y,z"),
                        ("flip rock", "normals rock flip"), ("repair rock", "recipe fix rock"),
-                       ("size rock 2", "use: fit rock 2 "), ("make a cube", "use: add cube ")]:
+                       ("make a cube", "use: add cube ")]:
         word, *rest = line.split()
         with pytest.raises(C3DError) as e:
             R.find_command(word, rest, [])
         assert str(e.value).startswith(f"unknown command '{word}'. ") and want in str(e.value), line
+    assert R.find_command("size", ["rock", "2"], []).name == "size"          # a command now: each side in metres
+    assert R.lookup("dimensions").name == "size" and "size" not in R.VERB_HINTS
     for word in list(R.VERB_SYNONYMS) + list(R.VERB_HINTS):              # never a real command or alias
         assert R.lookup(word) is None, word
     with pytest.raises(C3DError, match="unknown command 'turntablez'. did you mean: turntable"):
@@ -941,8 +1016,10 @@ def test_f5_unknown_options_and_values_in_the_wrong_slot():
     sc = scene("rock")
     assert "unknown option --res. did you mean --size?" in err(R.COMMANDS["render"], "--res 1080x1080", sc)
     assert "unknown option --width. did you mean --size?" in err(R.COMMANDS["photo"], "cat.png --size 3 --width")
-    assert "unknown option --resolution. did you mean --res?" in err(R.COMMANDS["settings"], "--resolution 1080p")
-    assert "unknown option --framerate. did you mean --fps?" in err(R.COMMANDS["settings"], "--framerate 30")
+    kw, _g, notes = P(R.COMMANDS["settings"], "--resolution 1080p")     # (OPTION_READS: read outright, said)
+    assert kw["res"] == "1080p" and notes == ["read --resolution as --res"]
+    kw, _g, notes = P(R.COMMANDS["settings"], "--framerate 30")
+    assert kw["fps"] == 30 and notes == ["read --framerate as --fps"]
     assert "unknown option --sise. did you mean --size?" in err(R.COMMANDS["render"], "--sise 64", sc)   # typos too
     msg = err(R.COMMANDS["cammove"], "slingshot --bpm 128 --bars 30s", sc)
     assert msg.startswith("bars: '30s' is a length in seconds. use --seconds 30 (usage: cammove <preset>")
@@ -955,6 +1032,48 @@ def test_f5_unknown_options_and_values_in_the_wrong_slot():
            Arg("size", "float", "", default=2.0, flag=True, accepts=R.length_word))
     kw = P(c, "cat.png 3m")[0]
     assert (kw["as"], kw["size"]) == ("mesh", 3.0)
+
+
+def test_slab_words_as_options_point_at_clean_slab():
+    """bench R5 (slab-robot): '--base' got 'did you mean --bits?' (a near spelling); the words a model uses for a base
+    slab point at --slab. The bare words and 'base' for cut's axis read as they should."""
+    sc = scene("robot")
+    for word in ("base", "platform", "pedestal", "plinth", "floor"):
+        assert f"unknown option --{word}. did you mean --slab?" in err(R.COMMANDS["clean"], f"robot --{word}", sc)
+    assert P(R.COMMANDS["clean"], "robot slab", sc)[0]["slab"] is True
+    kw, given, _ = P(R.COMMANDS["cut"], "robot base 3cm", sc)
+    assert (kw["axis"], kw["value"], kw["keep"]) == ("bottom", 0.03, "above") and "keep" not in given
+    kw, given, _ = P(R.COMMANDS["cut"], "robot 0.1 top below force", sc)
+    assert (kw["axis"], kw["value"], kw["keep"], kw["force"]) == ("top", 0.1, "below", True) and "keep" in given
+    # bottom or top where the side to keep goes is that side ('bottom' was read as a near word, keep 'both': a
+    # second object at world z 0.5; then an error whose hint, 'cut robot bottom 0.5', kept the part above)
+    kw, given, _ = P(R.COMMANDS["cut"], "robot z 0.5 bottom", sc)
+    assert (kw["axis"], kw["value"], kw["keep"]) == ("z", 0.5, "below") and "keep" in given
+    kw, _, _ = P(R.COMMANDS["cut"], "robot bottom 0.03 top", sc)
+    assert (kw["axis"], kw["keep"]) == ("bottom", "above")
+    kw, _, _ = P(R.COMMANDS["cut"], "robot 0.03 bottom", sc)                   # (the first one is the axis)
+    assert (kw["axis"], kw["value"], kw["keep"]) == ("bottom", 0.03, "above")
+    # another arg's own word is never read as a near word of this one, and the error gives a line to type; a near
+    # word of its own still reads
+    assert err(R.COMMANDS["cut"], "robot bottom 0.5 x --cap", sc).endswith(
+        "keep: 'x' is not one of above, below, both ('x' is a word for axis, given as bottom). like: cut robot "
+        "bottom 0.5 above --cap")
+    kw, _, notes = P(R.COMMANDS["cut"], "robot z 0.5 abov", sc)
+    assert kw["keep"] == "above" and notes == ["read 'abov' as 'above'"]
+
+
+def test_a_percent_reaches_the_command_as_a_percent():
+    """'cut robot bottom 10%' is a tenth of its height, not 10 cm: a float typed as a percent arrives as a Percent,
+    the same number (0.1) to every other use."""
+    sc = scene("robot")
+    for line in ("robot bottom 10%", "robot bottom 10 percent", "robot bottom --value 10pct"):
+        v = P(R.COMMANDS["cut"], line, sc)[0]["value"]
+        assert isinstance(v, R.Percent) and v == pytest.approx(0.1) and isinstance(v, float), line
+    for line in ("robot bottom 0.1", "robot bottom 10cm"):
+        v = P(R.COMMANDS["cut"], line, sc)[0]["value"]
+        assert not isinstance(v, R.Percent) and v == pytest.approx(0.1), line
+    v = P(mk(Arg("amount", "float", "")), "30%")[0]["amount"]
+    assert v == pytest.approx(0.3) and v * 2 == pytest.approx(0.6) and f"{v:g}" == "0.3"
 
 
 # ---------------------------------------------------------------- the sweep (phase 3 recheck findings)
@@ -1042,7 +1161,8 @@ def test_free_text_keeps_its_tokens():
 
 
 def test_option_hints_and_thickness():
-    assert "did you mean --depth?" in err(R.lookup("text"), "Chimera --thickness 20cm", Scene())
+    kw, _g, notes = P(R.lookup("text"), "Chimera --thickness 20cm", Scene())
+    assert kw["depth"] == pytest.approx(0.2) and notes == ["read --thickness as --depth"]
     assert "put | where a new line starts" in err(R.lookup("text"), "NIGHT SHIFT --lines 2", Scene())
 
 
@@ -1091,3 +1211,461 @@ def test_a_missing_positional_gets_the_line_it_meant():
         assert not ok and "like: add cube top 1.2,0.8,0.05 --at 0,0,0.7." in res[-1]["message"], res[-1]["message"]
         ok, res = run("add", scene=os.path.join(d, "s.c3d"))            # nothing else typed: no line to fill
         assert not ok and "like:" not in res[-1]["message"]
+
+
+def test_unrig_is_on_the_sheet_with_its_alias():
+    from chimera3d import cli
+    cli.load_commands()
+    c = R.COMMANDS["unrig"]
+    assert R.ALIASES["unskin"] == "unrig" and c.group == "edit" and len(c.summary) <= 60
+    line = R.sheet_line(c)
+    assert line.startswith(" unrig <obj>") and len(line) <= 100 and "static" in line
+
+
+# ---------------------------------------------------------------- bench R5: sizes typed apart, hidden flags, reads
+
+def test_numbers_arg_reads_values_typed_apart():
+    """Arg.numbers: 'add cube post 0.1 1', '--size 4 4 0.1' and size=4 4 0.1 failed with 'unexpected'."""
+    c = mk(Arg("size", "str", "", default=None, numbers=3), Arg("at", "vec3", "", default=(0, 0, 0), flag=True))
+    assert P(c, "2 1 0.5")[0]["size"] == "2 1 0.5"
+    for line in ("--size 4 4 0.1", "--size=4 4 0.1", "size=4 4 0.1"):
+        kw, given, notes = P(c, line)
+        assert kw["size"] == "4 4 0.1" and given == {"size"} and notes == [], line
+    kw = P(c, "--size 4 --at 1,2,3")[0]                        # an option stops it
+    assert kw["size"] == "4" and kw["at"] == (1, 2, 3)
+    assert P(c, "2 3 --at 1 2 3")[0]["size"] == "2 3"
+    for line in ("1.2 x 0.8 x 0.05", "1.2, 0.8, 0.05", "(1.2, 0.8, 0.05)", "1.2 by 0.8 * 0.05"):
+        assert P(c, line)[0]["size"] == "1.2 0.8 0.05", line
+    assert "unexpected '4'" in err(c, "1 2 3 4")               # at most three
+    assert "unexpected '1'" in err(c, "0,5 1")                 # a decimal comma is one number, never joined
+    assert P(c, "120 80 5 cm")[0]["size"] == "120cm 80cm 5cm"  # a unit after them goes on each
+    assert P(c, "50 cm")[0]["size"] == "50cm"                  # one number and its unit, as before
+    assert P(c, "2")[0]["size"] == "2"
+    # the line it meant shows the numbers as one value
+    need = mk(Arg("shape", "str", "cube sphere cone torus plane grid disc tube capsule ico"),
+              Arg("size", "str", "", default=None, numbers=3), name="mk")
+    assert "like: mk cube 0.1,1." in err(need, "--size 0.1 1")
+
+
+def test_hidden_args_are_read_never_shown(reg):
+    c = mk(Arg("size", "str", "size", default=None, numbers=3),
+           Arg("color", "str", "colour", default=None, flag=True),
+           Arg("x", "str", "x size", default=None, flag=True, hidden=True))
+    assert c.usage() == "t [size] [--color text]" and "x size" not in c.help()
+    assert "x" not in R.tool_schema(c)["function"]["parameters"]["properties"]
+    for line in ("x=1.2", "--x 1.2", "--x=1.2"):
+        kw, given, _n = P(c, line)
+        assert kw["x"] == "1.2" and given == {"x"}, line
+    kw = P(c, "1.2 x 0.8")[0]                                  # a bare word naming it never sets it
+    assert kw["size"] == "1.2 0.8" and kw["x"] is None
+    assert "did you mean --x" not in err(c, "--xx 2")          # and it is never offered
+    R.command("t_hidden_pos", group="test", summary="s", args=[Arg("v", "str", "v", default=None, hidden=True)])(
+        lambda scene, v=None: None)
+    R.command("t_numbers_float", group="test", summary="s", args=[Arg("v", "float", "v", default=1.0, numbers=3)])(
+        lambda scene, v=1.0: None)
+    assert any("t_hidden_pos v: hidden needs flag=True" in w for w in R.REGISTRY_WARNINGS)
+    assert any("t_numbers_float v: numbers is for a str or text arg" in w for w in R.REGISTRY_WARNINGS)
+    # the real add: its x, y, z, width, depth and length are read but never listed
+    add = R.COMMANDS["add"]
+    hidden = {a.name for a in add.args if a.hidden}
+    assert hidden == {"x", "y", "z", "width", "depth", "length"}
+    sheet = next(ln for ln in R.cheat_sheet().splitlines() if ln.startswith(" add "))
+    shown = add.usage() + add.help() + sheet + str(R.tool_schema(add))
+    assert not any(f"--{h} " in shown or f"'{h}'" in shown for h in hidden)
+    assert add.usage().endswith("[--thickness auto] [--upright] [--at 0,0,0] [--color color] [--onto obj] "
+                                "[--side top|front|back|left|right|bottom]")
+
+
+def test_curated_option_reads():
+    """README 10: camera --to / --look-at were refused with a 'did you mean'; read outright with a note."""
+    sc = scene("rock")
+    kw, _g, notes = P(R.lookup("camera"), "--to 0,-4,1", sc)
+    assert kw["at"] == (0, -4, 1) and notes == ["read --to as --at"]
+    for line in ("--look-at rock", "--look-at=rock", "look_at=rock", "--target rock", "--lookat rock"):
+        kw, _g, notes = P(R.lookup("camera"), line, sc)
+        assert kw["aim"] == "rock" and len(notes) == 1 and notes[0].endswith("as --aim"), line
+    assert "unknown option --to. did you mean --at?" in err(R.lookup("camera"), "--at 0,-4,1 --to 0,-5,1", sc)
+    assert "did you mean --at?" in err(R.lookup("camera"), "--to 0,-5,1 --at 0,-4,1", sc)   # one place, twice
+    kw, _g, notes = P(R.lookup("text"), "to=be", Scene())       # a bare key=value that is no value: words
+    assert kw["words"] == "to=be" and notes == []
+    kw, _g, notes = P(R.lookup("camera"), "look_at=0,0,1", sc)  # an object, all or a point x,y,z
+    assert kw["aim"] == "0,0,1" and kw["name"] is None and notes == ["read look_at as --aim"]
+    kw, _g, _n = P(R.lookup("camera"), "look_at=up_there", sc)  # (no object, no point: a word, as before)
+    assert kw["name"] == "look_at=up_there"
+    assert "unknown option --length" in err(R.lookup("cammove"), "slingshot --length 8", sc)   # hint only
+    assert "unknown option --px" in err(R.lookup("add"), "cube --px 3", sc)
+    assert "unknown option --res. did you mean --size?" in err(R.lookup("render"), "--res 1080x1080", sc)
+    kw, _g, notes = P(R.lookup("light"), "spot key --to 0,0,2 --look-at rock", sc)
+    assert kw["at"] == (0, 0, 2) and kw["aim"] == "rock"
+    assert notes == ["read --to as --at", "read --look-at as --aim"]
+    kw, _g, notes = P(R.lookup("light"), "spot key --to left", sc)           # the word another flag takes
+    assert kw["side"] == "left" and notes == ["read '--to left' as --side left"]
+    kw, _g, notes = P(R.lookup("add"), "cube --location 0,0,0.3 --colour red", sc)
+    assert kw["at"] == (0, 0, 0.3) and kw["color"] == "red"
+    assert notes == ["read --location as --at", "read --colour as --color"]
+    assert P(R.lookup("add"), "cube --dims 1 2 3", sc)[0]["size"] == "1 2 3"
+    kw, _g, notes = P(R.lookup("cammove"), "slingshot --tempo 128 --duration 12", sc)
+    assert kw["bpm"] == 128 and kw["seconds"] == "12" and len(notes) == 2
+    assert P(R.lookup("export"), "--type glb", sc)[0]["format"] == "glb"
+    # pivot / around -> about, for a command that has one (rotate --about)
+    c = mk(Arg("obj", "obj", ""), Arg("about", "str", "", default=None, flag=True))
+    for line in ("rock --pivot origin", "rock --around origin", "rock pivot=origin"):
+        kw, _g, notes = P(c, line, sc)
+        assert kw["about"] == "origin" and len(notes) == 1 and notes[0].endswith("as --about"), line
+    # never a read when the command has the word as its own option, or two targets fit
+    own = mk(Arg("to", "vec3", "", default=None, flag=True), Arg("at", "vec3", "", default=None, flag=True))
+    assert P(own, "--to 1,2,3")[0]["to"] == (1, 2, 3) and P(own, "--to 1,2,3")[0]["at"] is None
+    two = mk(Arg("at", "vec3", "", default=None, flag=True), Arg("to", "vec3", "", default=None, flag=True))
+    assert "unknown option --position" in err(two, "--position 1,2,3")
+
+
+def test_a_missing_object_names_the_scene():
+    """qwen3:4b's 'array --count 6 ...' on an empty scene got only the usage, and hydra's bare 'color' too."""
+    line = "--count 6 --offset 0.5,0,0 --circle 0"
+    msg = err(R.lookup("array"), line, Scene())
+    assert msg.startswith("array: missing <obj> (object name), and the scene is empty: add, text or import "
+                          "something first. usage: array <obj> <count>")
+    msg = err(R.lookup("array"), line, scene("post", "rail"))
+    assert "array: missing <obj> (object name). objects: post, rail. like: array post 6 0.5,0,0 --circle 0. " \
+           "usage:" in msg
+    assert P(R.lookup("array"), line, scene("post"))[0]["obj"] == "post"        # one object: filled in, as before
+    msg = err(R.lookup("color"), "", scene("ball", "floor"))
+    assert "objects: ball, floor. like: color ball <color> (or all: color all <color>). usage: color" in msg
+    assert "and the scene is empty" in err(R.lookup("color"), "", Scene())
+    assert "denoise works on points/splats and the scene has none: rock (mesh)" in err(R.lookup("denoise"), "",
+                                                                                      scene("rock"))
+    assert "put it first, like: array rock 5" in err(R.lookup("array"), "5", scene("rock", "tree"))   # unchanged
+
+
+def test_a_read_into_a_slot_the_line_types_too():
+    """--type / --output / --dims filled light's kind, export's file, add's size; the same word typed as well
+    then had no slot ('light: unexpected key'). The same value twice is read once; another gets the key's hint."""
+    sc = scene("rock")
+    kw, given, notes = P(R.lookup("light"), "point key --type point", sc)
+    assert (kw["kind"], kw["name"]) == ("point", "key") and notes == [] and "kind" in given
+    kw, _g, notes = P(R.lookup("light"), "key --type spot", sc)                 # (nothing typed twice: read)
+    assert (kw["kind"], kw["name"]) == ("spot", "key") and notes == ["read --type as --kind"]
+    assert P(R.lookup("add"), "cube box 2 --dims 2", sc)[0]["size"] == "2"
+    assert "light: unknown option --type. did you mean --kind? usage: light" in err(R.lookup("light"),
+                                                                                  "point key --type spot", sc)
+    assert "export: unknown option --output. did you mean --file?" in err(R.lookup("export"), "x.glb --output y.glb",
+                                                                          sc)
+    assert "add: unknown option --dims. did you mean --size?" in err(R.lookup("add"), "cube box 2 --dims 1 2 3", sc)
+
+
+def test_a_bool_word_before_other_words_is_that_flag():
+    """'add torus ring upright 0.3': the word took the size's slot and 0.3 was 'unexpected'."""
+    sc = Scene()
+    for line in ("torus ring upright 0.3", "torus upright ring 0.3", "upright torus ring 0.3",
+                 "torus ring 0.3 upright"):
+        kw, _g, _n = P(R.lookup("add"), line, sc)
+        assert (kw["shape"], kw["name"], kw["size"], kw["upright"]) == ("torus", "ring", "0.3", True), line
+    kw = P(R.lookup("add"), "plane wall upright 4 3", sc)[0]
+    assert (kw["name"], kw["size"], kw["upright"]) == ("wall", "4 3", True)
+    kw = P(R.lookup("add"), "torus r upright 1", sc)[0]                      # last: no yes/no after it to take
+    assert (kw["size"], kw["upright"]) == ("1", True)
+    kw = P(R.lookup("add"), "cube upright 0.05,0.3,2", sc)[0]                 # the first reading stands
+    assert (kw["name"], kw["upright"]) == ("upright", False)
+    c = mk(Arg("name", "str", "", default=None), Arg("size", "str", "", default=None),
+           Arg("smooth", "bool", "", default=False, flag=True))
+    assert "unexpected" in err(c, "box upright 2")                              # (only a flag of the command)
+    kw = P(c, "box smooth 2")[0]
+    assert (kw["name"], kw["size"], kw["smooth"]) == ("box", "2", True)
+    assert "unexpected" in err(c, "box smooth 2", scene("smooth"))             # an object named so: not the flag
+
+
+def test_add_sizes_typed_with_x_between_them():
+    """'add cube 1.2 x 0.8 x 0.05' (no name: 1.2 lands in the name slot) is read again as 1.2x0.8x0.05."""
+    kw, _g, _n = P(R.lookup("add"), "cube 1.2 x 0.8 x 0.05", Scene())
+    assert kw["name"] == "1.2x0.8x0.05" and kw["x"] is None
+    kw, _g, _n = P(R.lookup("add"), "cube top 1.2 x 0.8 x 0.05", Scene())
+    assert kw["name"] == "top" and kw["size"] == "1.2 0.8 0.05"
+    kw, _g, _n = P(R.lookup("add"), "box top x=1.2 y=0.8 z=0.05", Scene())
+    assert (kw["x"], kw["y"], kw["z"]) == ("1.2", "0.8", "0.05")
+    kw, _g, _n = P(R.lookup("add"), "cube box 1 red", Scene())               # a colour after the size
+    assert kw["size"] == "1" and kw["color"] == "red"
+
+
+def test_a_command_with_only_hidden_flags_shows_no_more_options(reg):
+    """'..' says 'more options: help <command>'; hidden flags are none of them (sheet, setup line, AGENTS.md)."""
+    import importlib.util
+    import os
+    c = Command(name="zz-hid", group="mesh", summary="s", fn=lambda: None,
+                args=[Arg("obj", "obj", ""), Arg("x", "str", "", default=None, flag=True, hidden=True)])
+    assert R.sheet_line(c) == " zz-hid <obj> - s"
+    R.command("zz-hid-setup", group="help", summary="s", mutates=False, needs_scene=False,
+              args=[Arg("x", "str", "", default=None, flag=True, hidden=True)])(lambda x=None: None)
+    assert "zz-hid-setup .." not in R.cheat_sheet() and "zz-hid-setup" in R.cheat_sheet()
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    spec = importlib.util.spec_from_file_location("gen_agents_md", os.path.join(root, "tools", "gen_agents_md.py"))
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    assert gen.line(c) == "zz-hid <obj> - s"
+
+
+# ---------------------------------------------------------------- final review: lines that run, lists, reads
+
+def test_a_missing_object_line_never_names_the_object_another_value_names():
+    """Review B3: 'move --onto head --side front' offered 'like: move body --onto head ...' (the first object; it
+    moved the snowman's body) and 'or all: move all --onto head' (head on itself). The line takes the last other
+    object, never one the line names, and no all."""
+    sc = scene("body", "head", "nose")
+    msg = err(R.lookup("move"), "--onto head --side front", sc)
+    assert "objects: body, head, nose. like: move nose --onto head --side front. usage:" in msg, msg
+    msg = err(R.lookup("move"), "--onto table", scene("table", "book"))
+    assert "like: move book --onto table. usage:" in msg and "(or all:" not in msg, msg
+    msg = err(R.lookup("move"), "--onto a,b", scene("a", "b"))                  # (a list names its objects too)
+    assert "like: move <obj> --onto a,b. usage:" in msg, msg
+    assert "like: array post 6 0.5,0,0 --circle 0." in err(R.lookup("array"), "--count 6 --offset 0.5,0,0 --circle 0",
+                                                             scene("post", "rail"))      # (nothing named: as before)
+
+
+def test_a_percent_comes_back_as_a_percent_in_a_line():
+    """Review B11: 'cut --axis bottom --value 10%' offered 'like: cut table bottom 0.1', which cuts 10 cm, not 10%."""
+    msg = err(R.lookup("cut"), "--axis bottom --value 10%", scene("table", "book"))
+    assert "like: cut table bottom 10% (or all: cut all bottom 10%)." in msg, msg
+
+
+def test_two_words_that_name_one_choice_and_modifiers_after_a_near_word():
+    """Review E3: 'material car car paint red' made a glass car: 'car' was read as near 'clear' (glass) and 'paint'
+    qualified it. Two words typed together that name a choice are that choice; a modifier qualifies only a choice
+    typed as one."""
+    sc = scene("ball")
+    for line in ("ball car paint red", "ball red car paint", "ball clear coat red"):
+        kw, _g, notes = parse_ex(R.lookup("material"), line.split(), sc)
+        assert (kw["preset"], kw["color"], notes) == ("glossy", "red", []), line
+    assert "bad color 'paint'" in err(R.lookup("material"), "ball cr paint", sc)        # (a near word + paint: no look)
+    kw, _g, notes = P(R.lookup("material"), "ball glas", sc)                            # (a near word alone: as before)
+    assert kw["preset"] == "glass" and notes == ["read 'glas' as 'glass'"]
+
+
+def test_an_objects_name_is_never_a_near_choice_and_obj_lists_gather():
+    """Review E6 / A9: 'export x.glb --obj crate lantern' read 'lantern' as 'blender' (one object written), and
+    '--obj crate, lantern' failed. An obj flag that takes several joins the object names typed after it."""
+    sc = scene("crate", "lantern", "b")
+    for line in ("x.glb --obj crate lantern", "x.glb --obj crate, lantern", "x.glb --obj=crate lantern",
+                 "x.glb --obj the crate lantern"):
+        kw, given, notes = P(R.lookup("export"), line, sc)
+        assert (kw["obj"], kw["target"], notes) == ("crate,lantern", "blender", []), line
+    kw, _g, notes = P(R.lookup("export"), "y.glb --obj crate b mixxer", sc)
+    assert (kw["obj"], kw["target"]) == ("crate,b", "mixxer") and notes == []
+    kw, _g, notes = P(R.lookup("export"), "y.glb lantern", sc)                         # never read as 'blender':
+    assert (kw["file"], kw["obj"], kw["target"], notes) == ("y.glb", "lantern", "blender", [])     # it is --obj
+
+
+def test_object_words_where_export_wants_a_file_and_target_join_obj():
+    """Final review F1: the line E6's error gave moved one object word to --obj and left the others where they were
+    ('export crate lantern' -> 'export crate --obj lantern': the lantern alone, in a file named crate). The second
+    reading puts every object word there in --obj as one list (after a typed --obj); the first reading's error, seen
+    only when that fails too, gives that line when it reads, else where objects go."""
+    sc = scene("crate", "lantern", "lamp")
+    ex = R.lookup("export")
+    for line, want in (("crate lantern", (None, "crate,lantern", "blender")),
+                       ("both.glb crate lantern", ("both.glb", "crate,lantern", "blender")),
+                       ("both.glb crate,lantern", ("both.glb", "crate,lantern", "blender")),
+                       ("both.glb crate..lantern web", ("both.glb", "crate..lantern", "web")),
+                       ("both.glb lantern --obj crate", ("both.glb", "crate,lantern", "blender")),
+                       ("both.glb lantern --obj=crate", ("both.glb", "crate,lantern", "blender")),
+                       ("both.glb lantern --obj the crate", ("both.glb", "crate,lantern", "blender")),
+                       ("the crate the lantern mixxer", ("mixxer", "crate,lantern", "blender")),    # (export: a
+                       # target in the file slot is the target)
+                       ("the crate and the lantern", (None, "crate,lantern", "blender")),   # (never 'and.glb')
+                       ("both.glb crate with lantern", ("both.glb", "crate,lantern", "blender")),
+                       ("crate both.glb", ("both.glb", "crate", "blender")),
+                       ("crate web.glb", ("web.glb", "crate", "blender")),      # (a file name is never near 'web')
+                       ("lamp lamp_mixxer mixxer", ("lamp_mixxer", "lamp", "mixxer"))):     # (as before)
+        kw, _g, notes = P(ex, line, sc)
+        assert (kw["file"], kw["obj"], kw["target"], notes) == (*want, []), (line, kw)
+    with pytest.raises(C3DError) as e:                     # the first reading alone: the line to type, which reads
+        R._parse_once(ex, "both.glb crate lantern".split(), sc)
+    assert str(e.value) == ("target: 'crate' is not one of blender, mixxer, web. 'crate' is an object: export "
+                            "both.glb --obj crate,lantern"), str(e.value)
+    with pytest.raises(C3DError) as e:
+        R._parse_once(ex, "both.glb crate..lantern".split(), sc)
+    assert str(e.value).endswith("'crate..lantern' names objects: export both.glb --obj crate..lantern"), str(e.value)
+    assert P(ex, "both.glb --obj crate,lantern", sc)[0]["obj"] == "crate,lantern"
+    assert err(ex, "crate lantern foo bar", sc).endswith("'lantern' is an object: objects go after --obj, like --obj "
+                                                         "crate,lantern")
+    assert "is not one of" in err(ex, "both.glb crate,nothere", sc)     # (a part that names nothing: no objects)
+    kw, _g, _n = P(R.lookup("camera"), "--aim the crate", sc)                          # (an article before it)
+    assert kw["aim"] == "crate"
+
+
+def test_object_hint_never_offers_all_when_another_value_names_one_of_them(c3d, tmp_path):
+    """Review E15: two props both called 'asset' in their files: 'move asset --onto crate' offered 'move all --onto
+    crate' (crate on itself). No all line then; a name several parts had in their files says which they are."""
+    from chimera3d.io import save_file
+    for name in ("crate", "lantern"):
+        one = Scene()
+        one.add(Obj("asset", "mesh", box()))
+        save_file(one, str(tmp_path / f"{name}.glb"))
+    ok, res = c3d(f"import {tmp_path / 'crate.glb'} crate; import {tmp_path / 'lantern.glb'} lantern; move lantern 3,0,0")
+    assert ok, res
+    ok, res = c3d("move asset --onto crate")
+    msg = res[-1]["message"]
+    assert not ok and msg.endswith("'asset' is what crate.glb and lantern.glb call their parts: say which: crate, "
+                                   "lantern"), msg
+    ok, res = c3d("scale asset 2")                                       # (nothing else named: all is still offered)
+    assert not ok and res[-1]["message"].endswith("say which: crate, lantern; for all of them: scale all 2")
+    ok, res = c3d("add cube table; scale chair 75%")
+    assert not ok and res[-1]["message"].endswith("for all of them: scale all 75%")
+
+
+def test_list_and_word_to_args_are_checked_and_read(reg):
+    """Arg.many and Arg.word_to: what they are for is checked when a command registers; word_to reads a colour typed
+    right after a bool flag, never one in capitals or one the line types as its own option."""
+    @reg.command("zzmany", "test", "s", args=[Arg("n", "int", "", default=1, many=True),
+                                              Arg("glow", "bool", "", default=False, flag=True, word_to="nope")])
+    def _zz(scene, n=1, glow=False):
+        return None
+    assert any("zzmany n: many is for a flag that names objects" in w for w in reg.REGISTRY_WARNINGS)
+    assert any("zzmany glow: word_to is for a bool flag" in w for w in reg.REGISTRY_WARNINGS)
+    text = R.lookup("text")
+    for line, words, colour in (("HELLO --glow hotpink", "HELLO", "hotpink"), ("HELLO --glow=hotpink", "HELLO", "hotpink"),
+                                ("HELLO --glow hot pink", "HELLO", "hotpink"), ("RED ALERT --glow RED", "RED ALERT RED",
+                                                                                 None),
+                                ("HELLO --glow red --color blue", "HELLO red", "blue")):
+        kw, _g, notes = P(text, line, Scene())
+        assert (str(kw["words"]), kw["color"], kw["glow"]) == (words, colour, True), line
+    assert P(text, "HI --glow hotpink", Scene())[2] == ["read 'hotpink' after --glow as --color hotpink"]
+    kw, _g, notes = P(text, "HI --emissive pink", Scene())
+    assert kw["glow"] and kw["color"] == "pink" and notes == ["read 'pink' after --emissive as --color pink",
+                                                              "read --emissive as --glow"]
+
+
+def test_cm6_a_command_has_its_own_words_for_an_unknown_option():
+    """CM6: Command.unknown(key, tokens, scene) gives a command's own words after 'unknown option --<key>', as
+    Command.missing does for a missing positional; OPTION_HINTS still come first, a close name after."""
+    seen = []
+
+    def own(key, tokens, scene):
+        seen.append((key, list(tokens)))
+        return "like: demo rock 2" if key != "plain" else None
+
+    cmd = R.Command(name="demo", group="edit", summary="a test", fn=lambda **kw: None, unknown=own,
+                    args=[R.Arg("obj", "obj", "object name"), R.Arg("size", "float", "metres", default=1.0, flag=True)])
+    assert err(cmd, "rock --thickness 0.1") == "demo: unknown option --thickness. like: demo rock 2"
+    assert seen[-1] == ("thickness", ["rock", "--thickness", "0.1"])
+    assert err(cmd, "rock --plain 2").startswith("demo: unknown option --plain. usage: demo <obj>")   # (None)
+    assert err(cmd, "rock --sise 2").startswith("demo: unknown option --sise. like: demo rock 2")
+    text = R.Command(name="text", group="text", summary="a test", fn=lambda **kw: None, unknown=own,
+                     args=[R.Arg("words", "str", "the words")])
+    assert err(text, "HI --lines 2") == ('text: unknown option --lines. put | where a new line starts, like: text '
+                                         '"NIGHT|SHIFT"')                 # (OPTION_HINTS before the hook)
+
+    def broken(key, tokens, scene):
+        raise ValueError("a bug in the hook")
+    cmd.unknown = broken                                                  # (a hook that fails: the parser's words)
+    assert err(cmd, "rock --thickness 0.1").startswith("demo: unknown option --thickness. usage: demo <obj>")
+
+
+
+# ---------------------------------------------------------------- R6 real runs: a camera or light word (CR4)
+
+def test_cr4_a_missing_camera_or_light_offers_the_line_that_makes_one_never_all(tmp_path):
+    """qwen3.5:2b on the stage: 'move camera -4,0,0' with no camera answered "... for all of them: move all -4,0,0"
+    (the floor and the ball). A camera or light word that names nothing gets the line that adds one there (named by
+    the word, so the next line finds it), or names the one there is; 'all' never. Each line runs as written."""
+    from chimera3d import run
+    path = str(tmp_path / "s.c3d")
+    ok, res = run("add plane floor --size 4; add sphere ball 0.6", scene=path)
+    cases = [("move camera -4,0,0", "no camera yet; to add one there: camera --at -4,0,0 --aim ball"),
+             ("move light 0,0,2", "no light yet; to add one there: light point light --at 0,0,2 --aim ball"),
+             ("move sun 0,0,5", "no light yet; to add one there: light sun --at 0,0,5 --aim ball"),
+             ("move warm_light to 0,1,2",
+              "no light yet; to add one there: light point warm_light --at 0,1,2 --aim ball"),
+             ("rotate camera z 90", "no camera yet; to add one: camera --aim ball")]
+    for line, tail in cases:
+        ok, res = run(line, scene=path)
+        msg = res[-1]["message"]
+        assert not ok and msg.endswith(tail) and "for all of them" not in msg and " all " not in msg, (line, msg)
+    ok, res = run("scale light 2", scene=path)                       # (other commands: no line, and never all)
+    assert not ok and res[-1]["message"].endswith("objects: floor, ball"), res[-1]["message"]
+    for line, tail in cases[:2]:
+        ok, res = run(tail.rsplit(": ", 1)[1], scene=path)
+        assert ok, res[-1]["message"]
+    ok, res = run("move light 0,0,1", scene=path)                     # (named by the word: found now)
+    assert ok, res[-1]["message"]
+    ok, res = run("move cam 1,0,0", scene=path)
+    msg = res[-1]["message"]
+    assert not ok and msg.endswith("the camera is Camera: move Camera 1,0,0"), msg
+    ok, res = run("light spot key --at 2,0,2; move lamp 0,0,1", scene=path)
+    assert not ok and res[-1]["message"].endswith("the lights are light and key: move light 0,0,1"), res[-1]
+    ok, res = run("scale lamp 2", scene=path)                         # (scale takes no light: no line to offer)
+    assert not ok and res[-1]["message"].endswith("the lights are light and key"), res[-1]["message"]
+    ok, res = run("move Camera 1,0,0", scene=path)
+    assert ok
+    ok, res = run("move chiar 1,0,0", scene=path)                     # (any other word: as before)
+    assert not ok and res[-1]["message"].endswith("for all of them: move all 1,0,0"), res[-1]["message"]
+
+
+# ---------------------------------------------------------------- R6 review: the CR4 hint only where it fits (F5)
+
+@pytest.mark.parametrize("setup,line,tail", [
+    ("add plane floor 4; add cylinder lamp_post 0.3", "move lamp 0,0,1",
+     "no object named 'lamp'. did you mean lamp_post? objects: floor, lamp_post"),
+    ("add plane floor 4; add cube camera_body 0.3", "move camera 0,0,1",
+     "no object named 'camera'. did you mean camera_body? objects: floor, camera_body"),
+    ("add sphere sun 1; add sphere earth 0.3 --at 3,0,0", "move suns 1,0,0",
+     "no object named 'suns'. did you mean sun? objects: sun, earth"),
+    ("add cube crate 0.6; add cylinder lantern 0.2 --height 0.4 --at 2,0,0", "move lamp --onto crate",
+     "no object named 'lamp'. objects: crate, lantern"),
+    ("add cube desk 1; add cube desk_lamp 0.2 --at 2,0,0; light spot key --at 0,0,3", "move lamp 0,0,1",
+     "no object named 'lamp'. did you mean desk_lamp? objects: desk, desk_lamp, key"),
+])
+def test_cr4_f5_a_light_or_camera_word_that_may_name_a_part_gets_no_line(tmp_path, setup, line, tail):
+    """The add-a-light or add-a-camera line came next to 'did you mean lamp_post' (a mesh), on a mesh named
+    camera_body, for 'suns' beside a sphere called sun, and on an --onto placement: on requests about a part. There
+    the error stays as it was (and never offers 'all')."""
+    from chimera3d import run
+    path = str(tmp_path / "s.c3d")
+    ok, res = run(setup, scene=path)
+    assert ok, res[-1]["message"]
+    ok, res = run(line, scene=path)
+    msg = res[-1]["message"]
+    assert not ok and msg.endswith(tail), msg
+
+
+def test_cr4_f5_a_lights_role_name_finds_the_light_there_is(tmp_path):
+    """'move key 0,0,1' with the light named main answered 'for all of them: move all 0,0,1': key, fill and rim (the
+    light command's own names) are light words when the scene has a light. With no light, as before."""
+    from chimera3d import run
+    path = str(tmp_path / "s.c3d")
+    ok, res = run("add plane floor 4; add sphere ball 0.6", scene=path)
+    ok, res = run("move key 0,0,1", scene=path)
+    assert not ok and res[-1]["message"].endswith("for all of them: move all 0,0,1"), res[-1]["message"]
+    ok, res = run("light spot main --at 0,0,3", scene=path)
+    for line, tail in (("move key 0,0,1", "the light is main: move main 0,0,1"),
+                       ("rotate fill x 10", "the light is main: rotate main x 10")):
+        ok, res = run(line, scene=path)
+        msg = res[-1]["message"]
+        assert not ok and msg.endswith(tail) and " all " not in msg, msg
+        ok, res = run(tail.rsplit(": ", 1)[1], scene=path)
+        assert ok, res[-1]["message"]
+
+
+# ---------------------------------------------------------------- R6: groups in an object slot (CN3)
+
+def test_cn3_a_group_in_an_object_slot_that_takes_all_arrives_as_a_group():
+    """'size post1..post3 1', 'size post* 1', 'color post1,post2 red': the object slot of a command that takes 'all'
+    hands a list, range or wildcard whose pieces all name objects to the command as a scene.Group (the command reads
+    it as 'all' over those objects); an object's own name, a word that names nothing, a piece that names nothing,
+    'all' itself and a slot that takes one object (array) get the word as typed. 'post1, post2' with a space after the
+    comma is one list; 'post1,' alone is post1."""
+    from chimera3d.scene import Group
+    sc = scene("post1", "post2", "post3", "rail")
+    size, color, array = R.lookup("size"), R.lookup("color"), R.lookup("array")
+    for line, want in [("post1..post3 1", "post1..post3"), ("post* 1", "post*"), ("post1,post2 1", "post1,post2")]:
+        kw = parse_ex(size, line.split(), sc)[0]
+        assert isinstance(kw["obj"], Group) and kw["obj"] == want, (line, kw)
+    for line, want in [("post1 1", "post1"), ("all 1", "all"), ("foo* 1", "foo*"), ("post1..post9 1", "post1..post9")]:
+        kw = parse_ex(size, line.split(), sc)[0]
+        assert not isinstance(kw["obj"], Group) and kw["obj"] == want, (line, kw)
+    kw = parse_ex(color, ["post1,", "post2", "white"], sc)[0]
+    assert isinstance(kw["obj"], Group) and kw["obj"] == "post1,post2" and kw["color"] == "white", kw
+    kw = parse_ex(color, ["the", "post1,", "post3", "white"], sc)[0]
+    assert kw["obj"] == "post1,post3" and kw["color"] == "white", kw
+    kw = parse_ex(color, ["post1,", "white"], sc)[0]
+    assert kw["obj"] == "post1" and not isinstance(kw["obj"], Group), kw
+    kw = parse_ex(array, ["post1..post3", "3"], sc)[0]
+    assert kw["obj"] == "post1..post3" and not isinstance(kw["obj"], Group), kw

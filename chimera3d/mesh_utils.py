@@ -2,7 +2,8 @@
 
 Every function that drops or merges vertices or faces keeps a Mesh's optional
 arrays aligned: per-vertex ``normals``/``colors``/``uvs`` and per-face
-``face_materials``.
+``face_materials``, and a rigged mesh's bone influences (``joints``/``weights``,
+SKIN: by index, never interpolated; see the end of this file).
 
 Terms used below:
 
@@ -604,7 +605,8 @@ def make_mesh(like: Mesh, positions, faces, attrs: Optional[Dict[str, np.ndarray
     return Mesh(positions=np.asarray(positions, dtype=np.float32).reshape(-1, 3),
                 faces=as_faces(faces).astype(np.int32),
                 normals=attrs.get("normals"), colors=attrs.get("colors"), uvs=attrs.get("uvs"),
-                face_materials=face_materials, smooth=like.smooth)
+                face_materials=face_materials, smooth=like.smooth,
+                joints=attrs.get("joints"), weights=attrs.get("weights"))     # (bone influences: SKIN, below)
 
 
 def take_vertices(mesh: Mesh, vert_idx, faces_new, face_idx=None, face_materials=None) -> Mesh:
@@ -612,6 +614,7 @@ def take_vertices(mesh: Mesh, vert_idx, faces_new, face_idx=None, face_materials
     (indices into vert_idx). face_idx picks face_materials from the old faces."""
     vi = np.asarray(vert_idx, dtype=np.int64)
     attrs = {k: a[vi] for k, a in vertex_attrs(mesh).items()}
+    attrs.update({k: a[vi] for k, a in skin_attrs(mesh).items()})       # (bone influences go by index too)
     fm = face_materials
     if fm is None:
         old = face_mats(mesh)
@@ -693,6 +696,7 @@ def merge_vertex_groups(mesh: Mesh, labels, k: int, drop_bad_faces: bool = True)
             ln = np.linalg.norm(v, axis=1, keepdims=True)
             v = v / np.where(ln > 0, ln, 1.0)
         attrs[name] = v
+    attrs.update(merge_skin(mesh, labels, k))
     f = labels[as_faces(mesh.faces)]
     fm = face_mats(mesh)
     keep = np.ones(len(f), dtype=bool)
@@ -851,6 +855,7 @@ def concat_meshes(meshes: Sequence[Mesh], face_materials: Optional[Sequence[Opti
             else:
                 parts.append(vertex_normals(m.positions, m.faces))
         attrs[name] = np.concatenate(parts, axis=0)
+    attrs.update(concat_skin(meshes))
     fm = None
     if any(x is not None for x in fms):
         fm = np.concatenate([np.asarray(x, dtype=np.int32) if x is not None else np.zeros(m.n_faces, dtype=np.int32)
@@ -1200,3 +1205,247 @@ def triangulate_planar_loops(points3d, loops: Sequence[np.ndarray], normal) -> n
     if not tris:
         return np.zeros((0, 3), dtype=np.int64)
     return np.concatenate(tris, axis=0)
+
+
+# ---------------------------------------------------------------- bone influences (chimera3d/rig.py)
+
+# A rigged mesh's per-vertex bone influences: joints (N,4) uint16 and weights (N,4) float32. They go by index
+# (take_vertices, concat_meshes, mesh_transformed) and never into VERT_ATTRS, whose arrays edits interpolate: a
+# new vertex gets them from the nearest old one (rig.after) or loses the skeleton, with a note.
+SKIN = ("joints", "weights")
+
+
+def skin_attrs(mesh: Mesh) -> Dict[str, np.ndarray]:
+    """The bone influences a mesh really has (both, one row of 4 per vertex), else {}."""
+    j, w = getattr(mesh, "joints", None), getattr(mesh, "weights", None)
+    if j is None or w is None or j.shape != (mesh.n_verts, 4) or w.shape != (mesh.n_verts, 4):
+        return {}
+    return {"joints": j, "weights": w}
+
+
+def concat_skin(meshes: Sequence[Mesh]) -> Dict[str, np.ndarray]:
+    """concat_meshes' bone influences: only when every part has them (rows as they are)."""
+    have = [skin_attrs(m) for m in meshes]
+    if not have or not all(have):
+        return {}
+    return {k: np.concatenate([h[k] for h in have], axis=0) for k in SKIN}
+
+
+def merge_skin(mesh: Mesh, labels, k: int) -> Dict[str, np.ndarray]:
+    """merge_vertex_groups' bone influences for k groups of vertices: a group whose vertices share one row keeps it
+    exactly; any other gets the 4 joints with the most weight summed over its vertices, scaled to sum to 1."""
+    sk = skin_attrs(mesh)
+    if not sk or k <= 0:
+        return {}
+    labels = np.asarray(labels, dtype=np.int64)
+    j, w = sk["joints"].astype(np.int64), sk["weights"].astype(np.float64)
+    first = np.full(k, -1, dtype=np.int64)
+    first[labels[::-1]] = np.arange(len(labels))[::-1]
+    present = first >= 0
+    lead = np.where(present, first, 0)[labels]
+    same = (j == j[lead]).all(axis=1) & (w == w[lead]).all(axis=1)
+    mixed = np.bincount(labels[~same], minlength=k) > 0
+    out_j = np.zeros((k, 4), dtype=np.int64)
+    out_w = np.zeros((k, 4), dtype=np.float64)
+    out_w[:, 0] = 1.0
+    out_j[present] = j[first[present]]
+    out_w[present] = w[first[present]]
+    rows = np.flatnonzero(mixed[labels])
+    if len(rows):
+        g = np.repeat(labels[rows], 4)
+        jj, ww = j[rows].reshape(-1), w[rows].reshape(-1)
+        nz = ww > 0
+        span = int(jj.max()) + 1 if len(jj) else 1
+        key, inv = np.unique(g[nz] * span + jj[nz], return_inverse=True)
+        tot = np.bincount(inv.reshape(-1), weights=ww[nz])
+        grp, jnt = key // span, key % span
+        order = np.lexsort((-tot, grp))
+        grp, jnt, tot = grp[order], jnt[order], tot[order]
+        start = np.ones(len(grp), dtype=bool)
+        start[1:] = grp[1:] != grp[:-1]
+        rank = np.arange(len(grp)) - np.maximum.accumulate(np.where(start, np.arange(len(grp)), 0))
+        top = rank < 4
+        gm = np.flatnonzero(mixed)
+        out_j[gm] = 0
+        out_w[gm] = 0.0
+        out_j[grp[top], rank[top]] = jnt[top]
+        out_w[grp[top], rank[top]] = tot[top]
+        s = out_w[gm].sum(axis=1)
+        empty = ~(s > 0)
+        out_w[gm[empty]] = (1.0, 0.0, 0.0, 0.0)
+        s[empty] = 1.0
+        out_w[gm] /= s[:, None]
+    return {"joints": out_j.astype(np.uint16), "weights": out_w.astype(np.float32)}
+
+
+# ---------------------------------------------------------------- base slabs (the floor a 3D generator leaves)
+
+SLAB_THIN = 0.2          # a base slab is at most 20% of the height ...
+SLAB_NARROW = 0.25       # ... what stands on it covers at most 25% of its cells ...
+SLAB_FILL = 0.45         # ... and it fills at least 45% of the footprint box (a plate, a disc or a square turned
+#                          45 degrees do; feet and legs do not)
+SLAB_GRID = 32           # footprint cells along x and along y
+SLAB_ZBINS = 256         # height bins
+SLAB_SAMPLES = 20_000    # points spread over the faces (a low-poly slab is more than its 8 corners)
+
+
+def surface_samples(points, faces, n: int = SLAB_SAMPLES, seed: int = 0) -> np.ndarray:
+    """n points spread over the faces by area, (n,3) float64; (0,3) when the faces have no area. The seed is
+    fixed, so a mesh gives the same points every time (the scene summary reads them, and the agent compares
+    two summaries to spot a step that changed nothing). Faces with an index out of range or a NaN corner are
+    skipped."""
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    f = as_faces(faces)
+    if len(f) == 0 or len(p) == 0 or n <= 0:
+        return np.zeros((0, 3))
+    ok = ((f >= 0) & (f < len(p))).all(axis=1)
+    if not ok.all():
+        f = f[ok]
+        if len(f) == 0:
+            return np.zeros((0, 3))
+    area = np.linalg.norm(face_cross(p, f), axis=1)
+    area = np.where(np.isfinite(area), area, 0.0)
+    cdf = np.cumsum(area)
+    total = float(cdf[-1])
+    if not (total > 0 and math.isfinite(total)):
+        return np.zeros((0, 3))
+    rng = np.random.default_rng(seed)
+    fi = f[np.minimum(np.searchsorted(cdf, rng.random(n) * total, side="right"), len(f) - 1)]
+    s = np.sqrt(rng.random(n))[:, None]
+    r = rng.random(n)[:, None]
+    return p[fi[:, 0]] * (1.0 - s) + p[fi[:, 1]] * (s * (1.0 - r)) + p[fi[:, 2]] * (s * r)
+
+
+def base_slab(points, faces=None) -> Optional[Dict[str, float]]:
+    """The base slab under a model, from its world points (z up), or None: a thin layer at its very bottom, much
+    wider than what stands on it (the floor a 3D generator puts under a model; a pedestal or a round base reads
+    the same). With faces, only the vertices they use are read, and points spread over the faces too.
+
+    On an occupancy grid (SLAB_GRID x SLAB_GRID cells over the footprint, SLAB_ZBINS height bins): the lowest
+    bin, in the bottom SLAB_THIN of the height, at and under which the points fill at least SLAB_FILL of the
+    cells while everything over it covers at most SLAB_NARROW of what they fill. A flat sheet (no thickness, like
+    a photo mesh's floor) is no slab. A shape whose upper 80% spreads over most of its footprint (nearly every
+    shape without a slab) returns at once.
+
+    Returns world metres: bottom, top (its top surface beside what stands on it), thickness, width and depth (its
+    x/y size), margin (covers a rough top), plane (top + margin: a cut there leaves none of it), and rest_w,
+    rest_d (the x/y size of what stands on it by area, 1st to 99th percentile, so a stray bit does not widen it)
+    and rest_h (from the plane to the top)."""
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    keep = finite_mask(p)
+    if faces is not None:                           # (vertices no face uses are junk: clean removes them)
+        f = as_faces(faces)
+        used = np.zeros(len(p), dtype=bool)
+        used[f[((f >= 0) & (f < len(p))).all(axis=1)].reshape(-1)] = True
+        keep &= used
+    q = p if keep.all() else p[keep]
+    if len(q) < 4:
+        return None
+    lo, hi = q.min(axis=0), q.max(axis=0)
+    h = float(hi[2] - lo[2])
+    w = hi[:2] - lo[:2]
+    if not (math.isfinite(h) and h > 0 and np.isfinite(w).all() and w[0] > 0 and w[1] > 0):
+        return None
+    up = q[q[:, 2] > lo[2] + SLAB_THIN * h, :2]
+    uw = up.max(axis=0) - up.min(axis=0)
+    if uw[0] * uw[1] > 0.6 * w[0] * w[1]:              # the upper part is about as wide: no slab (the quick exit)
+        return None
+    nv = len(q)                                     # q[:nv]: the vertices, then points spread over the faces
+    smp = surface_samples(p, faces) if faces is not None else np.zeros((0, 3))
+    smp = smp[finite_mask(smp)]
+    if len(smp):
+        q = np.concatenate([q, smp])
+    zb = np.clip(((q[:, 2] - lo[2]) * (SLAB_ZBINS / h)).astype(np.int64), 0, SLAB_ZBINS - 1)
+    cxy = np.clip(((q[:, :2] - lo[:2]) * (SLAB_GRID / w)).astype(np.int64), 0, SLAB_GRID - 1)
+    cell = cxy[:, 0] * SLAB_GRID + cxy[:, 1]
+    occ = np.zeros((SLAB_ZBINS, SLAB_GRID * SLAB_GRID), dtype=bool)
+    occ[zb, cell] = True
+    above = np.logical_or.accumulate(occ[::-1], axis=0)[::-1]       # anything at or over each bin, per cell
+    below = np.logical_or.accumulate(occ, axis=0)
+    n_above, n_below = above.sum(axis=1), below.sum(axis=1)
+    nb = int(SLAB_THIN * SLAB_ZBINS)
+    ok = ((n_below[:nb] >= SLAB_FILL * SLAB_GRID ** 2) & (n_above[1:nb + 1] > 0)
+          & (n_above[1:nb + 1] <= SLAB_NARROW * n_below[:nb]))
+    if not ok.any():
+        return None
+    b = int(np.argmax(ok))
+    slab = (zb <= b) & ~above[b + 1][cell]          # its points beside the cells of what stands on it
+    if not slab.any():
+        return None
+    sc, sz = cell[slab], q[slab, 2]
+    o = np.argsort(sc, kind="stable")
+    tops = np.maximum.reduceat(sz[o], np.flatnonzero(np.r_[True, sc[o][1:] != sc[o][:-1]]))   # its top, per cell
+    vz = q[:nv][slab[:nv], 2]                       # (a point on a face is never above its corners: exact)
+    top = float(vz.max()) if len(vz) else float(tops.max())
+    thick = top - float(lo[2])
+    if not thick >= max(0.005 * h, 5e-4):
+        return None
+    near = tops[tops >= top - 0.3 * thick]          # (its side walls, and a cell no point on its top fell in, stay out)
+    rough = float(near.std()) if len(near) > 1 else 0.0          # a rough or uneven top
+    margin = max(0.002 * h, 2.0 * rough, 2e-4)
+    plane = top + margin
+    pts = smp if len(smp) else q                    # (by area: a dense part's many vertices do not weigh more)
+    rest = pts[pts[:, 2] > plane + margin]
+    if not len(rest):
+        rest = q[q[:, 2] > plane + margin]
+        if not len(rest):
+            return None
+    rlo, rhi = np.percentile(rest[:, :2], [1, 99], axis=0)
+    sxy = q[slab, :2]
+    size = sxy.max(axis=0) - sxy.min(axis=0)
+    return {"bottom": float(lo[2]), "top": top, "thickness": thick, "width": float(size[0]),
+            "depth": float(size[1]), "margin": margin, "plane": plane, "rest_w": float(rhi[0] - rlo[0]),
+            "rest_d": float(rhi[1] - rlo[1]), "rest_h": float(hi[2]) - plane}
+
+
+def slab_of(scene, o) -> Optional[Dict[str, float]]:
+    """mesh_slab of an object (None for anything but a mesh with faces)."""
+    m = getattr(o, "data", None)
+    if getattr(o, "kind", None) != "mesh" or m is None or not len(m.faces):
+        return None
+    return mesh_slab(m, scene.world_matrix(o))
+
+
+def mesh_slab(m: Mesh, world_matrix) -> Optional[Dict[str, float]]:
+    """base_slab of a mesh placed by world_matrix, plus 'tris' (its faces at or under the slab's plane), or None.
+    Kept on the Mesh (m._slab_memo) with the very positions and faces arrays it was found from and the matrix's
+    bytes: ops give a mesh new arrays and never write into them, so while those are the same objects the answer is
+    too, and the scene summary (read after every agent step) pays for it once. Returns a copy."""
+    wm = np.asarray(world_matrix, dtype=np.float64)
+    key = wm.tobytes()
+    memo = getattr(m, "_slab_memo", None)
+    if not (memo and memo[0] is m.positions and memo[1] is m.faces and memo[2] == key):
+        memo = (m.positions, m.faces, key, _mesh_slab(m.positions, m.faces, wm))
+        m._slab_memo = memo
+    return None if memo[3] is None else dict(memo[3])
+
+
+def _mesh_slab(positions, faces, wm: np.ndarray) -> Optional[Dict[str, float]]:
+    if not len(faces):
+        return None
+    with np.errstate(all="ignore"):
+        p = np.asarray(positions, dtype=np.float64).reshape(-1, 3) @ wm[:3, :3].T + wm[:3, 3]
+        s = base_slab(p, faces)
+        if s is None:
+            return None
+        f = as_faces(faces)
+        f = f[((f >= 0) & (f < len(p))).all(axis=1)]
+        s["tris"] = int((p[f, 2] <= s["plane"]).all(axis=1).sum())
+    return s
+
+
+def length_words(t: float) -> str:
+    """A length the way a model reads it best: under 1 cm in mm ('4 mm'), under 1 m in whole cm ('3 cm'), else
+    metres ('1.2 m')."""
+    t = float(t)
+    if abs(t) < 0.01:
+        return f"{t * 1000:.2g} mm"
+    cm = round(t * 100)
+    if abs(cm) < 100:
+        return f"{cm} cm"
+    return f"{round(t, 2):.3g} m" if abs(t) < 1000 else f"{t:,.0f} m"       # (0.999 -> '1 m')
+
+
+def slab_words(s: Dict[str, float]) -> str:
+    """'a 3 cm slab 1.99x1.99m' (thickness, then its x/y size)."""
+    return f"a {length_words(s['thickness'])} slab {s['width']:.2f}x{s['depth']:.2f}m"

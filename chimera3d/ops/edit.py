@@ -4,9 +4,24 @@ merge normals smooth subdivide fill-holes clean solidify cut noise mirror
 
 Per-vertex colours, uvs and normals and per-face materials stay aligned
 whenever vertices merge or faces drop. Distances given in metres are world
-sizes; they are turned into the object's local units with its scale.
+sizes; they are turned into the object's local units with its scale (solidify's
+thickness is measured across the surface as it stands in the world, each face
+plane around a corner moved by it, so a stretched plane and each wall of a
+stretched box get the metres asked too).
 Topology is read on the welded surface (vertices at the same spot count as
-one), so UV seams are neither holes nor cracks.
+one), so UV seams are neither holes nor cracks. A rigged mesh keeps its bone rows where vertices
+only drop or merge (mesh_utils); cut carries them by index (a cut point takes the rows of its end
+on the kept side, a cap vertex its rim vertex's); other new vertices take their nearest original's
+after the command (rig.after), and mirror --no-copy mirrors a rigged mesh by its transform.
+
+The floor a 3D generator leaves under a model (mesh_utils.base_slab): cut
+measures from a model's own bottom or top (cut robot bottom 0.03; a percent
+is a share of its own size), moves a plane on a slab's top surface just over
+it, and refuses a small world z that reads as 'from its bottom' and a cut
+that would keep little but the slab (--force cuts exactly where typed);
+clean --slab cuts the slab off. Plain clean says how many small floating
+pieces --bits would take; on a slab both measure pieces against the model
+standing on it, never the slab.
 """
 from __future__ import annotations
 
@@ -16,9 +31,10 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from .. import mesh_utils as mu
-from ..registry import Arg, C3DError, Result, command
+from ..registry import Arg, C3DError, Percent, Result, command
 from ..scene import Mesh, Obj, Scene
-from .transform import is_all, num, resolve, safe_name, vec, world_bounds, world_scale
+from .transform import (GROUND_MIN, GROUND_SHARE, all_word, carry_axes, is_all, num, resolve, safe_name, shape_of,
+                        vec, world_bounds, world_scale)
 
 MESH_ARG = Arg("obj", "obj", "mesh name, or all", kinds=("mesh",))
 MAX_TRIS = 2_000_000
@@ -34,7 +50,7 @@ def meshes(scene: Scene, obj, verb: str) -> List[Obj]:
 
 def _who(objs: List[Obj], obj) -> str:
     if is_all(obj) and len(objs) != 1:
-        return f"all ({len(objs)} meshes)"
+        return f"{all_word(obj)} ({len(objs)} meshes)"
     return objs[0].name
 
 
@@ -237,7 +253,7 @@ def normals_cmd(scene: Scene, obj, mode="recalc"):
         else:
             msg = f"normals {who}: recalc flipped {flipped:,} of {total_f:,} faces; {way} now ({ps})"
         if open_kept == parts:
-            n0 = objs[0].name if len(objs) == 1 else "all"
+            n0 = objs[0].name if len(objs) == 1 else all_word(obj)
             msg += f". an open surface has no inside: it keeps the side it faces (to turn it: normals {n0} flip)"
         elif open_kept:
             msg += (f". {open_kept:,} open surface{'s' if open_kept != 1 else ''} (no inside) "
@@ -422,7 +438,7 @@ def subdivide_cmd(scene: Scene, obj, levels=1, smooth=False):
     while lv > 0 and total * 4 ** lv > MAX_TRIS:
         lv -= 1
     if lv == 0 and total:
-        who0 = objs[0].name if len(objs) == 1 else f"all ({len(objs)} meshes)"
+        who0 = objs[0].name if len(objs) == 1 else f"{all_word(obj)} ({len(objs)} meshes)"
         raise C3DError(f"subdivide {who0}: {total:,} tris x4 = {total * 4:,} is over the {MAX_TRIS // 1_000_000}M limit. "
                        f"Decimate first, like: decimate {objs[0].name} 0.25")
     capped = lv < want
@@ -610,9 +626,12 @@ def _part_diagonals(positions, faces, lab: np.ndarray, parts: np.ndarray) -> np.
     return np.linalg.norm(phi - plo, axis=1)
 
 
-def clean_mesh(m: Mesh) -> Tuple[Mesh, Dict[str, int]]:
+def clean_mesh(m: Mesh, low_verts: Optional[np.ndarray] = None) -> Tuple[Mesh, Dict[str, int]]:
+    """Drop broken, degenerate and duplicate faces, then specks. Also counts, from the same part labels, the small
+    loose pieces that stay and clean --bits would take (bits_left, bit_tris_left, bit_size_left; low_verts: per
+    vertex of m, at or under a base slab's plane, as remove_bits reads it)."""
     st = {"bad": 0, "degenerate": 0, "duplicate": 0, "specks": 0, "speck_tris": 0, "verts_removed": 0,
-          "nan_verts": 0, "fixed_values": 0}
+          "nan_verts": 0, "fixed_values": 0, "bits_left": 0, "bit_tris_left": 0, "bit_size_left": 0.0}
     n, f = m.n_verts, mu.as_faces(m.faces)
     nf = len(f)
     badv = ~mu.finite_mask(m.positions)
@@ -651,6 +670,9 @@ def clean_mesh(m: Mesh) -> Tuple[Mesh, Dict[str, int]]:
                 keep[idx[rm]] = False
                 st["specks"] = int(small.sum())
                 st["speck_tris"] = int(rm.sum())
+            gone = small if st["specks"] else np.zeros(k, dtype=bool)
+            st["bits_left"], st["bit_tris_left"], st["bit_size_left"] = _small_pieces(m.positions, f[idx], lab,
+                                                                                      sizes, gone, low_verts)
     out = mu.keep_faces(m, keep) if not keep.all() else m
     if out is m:
         out, _ = mu.remove_unused_vertices(m)
@@ -679,10 +701,12 @@ BITS_TRIS = 0.05             # clean --bits: a loose bit has under 5% of the tri
 BITS_SIZE = 0.2              # ... and is under 20% of the main piece's size (bounding-box diagonal)
 
 
-def remove_bits(m: Mesh) -> Tuple[Mesh, Dict[str, float]]:
+def remove_bits(m: Mesh, low_verts: Optional[np.ndarray] = None) -> Tuple[Mesh, Dict[str, float]]:
     """Loose pieces much smaller than the main piece (the floating bits 3D generators leave): under
     BITS_TRIS of the triangles and BITS_SIZE of the main piece's size. Pieces are found as separate finds them
-    (a UV seam is no cut; parts that only touch are two). Bigger loose pieces (a wheel, a second rock) stay."""
+    (a UV seam is no cut; parts that only touch are two). Bigger loose pieces (a wheel, a second rock) stay.
+    low_verts (per vertex: at or under the plane of a base slab the mesh stands on, _under): pieces are measured by
+    their faces over it, so the slab is never the main piece nor a bit, and the model on it is never a bit."""
     st = {"bits": 0, "bit_tris": 0, "bit_size": 0.0, "kept_parts": 0}
     f = mu.as_faces(m.faces)
     if len(f) < 2:
@@ -692,47 +716,165 @@ def remove_bits(m: Mesh) -> Tuple[Mesh, Dict[str, float]]:
     if k <= 1:
         return m, st
     sizes = np.bincount(lab, minlength=k)
-    main = int(np.argmax(sizes))
-    parts = np.arange(k)
-    diag = _part_diagonals(m.positions, f, lab, parts)
-    bit = (sizes < BITS_TRIS * len(f)) & (diag < BITS_SIZE * diag[main])
+    meas, alive, fm, lm = _over_slab(sizes, f, lab, low_verts)
+    if alive.sum() < 2:
+        return m, st
+    main = int(np.argmax(np.where(alive, meas, -1)))
+    parts = np.flatnonzero(alive)
+    diag = np.zeros(k)
+    diag[parts] = _part_diagonals(m.positions, fm, lm, parts)
+    bit = alive & (meas < BITS_TRIS * meas[alive].sum()) & (diag < BITS_SIZE * diag[main])
     bit[main] = False
     if not bit.any():
-        st["kept_parts"] = int(k - 1)
+        st["kept_parts"] = int(alive.sum() - 1)
         return m, st
     st["bits"] = int(bit.sum())
     st["bit_tris"] = int(sizes[bit].sum())
     st["bit_size"] = float(diag[bit].max())
-    st["kept_parts"] = int(k - 1 - bit.sum())
+    st["kept_parts"] = int(alive.sum() - 1 - bit.sum())
     out = mu.keep_faces(m, ~bit[lab])
     out, _ = mu.remove_unused_vertices(out)
     return out, st
 
 
-@command("clean", group="mesh", summary="remove bad faces, NaNs, specks; --bits: floating bits too",
+def _under(m: Mesh, wm: np.ndarray, s: Optional[Dict[str, float]]) -> Optional[np.ndarray]:
+    """Per vertex of m placed by world matrix wm: at or under the plane of base slab s (mesh_utils.base_slab, world
+    z); None without a slab. clean measures loose pieces against the model on a slab, not the slab: a 2 m slab under
+    a 0.3 m model would make the model itself read as a bit (and --bits take it)."""
+    if s is None:
+        return None
+    with np.errstate(all="ignore"):
+        z = np.asarray(m.positions, dtype=np.float64).reshape(-1, 3) @ wm[2, :3] + float(wm[2, 3])
+    return ~(z > s["plane"])
+
+
+def _over_slab(sizes: np.ndarray, faces: np.ndarray, lab: np.ndarray, low_verts: Optional[np.ndarray]):
+    """How clean's bit tests measure parts (lab: the part of each face; sizes: triangles per part): -> (triangles
+    per part, which parts count, the faces and labels to measure sizes from). On a base slab (low_verts, _under)
+    only faces with a corner over its plane count, so the slab's own pieces count for nothing (neither a bit nor
+    the main piece) and a model welded to it is measured without its width."""
+    if low_verts is None:
+        return sizes, np.ones(len(sizes), dtype=bool), faces, lab
+    up = ~np.asarray(low_verts, dtype=bool)[faces].all(axis=1)
+    meas = np.bincount(lab[up], minlength=len(sizes))
+    return meas, meas > 0, faces[up], lab[up]
+
+
+def _small_pieces(positions, faces, lab: np.ndarray, sizes: np.ndarray, gone: np.ndarray,
+                  low_verts: Optional[np.ndarray] = None) -> Tuple[int, int, float]:
+    """The loose pieces clean --bits would take, read from welded part labels (face i is in part lab[i]; sizes:
+    triangles per part; gone: parts already removed, like specks; low_verts: on a base slab, as remove_bits reads
+    it): (count, triangles, the biggest one's size). Pieces that touch the main one are one piece here, so this
+    counts the floating ones."""
+    meas, alive, faces, lab = _over_slab(sizes, faces, lab, low_verts)
+    alive &= ~np.asarray(gone, dtype=bool)
+    if alive.sum() < 2:
+        return 0, 0, 0.0
+    main = int(np.argmax(np.where(alive, meas, -1)))
+    cand = np.flatnonzero(alive & (meas < BITS_TRIS * meas[alive].sum()))
+    cand = cand[cand != main]
+    if not len(cand):
+        return 0, 0, 0.0
+    parts = np.sort(np.append(cand, main))           # (_part_diagonals reads parts in order)
+    diag = _part_diagonals(positions, faces, lab, parts)
+    dc = diag[np.searchsorted(parts, cand)]
+    bit = dc < BITS_SIZE * diag[np.searchsorted(parts, main)]
+    if not bit.any():
+        return 0, 0, 0.0
+    return int(bit.sum()), int(sizes[cand[bit]].sum()), float(dc[bit].max())
+
+
+def _loose_bits(m: Mesh, low_verts: Optional[np.ndarray] = None) -> Tuple[int, int, float]:
+    """_small_pieces of a whole mesh (its own topology pass): what clean --bits would take now."""
+    f = mu.as_faces(m.faces)
+    if len(f) < 2:
+        return 0, 0, 0.0
+    ids, _ = mu.topo_ids(m.positions)
+    lab, k = mu.face_components(f, ids)
+    if k < 2:
+        return 0, 0, 0.0
+    return _small_pieces(m.positions, f, lab, np.bincount(lab, minlength=k), np.zeros(k, dtype=bool), low_verts)
+
+
+def _cut_off_slab(scene: Scene, o: Obj, m: Mesh) -> Tuple[Mesh, Optional[Dict[str, float]]]:
+    """Cut the base slab (mesh_utils.base_slab) off m, object o's mesh, at the slab's plane (just over its top, in
+    world z), capped. If the part left is still much wider than what stood on it (a thin sheet of the slab left), it
+    cuts again from m one margin higher, twice at most. -> (mesh, the slab with z (the plane used), cap_tris, lo, hi
+    (world bounds after) and wide (the 1st-99th percentile x/y size when still too wide, else None)), or (m, None)
+    when there is no slab."""
+    wm = scene.world_matrix(o)
+    s = mu.mesh_slab(m, wm)
+    if s is None:
+        return m, None
+    nrm = wm[:3, :3].T @ np.array([0.0, 0.0, 1.0])
+    z = s["plane"]
+    for attempt in range(3):
+        out, info = cut_mesh(m, nrm, z - float(wm[2, 3]), 1.0, True)
+        wp = np.asarray(out.positions, dtype=np.float64) @ wm[:3, :3].T + wm[:3, 3]
+        smp = mu.surface_samples(wp, out.faces, 4000)    # (by area, as the slab's rest was: a bit with 8 corners
+        wp = wp[mu.finite_mask(wp)]                       # next to a box with 14 does not widen it)
+        if not len(wp):
+            return m, None
+        pts = smp if len(smp) else wp
+        ext = np.percentile(pts[:, :2], 99, axis=0) - np.percentile(pts[:, :2], 1, axis=0)
+        wide = bool(ext[0] > 1.5 * s["rest_w"] + 1e-3 or ext[1] > 1.5 * s["rest_d"] + 1e-3)
+        if not wide or attempt == 2:
+            break
+        z += s["margin"]
+    s.update(z=z, cap_tris=info["cap_tris"], lo=wp.min(axis=0), hi=wp.max(axis=0),
+             wide=tuple(float(x) for x in ext) if wide else None)
+    return out, s
+
+
+@command("clean", group="mesh", summary="remove bad faces; --bits: floating bits, --slab: a base slab",
          args=[MESH_ARG, Arg("bits", "bool", "also remove loose bits much smaller than the main piece "
-                                             "(floating bits a 3D generator left)", default=False, flag=True)],
+                                             "(floating bits a 3D generator left)", default=False, flag=True),
+               Arg("slab", "bool", "also cut off a base slab: a thin layer at its bottom much wider than the rest "
+                                   "(a 3D generator's floor)", default=False, flag=True)],
          example="clean rock", aliases=["cleanup"])
 @mu.quiet
-def clean_cmd(scene: Scene, obj, bits=False):
+def clean_cmd(scene: Scene, obj, bits=False, slab=False):
     objs = meshes(scene, obj, "clean")
     tot: Dict[str, int] = {}
     fb = fa = 0
     bt = {"bits": 0, "bit_tris": 0, "bit_size": 0.0, "kept_parts": 0}
+    done = []                   # (object, its new mesh): set once every mesh is read, so a refusal changes nothing
+    cut_off = []                # (object, slab info) for each slab cut off
+    left = []                   # (name, count, tris, size): small loose pieces that clean --bits would take
     for o in objs:
-        new, st = clean_mesh(o.data)
+        wm = scene.world_matrix(o)
+        on = None if slab else mu.slab_of(scene, o)   # (a slab under it: bits are measured against the model on it)
+        new, st = clean_mesh(o.data, _under(o.data, wm, on))
+        changed = new.n_faces != o.data.n_faces or bool(st["verts_removed"] or st["fixed_values"])
+        if slab:
+            new, sl = _cut_off_slab(scene, o, new)
+            if sl is not None:
+                cut_off.append((o, sl))
+                changed = True
+                on = mu.mesh_slab(new, wm) if sl["wide"] is not None else None     # (a sheet of it may be left)
+                if not bits:    # (counted again: the cut can leave debris floating)
+                    st["bits_left"], st["bit_tris_left"], st["bit_size_left"] = _loose_bits(new, _under(new, wm, on))
         if bits:
-            new, sb = remove_bits(new)
+            new, sb = remove_bits(new, _under(new, wm, on))
             for k2 in ("bits", "bit_tris", "kept_parts"):
                 bt[k2] += sb[k2]
             bt["bit_size"] = max(bt["bit_size"], sb["bit_size"])
+            changed = changed or bool(sb["bits"])
+        elif st["bits_left"]:
+            left.append((o.name, st["bits_left"], st["bit_tris_left"], st["bit_size_left"]))
         fb += o.data.n_faces
         fa += new.n_faces
         for k, v in st.items():
-            tot[k] = tot.get(k, 0) + v
-        if fb != fa or st["verts_removed"] or st["fixed_values"]:
-            o.data = new
+            if k not in ("bits_left", "bit_tris_left", "bit_size_left"):
+                tot[k] = tot.get(k, 0) + v
+        if changed:
+            done.append((o, new))
+    if slab and not cut_off:
+        raise C3DError(_no_slab(obj, objs, bits, tot, bt, left))
+    for o, new in done:
+        o.data = new
     who = _who(objs, obj)
+    word = objs[0].name if len(objs) == 1 else all_word(obj)      # (in the lines it offers: all, or the group)
     parts = []
     if tot.get("degenerate"):
         parts.append(f"{tot['degenerate']:,} degenerate")
@@ -740,50 +882,156 @@ def clean_cmd(scene: Scene, obj, bits=False):
         parts.append(f"{tot['duplicate']:,} duplicate")
     if tot.get("bad"):
         parts.append(f"{tot['bad']:,} broken (NaN/bad index)")
-    bits = []
+    removed = []
     if parts:
-        bits.append(" + ".join(parts) + " faces")
+        removed.append(" + ".join(parts) + " faces")
     if tot.get("specks"):
-        bits.append(f"{tot['specks']:,} specks ({tot['speck_tris']:,} tris)")
+        removed.append(f"{tot['specks']:,} specks ({tot['speck_tris']:,} tris)")
     if tot.get("verts_removed"):
-        bits.append(f"{tot['verts_removed']:,} unused verts")
+        removed.append(f"{tot['verts_removed']:,} unused verts")
     if tot.get("fixed_values"):
-        bits.append(f"fixed {tot['fixed_values']:,} NaN colours/uvs/normals")
+        removed.append(f"fixed {tot['fixed_values']:,} NaN colours/uvs/normals")
     if bt["bits"]:
-        bits.append(f"{bt['bits']:,} loose bits ({bt['bit_tris']:,} tris, the biggest {bt['bit_size']:.2g}m across)")
+        removed.append(f"{bt['bits']:,} loose bits ({bt['bit_tris']:,} tris, the biggest {bt['bit_size']:.2g}m across)")
     kept = ""
-    if bits and bt["kept_parts"]:
+    if (removed or cut_off) and bt["kept_parts"]:
         kept = (f"; kept {bt['kept_parts']:,} loose piece{'s' if bt['kept_parts'] != 1 else ''} too big to be "
-                f"bits (separate {who} lists them)")
-    if not bits:
+                f"bits (separate {word} lists them)")
+    data = dict(tot, **bt, bits_left=sum(x[1] for x in left), bit_tris_left=sum(x[2] for x in left))
+    if not removed and not cut_off:
         msg = f"clean {who}: already clean ({_tris(fb)})"
         if bt["kept_parts"]:
             msg += (f"; {bt['kept_parts']:,} loose piece{'s' if bt['kept_parts'] != 1 else ''} too big to be bits "
-                    f"(separate {who} lists them)")
-        return Result(msg, data=dict(tot, **bt), changed=False)
-    msg = f"clean {who}: removed " + ", ".join(bits) + f"; {fb:,} -> {fa:,} tris" + kept
-    return Result(msg, data=dict(tot, tris_before=fb, tris_after=fa, **bt))
+                    f"(separate {word} lists them)")
+        return Result(msg + _bits_left_note(left, who, word), data=data, changed=False)
+    head = ["removed " + ", ".join(removed)] if removed else []
+    head += [_slab_cut_words(o, s, len(objs) > 1) for o, s in cut_off]
+    msg = f"clean {who}: " + "; ".join(head) + f"; {fb:,} -> {fa:,} tris"
+    if len(cut_off) == 1 and len(objs) == 1:
+        s = cut_off[0][1]
+        d = s["hi"] - s["lo"]
+        msg += f", now {d[0]:.2f}x{d[1]:.2f}x{d[2]:.2f}m, bottom z={s['lo'][2] + 0.0:.2f}"
+    if slab and len(cut_off) < len(objs):
+        nos = [o.name for o in objs if all(o is not x for x, _ in cut_off)]
+        msg += f"; no slab under {', '.join(nos[:6])}{' ...' if len(nos) > 6 else ''}"
+    data.update(tris_before=fb, tris_after=fa,
+                slabs={o.name: {k: s[k] for k in ("thickness", "width", "depth", "tris", "z")} for o, s in cut_off})
+    return Result(msg + kept + _bits_left_note(left, who, word), data=data)
+
+
+def _no_slab(obj, objs: List[Obj], bits: bool, tot: Dict[str, int], bt: Dict[str, float],
+             left: List[Tuple[str, int, int, float]]) -> str:
+    """clean --slab's error when no mesh stands on a slab (nothing was changed, the rest of the line included):
+    what the same line without --slab still does, with that line, the small loose pieces --bits would take, and for
+    one mesh the cut that takes a height off its bottom (a slab the finder missed)."""
+    one = not is_all(obj)
+    who = objs[0].name if one else all_word(obj)
+    if one:
+        msg = (f"clean {who} --slab: found no slab at its bottom (a thin layer much wider than the rest); nothing "
+               f"was changed")
+    else:
+        msg = (f"clean {who} --slab: found no slab under any mesh ({', '.join(o.name for o in objs[:8])}"
+               f"{' ...' if len(objs) > 8 else ''}); nothing was changed")
+    work = []
+    faces = sum(tot.get(k, 0) for k in ("degenerate", "duplicate", "bad"))
+    if faces:
+        work.append(f"{faces:,} bad faces")
+    if tot.get("specks"):
+        work.append(f"{tot['specks']:,} specks")
+    if bits and bt["bits"]:
+        work.append(f"{bt['bits']:,} loose bits ({bt['bit_tris']:,} tris)")
+    if work:
+        msg += f". without --slab, clean {who}{' --bits' if bits else ''} removes {', '.join(work)}"
+    msg += _bits_left_note(left, who, who)
+    if one:
+        msg += ("; " if work or left else ". ") + f"to cut a height off its bottom: cut {who} bottom 0.03"
+    return msg
+
+
+def _slab_cut_words(o: Obj, s: Dict[str, float], several: bool) -> str:
+    """'cut off a 3 cm slab 1.99x1.99m (34,272 tris) at z=-0.249, capped (+68 tris)' (several: "robot's 3 cm slab"),
+    and when a sheet of it may still be left, how wide the part left is and the line that takes it."""
+    words = mu.slab_words(s)
+    words = f"{o.name}'s{words[1:]}" if several else words
+    out = f"cut off {words} ({s['tris']:,} tris) at z={s['z']:.3f}"
+    out += f", capped (+{s['cap_tris']:,} tris)" if s["cap_tris"] else ", not capped (its cut edge is not closed)"
+    if s["wide"] is not None:
+        out += (f"; a thin sheet of its slab may be left (it is still {s['wide'][0]:.2f}x{s['wide'][1]:.2f}m wide): "
+                f"clean {o.name} --slab once more cuts it off")
+    return out
+
+
+def _bits_left_note(left: List[Tuple[str, int, int, float]], who: str, word: str = "all") -> str:
+    """'; 12 small loose pieces remain (4,676 tris, the biggest 0.1m across): clean tree --bits removes them' for
+    the loose pieces a plain clean left that clean --bits would take ('' when none); on several meshes the line names
+    word (all, or the group the line named)."""
+    if not left:
+        return ""
+    if len(left) > 1:
+        return ("; small loose pieces remain on " + ", ".join(f"{n} ({c:,})" for n, c, _, _ in left[:8])
+                + (" ..." if len(left) > 8 else "") + f": clean {word} --bits removes them")
+    name, c, t, size = left[0]
+    on = "" if name == who else f" on {name}"
+    if c == 1:
+        return f"; 1 small loose piece remains{on} ({_tris(t)}, {size:.2g}m across): clean {name} --bits removes it"
+    return (f"; {c:,} small loose pieces remain{on} ({_tris(t)}, the biggest {size:.2g}m across): "
+            f"clean {name} --bits removes them")
 
 
 # ============================================================== solidify
 
-def solidify_mesh(m: Mesh, t: float) -> Tuple[Mesh, int]:
-    """Shell of thickness |t| (local units): t > 0 grows inward (outer surface stays),
-    t < 0 outward. Rim faces close open edges. Returns (mesh, rim edges)."""
+def _shell_dirs(p: np.ndarray, f: np.ndarray, ids: np.ndarray, u: int, sgn: float = 1.0) -> np.ndarray:
+    """For each welded vertex, the step d that moves every face plane around it by 1 along its normal (n . d = 1 for
+    each: a box corner steps 1,1,1, so each wall of a box, stretched or not, gets the same thickness), as a
+    least-squares fit over the corners there, weighted by corner angle (the triangulation does not count). Directions
+    the faces there hardly pin (a smooth or flat surface, an edge's own line) take no step; at most 2 long (a sharp
+    wedge)."""
+    fc = mu.face_cross(p, f) * sgn
+    fc[~np.all(np.isfinite(fc), axis=1)] = 0.0
+    ln = np.linalg.norm(fc, axis=1, keepdims=True)
+    fn = np.where(ln > 0, fc / np.maximum(ln, 1e-300), 0.0)
+    c = p[f]                                            # (faces, 3 corners, xyz)
+    e1, e2 = c[:, [1, 2, 0]] - c, c[:, [2, 0, 1]] - c
+    den = np.linalg.norm(e1, axis=2) * np.linalg.norm(e2, axis=2)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ang = np.arccos(np.clip(np.einsum("fkc,fkc->fk", e1, e2) / den, -1.0, 1.0))
+    ang = np.where(np.isfinite(ang) & (den > 0), ang, 0.0).reshape(-1)
+    tv = ids[f].reshape(-1)
+    nc = np.repeat(fn, 3, axis=0)                       # (each corner's face normal)
+    a = np.empty((u, 3, 3))
+    b = np.empty((u, 3))
+    for i in range(3):
+        b[:, i] = np.bincount(tv, weights=ang * nc[:, i], minlength=u)
+        for j in range(i, 3):
+            a[:, i, j] = a[:, j, i] = np.bincount(tv, weights=ang * nc[:, i] * nc[:, j], minlength=u)
+    lam, vec = np.linalg.eigh(a)                        # (ascending: the last is the plane the faces share most)
+    keep = lam > 0.02 * np.maximum(lam[:, 2:3], 1e-300)
+    coef = np.where(keep, np.einsum("uij,ui->uj", vec, b) / np.where(keep, lam, 1.0), 0.0)
+    d = np.einsum("uij,uj->ui", vec, coef)
+    dl = np.linalg.norm(d, axis=1, keepdims=True)
+    return d * np.minimum(1.0, 2.0 / np.maximum(dl, 1e-300))
+
+
+def solidify_mesh(m: Mesh, t: float, lin: Optional[np.ndarray] = None) -> Tuple[Mesh, int]:
+    """Shell of thickness |t|: t > 0 grows inward (outer surface stays), t < 0 outward. Rim faces close open edges.
+    Each face plane around a vertex moves by t (_shell_dirs: a box's walls are all t). lin: the object's world 3x3
+    (its scale, turn and shear, parents' too): t is then world metres across the surface as it stands in the world (a
+    1 m plane sized 4x4 gets 0.1 m from 0.1, not 0.1 over its mean scale); without it (or for a flat 3x3), local
+    units. Returns (mesh, rim edges)."""
     f = mu.as_faces(m.faces)
     n = m.n_verts
     pos = m.positions.astype(np.float64)
     ids, u = mu.topo_ids(pos)
-    vn = mu.vertex_normals(pos, f, ids).astype(np.float64)
-    fc = mu.face_cross(pos, f)
-    fn = fc / np.maximum(np.linalg.norm(fc, axis=1, keepdims=True), 1e-300)
-    corner_dot = np.einsum("fkc,fc->fk", vn[f], fn)
-    tv = ids[f].reshape(-1)
-    s = np.bincount(tv, weights=corner_dot.reshape(-1), minlength=u)
-    c = np.bincount(tv, minlength=u)
-    mean_dot = np.where(c > 0, s / np.maximum(c, 1), 1.0)
-    factor = 1.0 / np.clip(mean_dot, 0.5, 1.0)          # even thickness at corners, at most 2x
-    offset = pos - t * vn * factor[ids][:, None]
+    inv, sgn = None, 1.0
+    if lin is not None:
+        lin = np.asarray(lin, dtype=np.float64)
+        det = float(np.linalg.det(lin))
+        if math.isfinite(det) and abs(det) > 1e-18:
+            inv, sgn = np.linalg.inv(lin), math.copysign(1.0, det)    # (mirrored: its faces still face out)
+    shape = pos @ lin.T if inv is not None else pos     # (the surface as the world has it)
+    offset = shape - t * _shell_dirs(shape, f, ids, u, sgn)[ids]
+    if inv is not None:
+        offset = offset @ inv.T                         # (back to its own units)
     ed = mu.Edges(ids[f], u)
     bh = ed.boundary_he()
     a = f.reshape(-1)[bh]
@@ -825,14 +1073,18 @@ def solidify_cmd(scene: Scene, obj, thickness):
         m = o.data
         if m.n_faces == 0:
             continue
-        s = world_scale(scene, o)
-        diag = mu.bbox_diag(m.positions)
+        lin = scene.world_matrix(o)[:3, :3]             # (metres as the world has it: a stretched plane too)
+        if not abs(float(np.linalg.det(lin))) > 1e-18:
+            lin, s = None, world_scale(scene, o)        # (a flat 3x3: its mean scale, as before)
+        else:
+            s = 1.0
+        diag = mu.bbox_diag(m.positions.astype(np.float64) @ lin.T if lin is not None else m.positions)
         t = t_w / s
         if diag > 0 and abs(t) > 0.25 * diag:
             t = math.copysign(0.25 * diag, t)
             used = t * s
             notes.append("capped at 25% of the size")
-        new, rim = solidify_mesh(m, t)
+        new, rim = solidify_mesh(m, t, lin)
         fb += m.n_faces
         fa += new.n_faces
         rims += rim
@@ -888,6 +1140,9 @@ def cut_mesh(m: Mesh, nrm: np.ndarray, d: float, keep_sign: float, cap: bool) ->
         if name == "normals":
             v = v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-300)
         attrs[name] = np.concatenate([arr, v])
+    kept_end = np.where(pv[ea[ce]], ea[ce], eb[ce])           # (a cut point's end on the kept side)
+    for name, arr in mu.skin_attrs(m).items():               # (bone rows by index: a cut point takes its kept end's)
+        attrs[name] = np.concatenate([arr, arr[kept_end]])
     allpos = np.concatenate([pos, newp])
     mf = np.flatnonzero(mixed)
     slots = np.full((len(mf), 6), -1, dtype=np.int64)
@@ -940,6 +1195,8 @@ def _cap(m: Mesh, nrm: np.ndarray, d: float, keep_sign: float, eps: float) -> Tu
         if name == "normals":
             extra = np.tile(cap_n, (len(used), 1))
         attrs[name] = np.concatenate([arr.astype(np.float64), extra])
+    for name, arr in mu.skin_attrs(m).items():              # (the cap's vertices: copies of the rim's, its bones too)
+        attrs[name] = np.concatenate([arr, arr[used]])
     fm = mu.face_mats(m)
     if fm is not None:
         # the cap takes the material of the face next to its first edge
@@ -952,46 +1209,181 @@ def _cap(m: Mesh, nrm: np.ndarray, d: float, keep_sign: float, eps: float) -> Tu
     return out, int(len(tris))
 
 
-@command("cut", group="mesh", summary="cut with a plane: cut rock z 0.5 keeps above",
-         args=[MESH_ARG, Arg("axis", "choice", "plane across this world axis", choices=["x", "y", "z"]),
-               Arg("value", "float", "where the plane is, world metres (z 0 = the floor)"),
-               Arg("keep", "choice", "side to keep (above = bigger values); both = 2 objects",
-                   default="above", choices=["above", "below", "both"]),
-               Arg("cap", "bool", "close the opening with a flat face", default=False, flag=True)],
+CUT_FROM_BOTTOM = 0.1        # cut refuses a world z under 10% of the height that reads as 'from its bottom'
+SNAP_MAX = 0.01              # a plane at most 1 cm (and a quarter of its thickness) under a slab's top moves onto it
+SLAB_ONLY = 0.1              # keeping below a plane under 10% of the model's height over its slab keeps little else
+
+
+def _from_bottom(name: str, val: float, lo: float, hi: float, s: Optional[Dict[str, float]], cap: bool) -> str:
+    """Why 'cut <name> z <val>' (keeping the part above) reads as metres up from the model's own bottom rather than
+    world z, as a refusal that names both lines, or '' when it does not: its bottom is under the floor (past ground's
+    tolerance), 0 < val < its top, the plane is at least twice as far above its bottom as val, and val looks like
+    its slab's thickness while the plane would cut well into the model (on a slab), or is under CUT_FROM_BOTTOM of
+    its height and would keep less than half of it (no slab). The agent cannot undo, so a refusal (nothing changes)
+    costs one step at worst; a grounded model or a negative value is a world cut as typed."""
+    h = hi - lo
+    if not (h > 0 and lo < -max(GROUND_MIN, GROUND_SHARE * h) and 0 < val < hi and lo <= -val):
+        return ""
+    if s is not None:
+        if not (val <= 2 * s["thickness"] + 0.01 and val > s["top"] + max(s["thickness"], 0.02)):
+            return ""
+    elif not (val <= CUT_FROM_BOTTOM * h and (hi - val) / h < 0.5):
+        return ""
+    c = " --cap" if cap else ""
+    msg = (f"cut {name}: not cut. z={num(val)} is {num(val - lo)}m above its bottom (it spans z {num(lo)}..{num(hi)}), "
+           f"so only its top {round(100 * (hi - val) / h)}% would stay")
+    if s is not None:
+        msg += (f". it stands on {mu.slab_words(s)} (part of its mesh): clean {name} --slab cuts that off; "
+                f"cut {name} bottom {num(val)}{c} cuts {mu.length_words(val)} off its bottom")
+    else:
+        msg += f". to cut {mu.length_words(val)} off its bottom: cut {name} bottom {num(val)}{c}"
+    return msg + f"; to cut at world z={num(val)} anyway: cut {name} z {num(val)}{c} --force"
+
+
+def _keeps_only_slab(name: str, axis: str, vtxt: str, z: float, s: Dict[str, float], cap: bool) -> str:
+    """The refusal for keeping the part below a plane under which there is little but a base slab (under SLAB_ONLY
+    of the model's height over it): the model would go, and the agent cannot undo ('cut robot bottom 0.03 below',
+    keep read as the side to remove). Names the lines that keep the model and the one that keeps the slab anyway."""
+    c = " --cap" if cap else ""
+    return (f"cut {name}: not cut. under z={num(z)} there is little but its slab ({mu.length_words(s['thickness'])} "
+            f"thick, {s['width']:.2f}x{s['depth']:.2f}m, part of its mesh), so keeping below would leave that and drop "
+            f"the model standing on it. to keep the model: cut {name} {axis} {vtxt} above{c}, or clean {name} --slab "
+            f"cuts off just the slab; to keep the slab anyway: cut {name} {axis} {vtxt} below{c} --force")
+
+
+def _slab_after_cut(name: str, s: Dict[str, float], z: float, below: Optional[str], keep: str = "above") -> str:
+    """What a horizontal cut did to the slab under the model: keeping the part above (and below: the object 'both'
+    made), or keeping the part below, which leaves little but the slab when the plane is low."""
+    if keep == "below":
+        if z < s["plane"] + SLAB_ONLY * s["rest_h"]:
+            return (f"; what is left is little but its slab ({s['width']:.2f}x{s['depth']:.2f}m): the model on it "
+                    f"is gone")
+        return ""
+    if z >= s["plane"]:
+        if below:
+            return f"; {below} holds its slab ({s['width']:.2f}x{s['depth']:.2f}m)"
+        return f"; its slab ({s['width']:.2f}x{s['depth']:.2f}m, {s['tris']:,} tris) is gone"
+    if s["top"] - z > max(1e-4, 0.01 * s["thickness"]):
+        return f"; a {mu.length_words(s['top'] - z)} layer of its slab is left: clean {name} --slab cuts it off"
+    return f"; its slab's top may be left as a thin sheet: clean {name} --slab cuts it off"
+
+
+@command("cut", group="mesh", summary="plane cut: cut rock z 0.5 keeps above",
+         args=[MESH_ARG,
+               Arg("axis", "choice", "x, y or z: a plane across that world axis; bottom or top: value metres in from "
+                                     "its own bottom or top", choices=["x", "y", "z", "bottom", "top"],
+                   synonyms={"base": "bottom"}),
+               Arg("value", "float", "where the plane is: world metres for x/y/z (z 0 = the floor); metres in from "
+                                     "its bottom or top for bottom/top; 10% = that share of its own size"),
+               Arg("keep", "choice", "side to keep (above = bigger values); both = 2 objects. top keeps below "
+                                     "unless given", default="above", choices=["above", "below", "both"],
+                   synonyms={"bottom": "below", "top": "above"}),
+               Arg("cap", "bool", "close the opening with a flat face", default=False, flag=True),
+               Arg("force", "bool", "cut exactly at the world height typed: no check, no move onto a slab top",
+                   default=False, flag=True)],
          example="cut rock z 0 --cap", aliases=["bisect", "slice"])
 @mu.quiet
-def cut_cmd(scene: Scene, obj, axis, value, keep="above", cap=False):
+def cut_cmd(scene: Scene, obj, axis, value, keep="above", cap=False, force=False, given=frozenset()):
+    """x/y/z: a plane at that world value. bottom/top: value metres in from each object's own bottom or top (top
+    keeps below unless keep is typed). A percent (registry.Percent: 'cut rock bottom 10%') is a share of each
+    object's own size: from its bottom or top, or from its low side along x/y/z. Without --force: a horizontal plane
+    that keeps the part above and lands on a base slab's top surface (mesh_utils.slab_of: that face would stay as a
+    sheet) moves just over it, and says so; and one object cut at a small world z that reads as 'from its bottom'
+    (_from_bottom), or kept below a plane under which there is little but its slab (_keeps_only_slab), is refused."""
     objs = meshes(scene, obj, "cut")
+    pct = isinstance(value, Percent)
     val = float(value)
     if not math.isfinite(val):
         raise C3DError("cut: value must be a number of metres, like: cut rock z 0")
-    k = "xyz".index(axis)
+    vtxt = f"{val * 100:g}%" if pct else num(val)            # (the value as typed, for the lines an answer names)
+    if pct and not 0 < val < 1:
+        n0 = objs[0].name if len(objs) == 1 else all_word(obj)
+        raise C3DError(f"cut {n0} {axis} {vtxt}: a percent is a share of its own size, so give one between 0% and "
+                       f"100%, like: cut {n0} {axis} 10%")
+    rel = axis in ("bottom", "top")
+    if axis == "top" and "keep" not in given:
+        keep = "below"                       # ('cut 10 cm off its top': the rest stays)
+    ax = "z" if rel else axis
+    k = "xyz".index(ax)
     nw = np.zeros(3)
     nw[k] = 1.0
     lines = []
     made = []
+    planes: Dict[str, float] = {}
+    slabs: Dict[str, Optional[Dict[str, float]]] = {}
     any_change = False
     for o in objs:
         m = o.data
         if m.n_faces == 0:
             continue
         b = world_bounds(scene, [o])
+        if b is None:
+            lines.append(f"cut {o.name}: no finite points to cut (clean {o.name} removes broken ones)")
+            continue
         lo, hi = float(b[0][k]), float(b[1][k])
-        w = scene.world_matrix(o)
-        nrm = w[:3, :3].T @ nw
-        d = val - float(nw @ w[:3, 3])
-        span = f"{axis} {num(lo)}..{num(hi)}"
-        if val <= lo or val >= hi:
-            side = "above" if val <= lo else "below"
+        h = hi - lo
+        span = f"{ax} {num(lo)}..{num(hi)}"
+        off = val * h if pct else val        # metres in from its bottom/top (or its low side, for a percent)
+        if rel:
+            if not 0 < off < h:
+                if len(objs) > 1:
+                    lines.append(f"cut {o.name}: skipped, {num(val) + 'm' if not pct else vtxt} is not inside it "
+                                 f"(it is {num(h)}m tall)")
+                    continue
+                if not h > 0:
+                    raise C3DError(f"cut {o.name} {axis} {vtxt}: it is flat (no height), so nothing comes off "
+                                   f"its {axis}")
+                raise C3DError(f"cut {o.name} {axis} {vtxt}: give a height inside it (it is {num(h)}m tall), "
+                               f"like: cut {o.name} {axis} {num(0.03 if h > 0.06 else round(h / 3, 4))}")
+            z = lo + off if axis == "bottom" else hi - off
+        else:
+            z = lo + off if pct else val
+        s = mu.slab_of(scene, o) if k == 2 else None
+        if axis == "z" and keep == "above" and not force and len(objs) == 1 and not pct:
+            why = _from_bottom(o.name, val, lo, hi, s, cap)
+            if why:
+                raise C3DError(why)
+        if s is not None and keep == "below" and not force and len(objs) == 1 and lo < z < \
+                s["plane"] + SLAB_ONLY * s["rest_h"]:
+            raise C3DError(_keeps_only_slab(o.name, axis, vtxt, z, s, cap))
+        snapped = bool(s is not None and not force and keep in ("above", "both")
+                       and s["top"] - min(max(0.25 * s["thickness"], 0.002), SNAP_MAX) <= z < s["plane"])
+        if snapped:                          # (on its top surface: that face would stay as a sheet)
+            z = s["plane"]
+        if z <= lo or z >= hi:
+            side = "above" if z <= lo else "below"
             if keep == "both" or keep == side:
-                lines.append(f"cut {o.name}: nothing to cut, it is all {side} {axis}={num(val)} ({span})")
+                line = f"cut {o.name}: nothing to cut, it is all {side} {ax}={num(z)} ({span})"
+                if axis == "z" and side == "above" and 0 < val < 0.2 * h and not pct:      # (a floating model)
+                    line += (f"; its bottom is at z={num(lo)}: to cut {mu.length_words(val)} off its bottom: "
+                             f"cut {o.name} bottom {num(val)}")
+                lines.append(line)
                 continue
             if len(objs) > 1:
-                lines.append(f"cut {o.name}: skipped, nothing {keep} {axis}={num(val)} ({span})")
+                lines.append(f"cut {o.name}: skipped, nothing {keep} {ax}={num(z)} ({span})")
                 continue
-            raise C3DError(f"cut {o.name}: nothing is {keep} {axis}={num(val)} (it spans {span}). "
-                           f"Pick a value inside, like: cut {o.name} {axis} {num((lo + hi) / 2)}")
+            raise C3DError(f"cut {o.name}: nothing is {keep} {ax}={num(z)} (it spans {span}). "
+                           f"Pick a value inside, like: cut {o.name} {axis} {num(h / 2 if rel else (lo + hi) / 2)}")
+        w = scene.world_matrix(o)
+        nrm = w[:3, :3].T @ nw
+        d = z - float(nw @ w[:3, 3])
+        zt = f"{z:.3f}" if snapped else num(z)
+        near = (", just above its slab's top" + (" so none of the slab is left" if keep == "above" else "")
+                if snapped else "")
+        piece = (axis, keep) in (("bottom", "below"), ("top", "above"))     # (the slice it measured is what stays)
+        lw = mu.length_words(off)
+        if rel:
+            how = ("up from its bottom" if axis == "bottom" else "down from its top") if piece else f"off its {axis}"
+            where = f"{f'{vtxt} of its height ({lw})' if pct else lw} {how} (at z={zt}{near}; it spanned {span})"
+        elif pct:
+            where = (f"at {ax}={zt}{near} ({vtxt} of its {dict(x='width', y='depth', z='height')[ax]} from its "
+                     f"{dict(x='left', y='front', z='bottom')[ax]}; it spanned {span})")
+        else:
+            where = f"at {ax}={zt}{near} (it spanned {span})"
+        planes[o.name] = z
+        slabs[o.name] = None if s is None else {key: s[key] for key in ("thickness", "width", "depth", "tris")}
         fb = m.n_faces
+        nm = None
         if keep in ("above", "both"):
             up, info = cut_mesh(m, nrm, d, 1.0, cap)
         if keep in ("below", "both"):
@@ -1003,30 +1395,41 @@ def cut_cmd(scene: Scene, obj, axis, value, keep="above", cap=False):
                        parent=o.parent, visible=o.visible)
             if isinstance(o.meta, dict) and "front" in o.meta:       # (where the model faces: see face)
                 new.meta["front"] = list(o.meta["front"])
+            from .. import rig
+            rig.copy_to(o, new)                  # (the piece below is part of the same character: rig.after)
             nm = scene.add(new).name
             made.append(nm)
-            line = f"cut {o.name} at {axis}={num(val)}: {o.name} {_tris(up.n_faces)} above, {nm} {_tris(down.n_faces)} below"
+            line = f"cut {o.name} {where}: {o.name} {_tris(up.n_faces)} above, {nm} {_tris(down.n_faces)} below"
             capped = info["cap_tris"] + info_d["cap_tris"]
         else:
             res, inf = (up, info) if keep == "above" else (down, info_d)
             o.data = res
-            kept = (hi - val) if keep == "above" else (val - lo)
+            kept = (hi - z) if keep == "above" else (z - lo)
             share = int(round(100 * kept / max(hi - lo, 1e-12)))
             # (where it was cut along the object, not only the triangles left: a slab under a model holds most
             # of its triangles, so a right cut can remove 90% of them, and a cut a model meant 3 cm up from the
             # floor but typed from z=0 on a model that starts at z=-0.28 shows here as 'the top 44%')
             part = {"above": {"z": "top", "y": "back", "x": "right"}, "below": {"z": "bottom", "y": "front",
-                                                                               "x": "left"}}[keep][axis]
-            line = (f"cut {o.name} at {axis}={num(val)} (it spanned {span}): kept {keep}, the {part} {share}% of it, "
-                    f"{fb:,} -> {res.n_faces:,} tris")
+                                                                               "x": "left"}}[keep][ax]
+            if piece:                        # ('cut robot bottom 0.03 below': only that slice stays, said first)
+                amount = f"{vtxt} ({lw})" if pct else f"{lw} ({share}% of its height)"
+                line = f"cut {o.name} {where}: kept {keep}, only its {axis} {amount}, {fb:,} -> {res.n_faces:,} tris"
+            else:
+                line = f"cut {o.name} {where}: kept {keep}, the {part} {share}% of it, {fb:,} -> {res.n_faces:,} tris"
             capped = inf["cap_tris"]
         if cap:
             line += f", capped (+{capped:,} tris)" if capped else ", nothing to cap (the cut edge is not closed)"
-        lines.append(line)
+        tail = _slab_after_cut(o.name, s, z, nm, keep) if s is not None else ""
+        if piece and not (keep == "below" and tail):        # (that one says the model on its slab is gone)
+            line += f"; all of it {'above' if axis == 'bottom' else 'below'} that is gone"
+        lines.append(line + tail)
         any_change = True
     if not lines:
         return Result(f"cut {_who(objs, obj)}: no triangles", changed=False)
-    return Result("\n".join(lines), data={"new_objects": made}, changed=any_change)
+    data = {"new_objects": made, "planes": planes, "slabs": slabs}
+    if len(planes) == 1:
+        data.update(plane=next(iter(planes.values())), slab=next(iter(slabs.values())))
+    return Result("\n".join(lines), data=data, changed=any_change)
 
 
 # ============================================================== noise
@@ -1176,6 +1579,20 @@ def mirror_mesh(m: Mesh, k: int, merge: bool) -> Tuple[Mesh, int]:
     return merged, int(len(on))
 
 
+def _mirrored_shape(o: Obj, k: int) -> None:
+    """mirror's copy joined across local axis k: add's shape (meta['shape']) now points both ways along k, so its
+    axis keeps only the part the halves share (the other two axes), normalised; an axis along k (a cone mirrored
+    across its tip) or square to it (a cone mirrored sideways) stays as it was."""
+    got = shape_of(o)
+    if got is None or got[1] is None or not isinstance(o.meta.get("shape"), dict):
+        return
+    v = got[1].copy()
+    v[k] = 0.0
+    n = float(np.linalg.norm(v))
+    if n > 1e-6 and abs(float(got[1][k])) > 1e-9:
+        o.meta["shape"]["axis"] = [float(f"{x:.9f}") + 0.0 for x in v / n]
+
+
 @command("mirror", group="mesh", summary="mirror copy across the object's origin",
          args=[MESH_ARG, Arg("axis", "choice", "local axis to mirror along", default="x", choices=["x", "y", "z"]),
                Arg("merge", "bool", "weld the seam where the halves meet; merge=false keeps it open", default=True, flag=True),
@@ -1192,6 +1609,10 @@ def mirror_cmd(scene: Scene, obj, axis="x", merge=True, **kw):
         if m.n_verts == 0:
             continue
         if no_copy:
+            if scene.rig_of(o) is not None:          # (a rigged mesh flips by its transform: its bones stay right)
+                from .. import rig
+                lines.append(rig.mirror_in_place(scene, o, k, axis))
+                continue
             pos = m.positions.astype(np.float64)
             b = mu.bbox(pos)
             c = 0.0 if b is None else float((b[0][k] + b[1][k]) / 2)
@@ -1200,11 +1621,13 @@ def mirror_cmd(scene: Scene, obj, axis="x", merge=True, **kw):
             m.faces = np.ascontiguousarray(m.faces[:, [0, 2, 1]])
             if m.normals is not None and len(m.normals) == m.n_verts:
                 m.normals[:, k] = -m.normals[:, k]
+            carry_axes(o, np.diag([-1.0 if j == k else 1.0 for j in range(3)]))    # (its front and its tip flip too)
             lines.append(f"mirror {o.name}: flipped along {axis} in place ({_tris(m.n_faces)})")
             continue
         fb = m.n_faces
         new, seam = mirror_mesh(m, k, bool(merge))
         o.data = new
+        _mirrored_shape(o, k)
         line = f"mirror {o.name}: copy joined across {axis}=0 (object origin), {fb:,} -> {new.n_faces:,} tris"
         if merge:
             line += (f", {seam:,} seam vert{'s' if seam != 1 else ''} welded" if seam
