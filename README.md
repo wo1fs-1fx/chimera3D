@@ -91,13 +91,13 @@ Big files stay on the data folder (the SSD on the main Mac); a recipe's folder i
 
 ## Commands
 
-`c3d help` prints all 76; `docs/AGENTS.md` is the short guide written for models.
+`c3d help` prints all 78; `docs/AGENTS.md` is the short guide written for models.
 
 | group | commands |
 |---|---|
 | file | `import` `open` `export` `save` `info` `list` `new` `settings` `undo` `formats` |
 | shapes, text | `add <shape>` (cube sphere ico cylinder cone torus plane ...), `text <words>` |
-| edit | `move` `rotate` `scale` `fit` `center` `ground` `upaxis` `face` `apply` `duplicate` `array` `join` `separate` `delete` `rename` `hide` `show` |
+| edit | `move` `rotate` `scale` `fit` `size` `center` `ground` `upaxis` `face` `apply` `unrig` `duplicate` `array` `join` `separate` `delete` `rename` `hide` `show` |
 | mesh | `decimate` `lowpoly` `clean` `merge` `normals` `fill-holes` `smooth` `subdivide` `solidify` `mirror` `cut` `noise` |
 | colour | `color` `gradient` `material` (matte glossy metal chrome gold glass neon toon unlit ...) `texture` `world` |
 | light, camera | `light` `lights <rig>` `camera` `cammove <preset>` (62 beat-synced moves: all 52 of Mixxer's BPM, cameras-only and Eduard moves plus 10 basic ones; `campresets` lists the main 41, `campresets more` the other 21, `campresets every` all) `campresets` `camexport` `camclear` |
