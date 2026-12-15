@@ -528,7 +528,18 @@ const S = {
   agentIds: [],             // the history ids of the agent changes the agent toast counts (its Undo takes exactly these)
   agentVersion: null,       // the version after the last of them
   pendingEdits: new Set(),  // field changes still waiting on a question ("Replace its own colours?"): saves wait for them
+  colourRuns: new Set(),    // colour and look changes on their way (sent, not landed): a colour picked meanwhile waits
   askCount: 0,              // questions open or waiting (one dialog: each waits for the one before)
+  askWaiting: 0,            // of those, the ones built at their turn that have not been built yet (no dialog for them)
+  openAsk: null,            // the question on screen: {doc, finish} (applyState closes it when another document opens)
+  saveAsDoc: null,          // the document a Save As was started for (its dialog or the Mac save panel answers for it)
+  renamed: new Map(),       // docId -> docId: the page's own Save As gave a document a new key (same objects, history)
+  saveAsBusy: null,         // the docId a Save As of the page's is being written for (its new key is not known yet)
+  docKey: null,             // the open document's docId as last seen (a change not from the page's own Save As clears renamed)
+  docSeen: null,            // the version that was seen at (an older state read, answered late, changes nothing)
+  switchedFrom: null,       // a switch seen while a Save As of the page's was being written: decided by its reply
+  queued: 0,                // changes queued so far (the quit check's own waits do not count: it waits for new ones)
+  quitChecking: null,       // the quit check in progress (the Mac app's studioNative.quitCheck: one at a time)
   askChain: Promise.resolve(),
   lastTitle: '',
   prefs: null,
@@ -617,14 +628,39 @@ export function trimPrefs(data, max = PREFS_MAX) {
 }
 
 /** A stored setting read as the type of its default: a value of another type (a hand edit, another program) is
- *  passed over, so whatever the file holds, the page starts. */
+ *  passed over, so whatever the file holds, the page starts. null (what the server sends for a number JSON cannot
+ *  carry, NaN or Infinity) is no value: the default. */
 export function prefValue(v, d) {
-  if (v === undefined) return d;
+  if (v === undefined || v === null) return d;
   if (Array.isArray(d)) return Array.isArray(v) ? v : d;
   if (isPlainObject(d)) return isPlainObject(v) ? v : d;
   if (typeof d === 'number') return typeof v === 'number' && Number.isFinite(v) ? v : d;
   if (d === undefined || d === null) return v;
   return typeof v === typeof d ? v : d;
+}
+
+/** A setting as JSON keeps it (what the server is sent, and what this page holds): NaN and Infinity, which JSON
+ *  cannot carry (the server refuses them), become null inside a list or an object, and a bare one is no setting
+ *  at all (undefined: the key's default applies). */
+export function jsonSafe(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : undefined;
+  if (v === undefined || typeof v === 'function' || typeof v === 'symbol' || typeof v === 'bigint') return undefined;
+  if (v === null || typeof v !== 'object') return v;
+  try { return JSON.parse(JSON.stringify(v)); } catch { return undefined; }
+}
+
+/** A copy of the settings `base` with `mine` (changes this page has not had kept yet) on top, merged where they
+ *  were changed: the view's options one by one, the command history's lines added after the stored ones. So a page
+ *  that started with defaults never writes them over settings it had not read yet. */
+export function mergePrefs(base, mine) {
+  const out = { ...(isPlainObject(base) ? base : {}) };
+  for (const [k, v] of Object.entries(isPlainObject(mine) ? mine : {})) {
+    const b = out[k];
+    if (k === 'cmd-history' && Array.isArray(b) && Array.isArray(v)) out[k] = [...b.filter((x) => !v.includes(x)), ...v].slice(-200);
+    else if (isPlainObject(b) && isPlainObject(v)) out[k] = { ...b, ...v };
+    else out[k] = v;
+  }
+  return out;
 }
 
 /** The server's settings, or null (an older server, offline, or slower than `ms`). */
@@ -654,10 +690,10 @@ function readLocal(key) {
  *  storage keeps only what the server could not take: the whole set (for a start without the server) and, apart,
  *  just the changes it never got, which go on top of the server's copy at the next start (never a whole stale copy
  *  over newer settings). */
-function makePrefs(server = null) {
+export function makePrefs(server = null) {
   const local = readLocal(LOCAL_KEY), unsynced = readLocal(UNSYNCED_KEY);
   let onServer = isPlainObject(server);
-  let data = onServer && Object.keys(server).length ? { ...server, ...unsynced } : { ...local, ...unsynced };
+  let data = onServer && Object.keys(server).length ? mergePrefs(server, unsynced) : mergePrefs(local, unsynced);
   const touched = new Set();                // keys set in this session (kept when a late server copy arrives)
   const pending = new Set();                // keys changed since the server last took them
   let timer = 0, sending = Promise.resolve(), warned = false;
@@ -673,23 +709,17 @@ function makePrefs(server = null) {
   const dropLocal = () => {
     try { localStorage.removeItem(LOCAL_KEY); localStorage.removeItem(UNSYNCED_KEY); } catch { /* fine */ }
   };
-  // one POST at a time, in order; a refusal (too big, a full disk) is tried once more with half the history and
-  // then said once, never dropped without a word
-  const post = async (retry) => {
+  // one POST at a time, in order. A refusal (a full disk, a read-only or unplugged data folder) is said once and the
+  // changes wait here for the next one: the settings themselves are never cut for it (the server already drops the
+  // oldest command-history lines itself when they are too big, so fewer lines would cure nothing)
+  const post = async () => {
     const sent = new Set(pending);
     pending.clear();
-    const b = body();
-    const r = await api('/api/prefs', { prefs: b });
+    const r = await api('/api/prefs', { prefs: body() });
     if (r && r.ok) { if (!pending.size) dropLocal(); return true; }
     for (const k of sent) pending.add(k);
     keepLocal(pending);
     if (!r || r.offline || r.status === 401) return false;     // (not reached: kept here, sent with the next change)
-    const h = b['cmd-history'];
-    if (retry && Array.isArray(h) && h.length) {
-      data = { ...data, 'cmd-history': h.slice(Math.ceil(h.length / 2)) };
-      pending.add('cmd-history');
-      return post(false);
-    }
     if (!warned) {
       warned = true;
       toast(`Your settings could not be kept: ${(r.message || '').replace(/^error: /, '') || 'the server refused them'}.`, { kind: 'error' });
@@ -698,7 +728,7 @@ function makePrefs(server = null) {
   };
   const push = () => {
     timer = 0;
-    sending = sending.then(() => post(true)).catch(() => false);
+    sending = sending.then(() => post()).catch(() => false);
     return sending;
   };
   const schedule = (ms = 800) => {
@@ -715,23 +745,27 @@ function makePrefs(server = null) {
     get onServer() { return onServer; },
     get: (k, d) => prefValue(Object.prototype.hasOwnProperty.call(data, k) ? data[k] : undefined, d),
     set: (k, v) => {
-      data[k] = v;
+      const val = jsonSafe(v);              // (what is kept is what JSON carries: never NaN or Infinity)
+      if (val === undefined) delete data[k]; else data[k] = val;
       touched.add(k);
       pending.add(k);
       schedule();
     },
     /** The server answered after all (it was slow when the page started): its settings, with what this session
-     *  changed on top, are kept there from now on. */
+     *  changed merged in (the options and lines changed, not whole defaults), are kept there from now on. True when
+     *  its copy was taken: the page then shows those settings (start() applies them). */
     attach: (srv) => {
-      if (onServer || !isPlainObject(srv)) return;
+      if (onServer || !isPlainObject(srv)) return false;
       onServer = true;
-      if (Object.keys(srv).length) {
+      const took = Object.keys(srv).length > 0;
+      if (took) {
         const mine = {};
         for (const k of touched) mine[k] = data[k];
-        data = { ...srv, ...readLocal(UNSYNCED_KEY), ...mine };
+        data = mergePrefs(mergePrefs(srv, readLocal(UNSYNCED_KEY)), mine);
       }
       for (const k of Object.keys(data)) pending.add(k);
       schedule(0);
+      return took;
     },
     /** Send a change still waiting now; resolves once the server answered (or could not be reached). */
     send: () => {
@@ -1027,16 +1061,102 @@ function setupDialogs() {
 }
 
 /** A question: resolves with the chosen button's value ('cancel' for Esc). There is one question dialog: a question
- *  asked while another is open waits for that one's answer (it never replaces it). */
-function ask(title, text, buttons) {
+ *  asked while another is open waits for that one's answer (it never replaces it). title may instead be a function
+ *  called when the question's turn comes, giving {title, text, buttons} (or a promise of it), or null when there is
+ *  nothing to ask by then (ask resolves null). Either way it counts as a question from the moment it is asked.
+ *  A question is about a document (opts.doc, a docId; by default the one open when it is asked): when another one
+ *  opens, it is closed if open and never shown if still waiting, and resolves 'cancel' (its Replace never runs).
+ *  opts.doc null: about no document. */
+function ask(title, text, buttons, opts = {}) {
   S.askCount++;
-  const run = () => askNow(title, text, buttons);
-  const p = S.askChain.then(run, run).finally(() => { S.askCount--; });
+  const doc = opts.doc !== undefined ? opts.doc : (docId(S.state && S.state.doc) || null);
+  const gone = () => docIsGone(doc);
+  const later = typeof title === 'function';               // (no dialog until its turn comes and it is built)
+  let waiting = later;
+  if (waiting) S.askWaiting++;
+  const settled = () => { if (waiting) { waiting = false; S.askWaiting--; } };
+  const run = async () => {
+    if (gone()) { settled(); docGone(); return 'cancel'; }
+    let q = { title, text, buttons };
+    if (later) {
+      try { q = await title(); } finally { settled(); }
+      if (gone()) { docGone(); return 'cancel'; }
+      if (!q) return null;
+    }
+    return askNow(q.title, q.text, q.buttons, doc);
+  };
+  const p = S.askChain.then(run, run).finally(() => { settled(); S.askCount--; });
   S.askChain = p.catch(() => {});
   return p;
 }
 
-function askNow(title, text, buttons) {
+/** The docId a document has now: the page's own Save As gives the same document (same objects, same history) a new
+ *  key, so a colour, a look or a question made for it before still counts for it. Forced requests (a Replace)
+ *  keep their exact key instead: the file they answered for is no longer the open one. The open document's own
+ *  key is always itself; a chain of renames stops there, and at a key it has been through (Save As back to an
+ *  earlier name). */
+function currentDoc(k) {
+  const open = docId(S.state && S.state.doc);
+  const seen = new Set();
+  let x = k;
+  while (x != null && x !== open && S.renamed.has(x) && !seen.has(x)) { seen.add(x); x = S.renamed.get(x); }
+  return x;
+}
+
+/** Where the page's own Save As took a document: the end of its chain of renames (itself when it has none). */
+function renamedTo(k) {
+  const seen = new Set();
+  let x = k;
+  while (x != null && S.renamed.has(x) && !seen.has(x)) { seen.add(x); x = S.renamed.get(x); }
+  return x;
+}
+
+/** The open document's key, as a state or a reply shows it (version: theirs). A change that is not the page's own
+ *  Save As (another document was opened: by you, another client, an agent) forgets every rename: nothing made
+ *  before it counts for the document opened, not even when it is one a Save As started from. While a Save As of
+ *  the page's is being written, the change may be that one: its reply decides (settleSwitch). */
+function sawDoc(key, version) {
+  if (!key) return;
+  const v = Number(version);
+  if (Number.isFinite(v)) {
+    if (S.docSeen != null && v < S.docSeen) return;        // (a read answered late: older than what was seen)
+    S.docSeen = v;
+  }
+  if (key === S.docKey) return;
+  const prev = S.docKey;
+  S.docKey = key;
+  if (prev == null) return;
+  if (S.saveAsBusy) { if (S.switchedFrom == null) S.switchedFrom = prev; return; }
+  if (renamedTo(prev) !== key) S.renamed.clear();
+}
+
+/** After a Save As reply of the page's: a document change seen while it was written was its own, or another one. */
+function settleSwitch() {
+  const from = S.switchedFrom;
+  S.switchedFrom = null;
+  if (from != null && renamedTo(from) !== S.docKey) S.renamed.clear();
+}
+
+/** Is a question about this document void now? Another document is open (not the same one under the name the
+ *  page's own Save As gave it); while such a Save As is being written its new key is not known yet, so not yet. */
+function docIsGone(doc) {
+  if (doc == null) return false;
+  const cur = currentDoc(doc);
+  return cur !== docId(S.state && S.state.doc) && cur !== S.saveAsBusy;
+}
+
+/** The question on screen is closed, cancelled, when its document is no longer open (see docIsGone). */
+function closeStaleQuestion() {
+  if (S.openAsk && docIsGone(S.openAsk.doc)) { S.openAsk.finish('cancel'); docGone(); }
+}
+
+/** A question about a document that is no longer open was closed (or never shown): say so, once for a switch. */
+function docGone() {
+  toast('Another document is open now: the question about the one before was closed, and nothing was done.',
+    { kind: 'info', key: 'doc-gone', timeout: 6000 });
+}
+
+function askNow(title, text, buttons, doc = null) {
   const dlg = $('#dlg-confirm');
   $('#confirm-title').textContent = title;
   $('#confirm-text').textContent = text;
@@ -1047,11 +1167,16 @@ function askNow(title, text, buttons) {
     const finish = (v) => {
       if (done) return;
       done = true;
+      if (S.openAsk && S.openAsk.finish === finish) S.openAsk = null;
       dlg.removeEventListener('close', onClose);
       if (dlg.open) dlg.close();
       resolve(v);
     };
-    const onClose = () => finish('cancel');
+    S.openAsk = { doc, finish };                            // (applyState closes it when another document opens)
+    // close() only queues the dialog's 'close' event: the question before this one closed the dialog just before
+    // this one opened it again, so its event can arrive now. A 'close' while the dialog is open again is not this
+    // question's (only Esc, which leaves the dialog closed, cancels it)
+    const onClose = () => { if (!dlg.open) finish('cancel'); };
     dlg.addEventListener('close', onClose);
     let first = null;
     for (const b of buttons) {
@@ -1386,6 +1511,14 @@ function applyState(st) {
     S.geo.spare.clear();
     Object.assign(S.cut, { value: null, auto: true, show: true });   // (a new document: the plane starts at its default)
   }
+  // a warning about another document is void now (it went: Open, Save As, an agent's open; a reply's doc may have
+  // been merged before this state came, so this is checked on every state, not only when `opened` sees the switch)
+  const now = docId(st.doc);
+  sawDoc(now, st.doc && st.doc.version);                   // (another document: the page's own renames are forgotten)
+  for (const x of document.querySelectorAll('.toast[data-doc]:not(.leaving)')) if (x.dataset.doc !== now) dismiss(x);
+  // so is a question about it: closed as if cancelled (its Replace never runs); the ones still waiting are never shown.
+  // (Not for the page's own Save As: the same document under a new name)
+  closeStaleQuestion();
   for (const m of [S.geo.given, S.geo.failed, S.geo.spare]) {   // forget objects that are gone (an undo may bring them back)
     for (const name of [...m.keys()]) if (!S.objects.has(name)) m.delete(name);
   }
@@ -1409,6 +1542,7 @@ function applyState(st) {
 function mergeDoc(doc) {
   if (!doc || !S.state) return;
   S.state.doc = { ...S.state.doc, ...doc, version: Math.min(doc.version ?? Infinity, S.state.doc.version ?? 0) };
+  sawDoc(docId(S.state.doc), doc.version);                 // (an open's reply says it first)
   renderChrome();
 }
 
@@ -1535,7 +1669,8 @@ function syncUndoButtons() {
 // ---------------------------------------------------------------------------------------------------- actions
 
 /** Run something after everything queued before it (so each change is computed on the state the last one left). */
-function enqueue(fn) {
+function enqueue(fn, opts = {}) {
+  if (opts.mark !== false) S.queued++;                     // (mark false: a wait of the quit check's, not a change)
   const p = S.chain.then(fn, fn);
   S.chain = p.catch(() => {});
   return p;
@@ -1555,7 +1690,9 @@ function busy(delta) {
 /**
  * Run command lines as one undo step. `lines` may be a function, called when the run's turn comes (so it is built
  * against the latest state). opts: select ('new' selects what the run made), quiet (no toast when it worked),
- * after (called when it is over), undoable (an Undo button on the toast).
+ * after (called when it is over), undoable (an Undo button on the toast), doc (run only while that document is the
+ * open one: the server refuses it, stale, when another was opened meanwhile), force (may write over the open model
+ * file) with seen (only while that file is as the question about it saw it).
  */
 function runLines(lines, opts = {}) {
   return enqueue(async () => {
@@ -1573,7 +1710,21 @@ function runLines(lines, opts = {}) {
     const before = new Set(S.objects.keys());
     busy(+1);
     try {
-      const res = await api('/api/run', { lines: list });
+      // (a forced run names its document: the server refuses it when another one was opened meanwhile, by anyone; and
+      // the file as its question saw it: changed since, it is asked again, about what the file is now)
+      const body = { lines: list };
+      // (a colour or look made before the page's own Save As is for the same document under its new name; a forced
+      // run answers for the exact file its question was about)
+      if (opts.doc) body.doc = opts.force ? opts.doc : currentDoc(opts.doc);
+      if (opts.force) {
+        body.force = true;
+        if (opts.seen) body.seen = opts.seen;
+        if (opts.answers) body.answers = opts.answers;          // (every question this command's Replaces answered)
+      }
+      const res = await api('/api/run', body);
+      // the document this reply is about, as the server named it under its lock: taken now, since the state read
+      // below may already show a document another client opened meanwhile
+      const about = res.key || docId(res.doc || (S.state && S.state.doc));
       if (res.doc) mergeDoc(res.doc);
       if (res.changed || (res.version && S.state && res.version > S.state.doc.version)) await ensureVersion(res.version);
       else scheduleReload(0);                               // (nothing changed: the history still has a new line)
@@ -1582,7 +1733,7 @@ function runLines(lines, opts = {}) {
         const made = [...S.objects.keys()].filter((n) => !before.has(n));
         if (made.length) select(made);
       }
-      report(res, opts);
+      report(res, opts, list, about);
       return res;
     } catch (e) {                                            // a bug here must not leave the queue or the page stuck
       console.error('run', e);
@@ -1595,31 +1746,80 @@ function runLines(lines, opts = {}) {
   });
 }
 
+/** A run refused because one of its lines would have written over the open model file ({conflict}): the index in
+ *  `lines` (as sent) its "Replace it" starts again from, or -1 (no Replace it). The lines before the refused one
+ *  ran and are kept (a run keeps the good steps before an error), the refused one wrote nothing and changed nothing
+ *  (a failed line leaves the scene as it was), the ones after it never ran: so that line and those after it. A
+ *  conflict with no failed line can only be sent whole again when the run changed nothing. */
+export function conflictRestart(res, lines) {
+  if (!res || res.ok || !res.conflict || !Array.isArray(lines) || !lines.length) return -1;
+  const failed = (res.results || []).find((r) => r && r.ok === false && r.command !== '(save)');
+  if (!failed) return res.changed ? -1 : 0;
+  const cmd = String(failed.command || '').trim();
+  const at = Number.isInteger(failed.step) ? failed.step - 1 : -1;
+  if (at >= 0 && at < lines.length && String(lines[at]).trim() === cmd) return at;
+  // (the server numbers the lines it kept: a line only it reads as blank shifts the count) the nearest same line
+  let best = -1;
+  lines.forEach((l, i) => { if (String(l).trim() === cmd && (best < 0 || Math.abs(i - at) < Math.abs(best - at))) best = i; });
+  return best;
+}
+
 /**
  * A run's toast. opts: quiet (none when it worked), undoable (false: no Undo), note (a line added at the end),
- * pick(res) (the message to show instead). Several lines show what each one said (a clamped factor, a note).
+ * pick(res) (the message to show instead). Several lines show what each one said (a clamped factor, a note), and
+ * the server's own note (res.note: no undo copy could be kept ...) is always shown. lines: what was sent (a
+ * refusal to write over the open file then offers Replace it). about: the document the reply is about (its key, taken
+ * when it came: runLines).
  */
-function report(res, opts = {}) {
+function report(res, opts = {}, lines = null, about = null) {
   if (!res) return;
   const files = res.files || [];
   const actions = [];
   if (res.ok && files.length) actions.push({ label: S.macKeys ? 'Show in Finder' : 'Show the file', run: () => reveal(files[0]) });
+  // a line would have written over the open model file (refused before anything was written there): Replace it
+  // sends that line and the ones after it again, allowed to write there (see conflictRestart). Only for the document
+  // the refusal was about (the server's key for it, not the state read since, which may show another one): none when
+  // another one is open by now; the toast goes when another one opens (applyState), and its Replace it checks again
+  // at the run's turn (an open queued before it). It answers the file as the refusal saw it (seen): a file changed
+  // since is refused again, and that refusal offers Replace it again, with its own reason. So another document's
+  // file, or a newer one, is never written over without its own question
+  const from = conflictRestart(res, lines);
+  const id = about || res.key || docId(res.doc || (S.state && S.state.doc));
+  const here = id === docId(S.state && S.state.doc);
+  if (from >= 0 && here) {
+    const seen = typeof res.seen === 'string' ? res.seen : null;
+    // (one command can write several such files: each Replace adds its answer, path and seen, to the ones before, as
+    // the server gives them back: a file the command already wrote over is as it left it)
+    const before = res.answers && typeof res.answers === 'object' ? res.answers : (opts.answers || {});
+    const answers = { ...before, ...(seen && typeof res.path === 'string' ? { [res.path]: seen } : {}) };
+    actions.push({ label: 'Replace it', run: () => runLines(() => {
+      if (docId(S.state && S.state.doc) === id) return lines.slice(from);
+      toast('That warning was about a file that is no longer open: nothing was written.', { kind: 'info', timeout: 3500 });
+      return [];
+    }, { ...opts, force: true, doc: id, seen, answers }) });
+  }
   // (a run that stopped at an error keeps the lines before it: that is a step to undo too)
   if (res.changed && opts.undoable !== false && Number.isFinite(Number(res.version))) {
     const v = Number(res.version);
     actions.push({ label: 'Undo', version: v, run: () => undo({ version: v }) });
   }
-  const note = opts.note || '';
-  if (res.ok && opts.quiet && !files.length && !note) return;
+  const resNote = typeof res.note === 'string' ? res.note : '';       // (the server's: e.g. no undo copy after a step)
+  if (res.ok && opts.quiet && !files.length && !opts.note && !resNote) return;
   let msg = res.message || (res.ok ? 'Done.' : 'error: it did not work');
   if (res.ok && typeof opts.pick === 'function') msg = opts.pick(res) || msg;
   else if (res.ok) {
     const said = (res.results || []).filter((r) => r && r.message && r.command !== '(save)').map((r) => r.message);
     if (said.length > 1) msg = said.length <= 4 ? said.join('\n') : [...said.slice(0, 3), `… and ${said.length - 3} more`].join('\n');
   }
-  if (note) msg += `\n${note}`;
+  for (const n of [opts.note, resNote]) if (n && !msg.includes(n)) msg += `\n${n}`;
+  // a Replace it refused: the file changed on disk again after its question (the server says so itself: again)
+  // (a Replace refused again says so itself, again: a refusal without it asks about another file of the command)
+  if (from >= 0 && !here) {                                 // (its question cannot be answered here any more)
+    msg = `${msg.replace(/\s*Replace it with this export\?\s*$/, '')}\n(Another document is open now.)`;
+  }
   const isRefusal = !res.ok && /^nothing to (undo|redo)/.test(msg);
-  toast(msg, { kind: res.ok ? 'ok' : isRefusal ? 'info' : 'error', actions });
+  const t = toast(msg, { kind: res.ok ? 'ok' : isRefusal ? 'info' : 'error', actions });
+  if (from >= 0 && here && t && t.dataset) t.dataset.doc = id;
 }
 
 /**
@@ -1641,7 +1841,8 @@ function undo(opts = {}) {
       if (r.doc) mergeDoc(r.doc);
       if (r.changed) { endAgentToast(r.version); await ensureVersion(r.version); }
       else scheduleReload(0);
-      const done = opts.steps > 1 ? (r.message || `Undone (${opts.steps} steps).`) : 'Undone.';
+      // (put_back: a link had been put in place of the scene file; Undo put the scene back, no step was undone)
+      const done = r.put_back ? r.message : opts.steps > 1 ? (r.message || `Undone (${opts.steps} steps).`) : 'Undone.';
       toast(r.ok ? done : r.message || 'nothing to undo', { kind: r.ok ? 'ok' : 'info', timeout: r.ok ? 2200 : 5000 });
     } finally { busy(-1); }
   });
@@ -1679,6 +1880,15 @@ async function commitEditing() {
 function pendingEdit(p) {
   S.pendingEdits.add(p);
   const done = () => { S.pendingEdits.delete(p); };
+  p.then(done, done);
+  return p;
+}
+
+/** A colour or look change on its way (queued or running, until its state has come back): a colour picked meanwhile
+ *  asks (or not) from the state it leaves, not from the one before it. p: its run (forSelection's promise). */
+function colourRun(p) {
+  S.colourRuns.add(p);
+  const done = () => { S.colourRuns.delete(p); };
   p.then(done, done);
   return p;
 }
@@ -1746,57 +1956,146 @@ async function openAgentsScene() {
   });
 }
 
+/** Which document is open (a warning about one is void once another is open). */
+const docId = (d) => (d ? `${d.kind}|${d.scene}|${d.source}` : '');
+
 /** A save that wrote the file but left objects out (a .obj holds no lights or cameras ...): the document is still
- *  unsaved. Says what is missing and offers Save As. */
-function leftOutToast(res) {
-  toast(res.message || `Written, but ${res.left_out.join(', ')} ${res.left_out.length === 1 ? 'is' : 'are'} not in it.`, {
-    kind: 'warn', timeout: 14000,
-    actions: [{ label: 'Save As…', run: () => saveAs() }],
-  });
+ *  unsaved. Says what is missing and offers Save As, for that document only (the warning goes when another
+ *  document opens: applyState). A Save As from a scene (kept_in, not_in_file): the Studio now edits the written
+ *  file, which never held them; they are still in that scene, so it offers to open it (not Save As, which would
+ *  save the written file without them). from: the document the Save As came from. extra: more actions. about: the
+ *  document the warning is about (the reply's, taken when it came: the state read since may show another one). */
+function leftOutToast(res, from = null, extra = [], about = null) {
+  const names = res.left_out || res.not_in_file || [];
+  const msg = res.message || `Written, but ${names.join(', ')} ${names.length === 1 ? 'is' : 'are'} not in it.`;
+  const id = about || docId(S.state && S.state.doc);
+  const sameDoc = (run) => () => {
+    if (docId(S.state && S.state.doc) === id) run();
+    else toast('That warning was about a file that is no longer open.', { kind: 'info', timeout: 3500 });
+  };
+  let action;
+  if (res.kept_in) {
+    // (openPath knows the agents' scene by its path too: the label says which it is)
+    const agents = !!(from && from.agents && from.scene === res.kept_in);
+    action = { label: agents ? "Open the agents' scene" : `Open ${basename(res.kept_in) || res.kept_in}`,
+      run: sameDoc(() => (agents ? openAgentsScene() : openPath(res.kept_in))) };
+  } else {
+    action = { label: 'Save As…', run: sameDoc(() => saveAs()) };
+  }
+  const t = toast(msg, { kind: 'warn', timeout: 14000, actions: [action, ...extra] });
+  if (t && t.dataset) t.dataset.doc = id;
 }
 const leftOut = (res) => !!(res && Array.isArray(res.left_out) && res.left_out.length);
+const notInFile = (res) => !!(res && res.kept_in && Array.isArray(res.not_in_file) && res.not_in_file.length);
+
+/** The skeleton a glTF on disk holds, in words: a reply's rig ({bones, animations}), which Chimera3D cannot keep. */
+export function rigWords(rig) {
+  const count = (v) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? n : 0; };
+  const nb = count(rig && rig.bones), na = count(rig && rig.animations);
+  return (nb ? `a skeleton (${nb} bone${nb === 1 ? '' : 's'})` : 'a skeleton')
+    + (na ? ` and ${na} animation${na === 1 ? '' : 's'}` : '');
+}
+
+/** What writing over such a file loses: every question about writing over it says so. */
+export function rigLoss(rig, subject) {
+  const na = Math.floor(Number(rig && rig.animations));
+  return `${subject} has ${rigWords(rig)}, which Chimera3D cannot keep: written over, the file keeps only the plain `
+    + `mesh, and ${Number.isFinite(na) && na > 0 ? 'they are' : 'it is'} lost.`;
+}
 
 /** Save: a model file is written back; a scene saves as it goes. Resolves true when it worked (false when the format
  *  could not hold everything: the document stays unsaved). A file that changed on disk since it was opened (or a
- *  Save target that was already there) is not replaced without asking. */
+ *  Save target that was already there) is not replaced without asking. A Save is about the document open when it
+ *  is made (doc: the server saves nothing when another one was opened meanwhile, by anyone); a Replace answers the
+ *  file as its question saw it (seen: a file changed again since is asked about again). */
 async function save(opts = {}) {
   await commitEditing();
   const r = await enqueue(async () => {
     busy(+1);
     try {
-      const res = await api('/api/save', opts.force ? { force: true } : {});
+      // the document this Save is about. Asked for one by key (the quit question's Save): the page's own Save As since
+      // (one queued ahead of this Save too, since this runs after it) gave it a new name, and that is followed; a
+      // forced Save (a Replace) keeps its exact key
+      const asked = !opts.doc ? docId(S.state && S.state.doc) : opts.force ? opts.doc : currentDoc(opts.doc);
+      const body = asked ? { doc: asked } : {};
+      if (opts.force) {
+        body.force = true;
+        if (opts.seen) body.seen = opts.seen;
+      }
+      const res = await api('/api/save', body);
+      const about = res.key || asked;
       if (res.doc) mergeDoc(res.doc);
       await reloadNow().catch(() => {});
-      if (!res.ok && res.conflict && !opts.force) return res;          // (asked below, after the queue moves on)
-      if (res.ok && leftOut(res)) leftOutToast(res);
+      // (asked below, after the queue moves on; a forced Save refused because the file changed again after its
+      // question says so itself, again: one refused for a skeleton no question named yet is a first question)
+      if (!res.ok && res.conflict) return { ...res, asked: about, again: !!res.again };
+      if (res.stale) toast('Another document is open now: nothing was saved.', { kind: 'info' });
+      else if (res.ok && leftOut(res)) leftOutToast(res, null, [], about);
       else toast(res.message || (res.ok ? 'Saved.' : 'error: not saved'), { kind: res.ok ? 'ok' : 'error' });
       if (res.ok) postSaved(res.path || docPath(), res.version);
       return res;
     } finally { busy(-1); }
   });
-  if (r && !r.ok && r.conflict && !opts.force) {
+  if (r && !r.ok && r.conflict) {
+    // (also when a Replace came back: the file changed again after that question, and this one says so: r.again)
     const v = await askConflict(r);
-    if (v === 'replace') return save({ force: true });
+    if (v === 'replace') return save({ force: true, doc: r.asked, seen: r.seen });
     if (v === 'saveas') saveAs();
     return false;
   }
   return !!(r && r.ok) && !leftOut(r);
 }
 
-/** The file on disk is not the one the Studio opened or last saved: replace it, save under another name, or not.
- *  what: 'save', or 'export' (an export that would write over the open file). */
+/** The file on disk is not the one the Studio opened or last saved, or it holds a skeleton Chimera3D cannot keep
+ *  (conflict 'rig'): replace it, save under another name, or not. what: 'save', or 'export' (an export that would
+ *  write over the open file). The question is about the document the refusal was about (r.asked): it closes,
+ *  cancelled, when another one opens. r.again: it answers a Replace that was refused because the file changed on disk
+ *  again after its question (an agent may still be writing it). r.rig: the file has a skeleton, which every question
+ *  about it names (writing over it loses it). */
 function askConflict(r, what = 'save') {
   const d = (S.state && S.state.doc) || {};
   const path = r.path || d.source || 'the file';
   const name = basename(path) || path;
   const exists = r.conflict === 'exists';
   const how = what === 'export' ? 'This export would write over it.' : 'Save replaces it with what you see here.';
+  const about = { doc: r.asked || r.key || undefined };
+  const loss = r.rig ? ` ${rigLoss(r.rig, 'It')}` : '';
+  const buttons = [{ label: 'Cancel', value: 'cancel' }, { label: 'Save As…', value: 'saveas', primary: true },
+    { label: 'Replace it', value: 'replace', danger: true }];
+  // (an export over another file than the open one: Save As… is no way to keep it, so no such button)
+  const other = what === 'export' && r.conflict === 'rig';
+  const exportButtons = [{ label: 'Cancel', value: 'cancel', primary: true },
+    { label: 'Replace it', value: 'replace', danger: true }];
+  if (r.again) {
+    // (not the same question again: the Replace just chosen wrote nothing, because the file is not the one it saw)
+    const rest = r.conflict === 'open'
+      ? `This export would write over ${path}, the file you have open, with only what it exports. Save writes your whole document there.`
+      : `${what === 'export' ? how : 'Save replaces that newer version with yours.'}`;
+    return ask(`${name} changed on disk again`, `${path} changed on disk again after you chose Replace it (an agent `
+      + `or another app may still be writing it), so nothing was written. ${rest}${loss}`, other ? exportButtons : buttons,
+    about);
+  }
+  if (r.conflict === 'open') {
+    // (nothing changed on disk: the export would land on the file that is open, with only what it exports)
+    return ask(`Write over ${name}?`, `This export would write over ${path}, the file you have open, with only what it `
+      + 'exports (hidden objects, or the other objects for an export of one, are left out). Save writes your whole '
+      + `document there.${loss}`, buttons, about);
+  }
+  if (other) {
+    // (another file than the open one: an export's default name, or a path typed in the command box)
+    return ask(`Write a plain mesh over ${name}?`, `This export would write over ${path}. ${rigLoss(r.rig || {}, 'It')} `
+      + 'To keep it, cancel and export under another name (an export is named after its object).', exportButtons,
+    about);
+  }
+  if (r.conflict === 'rig') {
+    // (the file is as the Studio opened or saved it, but writing it again loses what Chimera3D did not keep)
+    return ask(`Replace ${name} with a plain mesh?`, `${rigLoss(r.rig || {}, name)} Save As… keeps ${name} as it is `
+      + 'and saves what you see here under another name.', buttons, about);
+  }
   const text = exists
     ? `${path} is already there (changes saved to it earlier, or another file with this name). ${how}`
     : `${path} changed on disk after the Studio opened it (an agent or another app wrote it). ${what === 'export' ? how : 'Save replaces that version with yours.'}`;
-  return ask(exists ? `Replace ${name}?` : `${name} changed on disk`, text, [
-    { label: 'Cancel', value: 'cancel' }, { label: 'Save As…', value: 'saveas', primary: true },
-    { label: 'Replace it', value: 'replace', danger: true }]);
+  return ask(exists ? `Replace ${name}?` : `${name} changed on disk`, text + loss, buttons, about);
 }
 
 function suggestedSave() {
@@ -1810,12 +2109,19 @@ function suggestedSave() {
 async function saveAs() {
   await commitEditing();
   const { name, folder } = suggestedSave();
+  // (the document this Save As is for: what its dialog or panel answers is saved only while it is still the open one)
+  S.saveAsDoc = docId(S.state && S.state.doc) || null;
   if (S.native) postNative({ type: 'save-panel', name, folder, purpose: 'save-as' });
   else fileDialog('save');
 }
 
 /** Save As to a path. opts.replace: a file already there may be replaced (the Mac app's save panel asked). Without
- *  it the server refuses an existing file ({exists}) and the page asks first. */
+ *  it the server refuses an existing file ({exists, seen}) and the page asks first. A glTF there with a skeleton,
+ *  which Chimera3D cannot keep, is refused even with replace ({exists, rig, seen}: the save panel's question does not
+ *  say what would be lost), and so is a file that changed after its question or while it was written ({exists, again,
+ *  seen}): the page asks, and its Replace sends opts.seen (that file as the question saw it; changed since, it is
+ *  asked about again). opts.doc: the document the Save As was started for (the server saves nothing when another one
+ *  is open by then, whoever opened it). */
 async function saveAsPath(path, opts = {}) {
   path = String(path || '').trim();
   if (!path) return null;
@@ -1823,13 +2129,37 @@ async function saveAsPath(path, opts = {}) {
   const r = await enqueue(async () => {
     busy(+1);
     try {
-      const res = await api('/api/save-as', { path, replace: !!opts.replace });
+      const d = S.state && S.state.doc;
+      const from = d ? { agents: !!d.agents_scene, scene: d.scene } : null;   // (what the Save As came from)
+      // its Replace saves that document only. A Save As started before an earlier one of the page's landed (queued
+      // behind it) is for the same document under the name that one gave it
+      const asked = opts.doc ? currentDoc(opts.doc) : docId(d);
+      // while it is written, a state read may already show the document under its new name, before this reply says
+      // so: a question about it is not closed for that meanwhile (docIsGone), nor are the renames forgotten (sawDoc)
+      S.saveAsBusy = asked || null;
+      let res;
+      try {
+        res = await api('/api/save-as', { path, replace: !!opts.replace, ...(opts.seen ? { seen: opts.seen } : {}),
+          ...(asked ? { doc: asked } : {}) });
+      } finally {
+        S.saveAsBusy = null;
+      }
+      // the same document under a new name (its objects and history go with it): a colour, a look or a question
+      // made for it before still counts for it. (Not a Replace: those keep their exact key.) The new name starts
+      // with no rename of its own (an earlier one, from before a Save As back to it, is void)
+      if (res.ok && res.doc && asked && docId(res.doc) !== asked) {
+        S.renamed.delete(docId(res.doc));
+        S.renamed.set(asked, docId(res.doc));
+      }
       if (res.doc) mergeDoc(res.doc);
-      if (res.exists && !opts.replace) return res;                   // (asked below)
+      settleSwitch();                                       // (a change seen while it was written: this, or another)
+      closeStaleQuestion();                                 // (another document was opened meanwhile: now it is known)
+      if (res.exists && (!opts.replace || res.rig || res.again)) return { ...res, asked };     // (asked below)
       await reloadNow().catch(() => {});
       const where = res.path || path;
       const show = { label: S.macKeys ? 'Show in Finder' : 'Show the file', run: () => reveal(where) };
-      if (res.ok && leftOut(res)) leftOutToast(res);
+      if (res.stale) toast('Another document is open now: nothing was saved.', { kind: 'info' });
+      else if (res.ok && (leftOut(res) || notInFile(res))) leftOutToast(res, from, [show], res.doc ? docId(res.doc) : null);
       else if (!res.ok && res.written) {
         // written, but the Studio could not switch to it (it still edits what it had): not 'saved'
         toast(res.message || `${where} was written, but the Studio still edits ${(S.state && S.state.doc.name) || 'the old file'}.`, {
@@ -1841,11 +2171,18 @@ async function saveAsPath(path, opts = {}) {
       return res;
     } finally { busy(-1); }
   });
-  if (r && r.exists && !opts.replace) {
+  if (r && r.exists && (!opts.replace || r.rig || r.again)) {
     const shown = r.path || path;
-    const v = await ask(`Replace ${basename(shown)}?`, `${shown} already exists. Saving replaces it.`, [
-      { label: 'Cancel', value: 'cancel', primary: true }, { label: 'Replace', value: 'ok', danger: true }]);
-    if (v === 'ok') return saveAsPath(shown, { replace: true });
+    const nm = basename(shown);
+    // (its Replace holds only for that file as this question saw it, r.seen: a skeleton there is lost too)
+    const head = r.again ? `${shown} changed on disk again after you chose Replace (or while it was being saved), so `
+      + 'nothing was written.' : `${shown} already exists.`;
+    const text = r.rig ? `${head} ${rigLoss(r.rig, 'It')}` : `${head} Saving replaces it.`;
+    const title = r.again ? `${nm} changed on disk again` : r.rig ? `Replace ${nm} with a plain mesh?` : `Replace ${nm}?`;
+    const v = await ask(title, text, [
+      { label: 'Cancel', value: 'cancel', primary: true }, { label: 'Replace', value: 'ok', danger: true }],
+    { doc: r.asked || undefined });
+    if (v === 'ok') return saveAsPath(shown, { replace: true, doc: r.asked, ...(r.seen ? { seen: r.seen } : {}) });
   }
   return r;
 }
@@ -1857,20 +2194,34 @@ async function exportTo(target, obj, opts = {}) {
   const r = await enqueue(async () => {
     busy(+1);
     try {
+      // (about the document open when it is made: nothing is written when another one was opened meanwhile. A Replace
+      // answers the file as its question saw it: a file changed again since is asked about again)
+      const asked = opts.doc || docId(S.state && S.state.doc);
       const body = { target };
       if (obj) body.obj = obj;
-      if (opts.force) body.force = true;
+      if (asked) body.doc = asked;
+      if (opts.force) {
+        body.force = true;
+        if (opts.seen) body.seen = opts.seen;
+        if (opts.answers) body.answers = opts.answers;          // (every question this export's Replaces answered)
+      }
       const res = await api('/api/export', body);
+      const about = res.key || asked;
       if (res.doc) mergeDoc(res.doc);
       scheduleReload(0);                                    // (its line in the history)
-      if (!res.ok && res.conflict && !opts.force) return res;          // (asked below)
-      report(res, { undoable: false });
+      // (asked below; a forced export refused because a file changed again after its question says so itself: again)
+      if (!res.ok && res.conflict) return { ...res, asked: about, again: !!res.again };
+      report(res, { undoable: false }, null, about);
       return res;
     } finally { busy(-1); }
   });
-  if (r && !r.ok && r.conflict && !opts.force) {
+  if (r && !r.ok && r.conflict) {
     const v = await askConflict(r, 'export');
-    if (v === 'replace') return exportTo(target, obj, { force: true });
+    // (an export can write several such files: each Replace adds its answer to the ones before, as the server gives
+    // them back)
+    const before = r.answers && typeof r.answers === 'object' ? r.answers : (opts.answers || {});
+    const answers = { ...before, ...(r.seen && typeof r.path === 'string' ? { [r.path]: r.seen } : {}) };
+    if (v === 'replace') return exportTo(target, obj, { force: true, doc: r.asked, seen: r.seen, answers });
     if (v === 'saveas') saveAs();
   }
   return r;
@@ -1934,16 +2285,25 @@ const anyFits = (kinds, names = S.selection) => names.some((n) => kinds.includes
  *  before their children's (what a parent's line does carries its children along, so theirs come after). Other opts
  *  go to runLines. Returns the run's promise. */
 function forSelection(make, opts = {}) {
-  const { kinds, what, parentsFirst: pf, ...rest } = opts;
-  const names = S.selection.filter((n) => S.objects.has(n));
-  if (!names.length) return Promise.resolve(null);
+  const { kinds, what, parentsFirst: pf, names: given, ...rest } = opts;
+  // opts.names: exactly these objects (a change made for them, which may have waited for its turn), else the
+  // selection. Those of them that are gone by then are left out, and when none is left that is said, never dropped
+  const gone = (list) => toast(`${what || 'That'} not applied: ${list.slice(0, 4).join(', ')}${list.length > 4 ? ` and ${list.length - 4} more` : ''} `
+    + `${list.length === 1 ? 'is' : 'are'} not there any more.`, { kind: 'info' });
+  const names = (given || S.selection).filter((n) => S.objects.has(n));
+  if (!names.length) {
+    if (given && given.length) gone(given);
+    return Promise.resolve(null);
+  }
   const fits = (n) => !kinds || kinds.includes(kindOf(n));
   const skipped = names.filter((n) => !fits(n));
   const left = skipped.length ? `left out ${skipped.slice(0, 4).map((n) => `${n} (${KIND_A[kindOf(n)] || kindOf(n)})`).join(', ')}` +
     `${skipped.length > 4 ? ` and ${skipped.length - 4} more` : ''}: ${what || 'that'} does not apply to ${skipped.length === 1 ? 'it' : 'them'}` : '';
   if (skipped.length === names.length) { toast(`Nothing to do: ${left.replace(/^left out /, '')}.`, { kind: 'info' }); return Promise.resolve(null); }
+  const want = names.filter(fits);
   return runLines(() => {
-    let run = names.filter((n) => S.objects.has(n) && fits(n));
+    let run = want.filter((n) => S.objects.has(n) && fits(n));
+    if (given && !run.length) gone(want);                  // (gone while it waited in the queue)
     if (pf) run = parentsFirst(run, S.objects);
     return run.map(make);
   }, { ...rest, note: left ? `(${left})` : '' });
@@ -2301,7 +2661,10 @@ function renderTree() {
   const filter = $('#filter').value.trim().toLowerCase();
   const collapsed = S.prefs.get('collapsed-groups', {});
   const activeCam = st && st.scene ? st.scene.active_camera : null;
-  const sig = JSON.stringify([filter, collapsed, activeCam, objs.map((o) => [o.name, o.kind, o.parent, o.visible, metaText(o), kindIcon(o)])]);
+  // (the note shown when there are no objects is part of what is drawn: an unreadable scene and an empty one differ)
+  const emptyNote = objs.length ? '' : st && !st.scene ? 'The scene cannot be read right now.'
+    : 'No objects yet. Use Add, open a file, or let an agent make something.';
+  const sig = JSON.stringify([emptyNote, filter, collapsed, activeCam, objs.map((o) => [o.name, o.kind, o.parent, o.visible, metaText(o), kindIcon(o)])]);
   $('#obj-count').textContent = objs.length ? String(objs.length) : '';
   if (sig === S.treeSig) { updateTreeSelection(); return; }
   // a name being typed in a row stays: the list is rebuilt when the rename ends (S.treeSig stays old till then)
@@ -2314,9 +2677,7 @@ function renderTree() {
   const focusAt = focusRow ? [...tree.querySelectorAll('.orow')].indexOf(focusRow) : -1;
   const focusInTree = !!focusRow || document.activeElement === tree;
   const frag = document.createDocumentFragment();
-  if (!objs.length) {
-    frag.append(h('div', { class: 'empty-note', text: st && !st.scene ? 'The scene cannot be read right now.' : 'No objects yet. Use Add, open a file, or let an agent make something.' }));
-  }
+  if (emptyNote) frag.append(h('div', { class: 'empty-note', text: emptyNote }));
   const kinds = [...KIND_ORDER, ...new Set(objs.map((o) => o.kind).filter((k) => !KIND_ORDER.includes(k)))];
   let shown = 0;
   for (const kind of kinds) {
@@ -2634,18 +2995,36 @@ function vec3Field(label, o) {
  *  changes are gathered for a moment (the macOS colour panel can send many), so one pick is one undo step. */
 function colorInputs(picker, hexIn, apply) {
   let timer = 0;
+  let picked = null;                        // (the pick as it was made: the swatch may show the state again meanwhile)
   picker.addEventListener('input', () => { hexIn.value = picker.value; });
   picker.addEventListener('change', () => {
     clearTimeout(timer);
-    timer = setTimeout(() => { timer = 0; apply(picker.value); }, 250);
+    picked = picker.value;
+    timer = setTimeout(() => { timer = 0; apply(picked); }, 250);
   });
   picker._flush = () => {                   // (commitEditing: a pick still being gathered goes in now)
     if (!timer) return;
     clearTimeout(timer);
     timer = 0;
-    apply(picker.value);
+    apply(picked);
   };
+  picker._busy = () => !!timer;             // (a pick being gathered: the swatch keeps it until it goes in)
   hexIn.addEventListener('change', () => apply(hexIn.value));
+}
+
+/** A colour as a swatch (<input type=color>) takes it: '#rrggbb' from '#rrggbb' or '#rgb' (any case), else fallback. */
+export function swatchHex(hex, fallback) {
+  const s = String(hex || '').trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/.test(s)) return s;
+  if (/^#[0-9a-f]{3}$/.test(s)) return `#${s.slice(1).split('').map((c) => c + c).join('')}`;
+  return fallback;
+}
+
+/** The colour fields show the state: the swatch always (unless a pick of the person's is being gathered), the hex
+ *  text only while it does not have the focus (what is typed there stays: Enter keeps the focus). */
+function showColourFields(picker, hexIn, hex) {
+  if (!(picker._busy && picker._busy())) picker.value = hex;
+  if (document.activeElement !== hexIn) hexIn.value = hex;
 }
 
 function prow(label, ...content) {
@@ -2701,7 +3080,8 @@ function renderProps() {
   if (!body) return;
   const o = activeObject();
   const many = S.selection.length > 1;
-  const key = !S.state ? 'none' : o ? `obj\n${o.name}\n${o.kind}\n${S.selection.length}\n${o.light ? o.light.kind : ''}\n${!!o.text}` : 'scene';
+  const key = !S.state ? 'none' : o ? `obj\n${o.name}\n${o.kind}\n${S.selection.length}\n${o.light ? o.light.kind : ''}\n${!!o.text}`
+    : S.state.scene ? 'scene' : 'scene-unreadable';       // (readable or not: the panel's sections differ)
   if (key !== S.propsKey) {
     S.propsKey = key;
     endPreview();
@@ -2901,45 +3281,96 @@ function materialsOf(o) {
 }
 const firstMaterial = (o) => materialsOf(o)[0] || null;
 
+/** Does o show colours of its own now? Points and splats: has_colors (colours that really vary). A mesh: its vertex
+ *  colours, unless the material on every slot turns them off (a colour, chrome or gold did). A slot with no material,
+ *  or one naming a material that is missing, shows them (as the viewer and Chimera3D draw it). */
+export function showsOwnColours(o, materials) {
+  if (!o || !o.has_colors) return false;
+  if (o.kind !== 'mesh') return true;
+  const mats = materials || [];
+  const slots = o.materials || [];
+  return !slots.length || slots.some((n) => { const m = mats.find((x) => x.name === n); return !m || m.use_vertex_colors !== false; });
+}
+
+/** What a mesh whose own vertex colours are off shows instead: its materials (a texture is an image, `texture` turns
+ *  them off too; a joined mesh keeps a material for each of its parts). mine: its materials (missing ones left out). */
+export function shownInstead(mine) {
+  const all = [...new Map((mine || []).map((m) => [m.name, m])).values()];
+  const textured = all.filter((m) => m.texture).length;
+  if (all.length <= 1) return textured ? 'its texture shows instead' : 'its material shows one colour';
+  if (textured === all.length) return "its materials' textures show instead";
+  return textured ? "its materials' textures and colours show instead" : "its materials' colours show instead";
+}
+
 function materialSection(o0, get) {
   const name = o0.name;
   const ups = S.propsUpdaters;
   return section('material', 'Material', 'material', (body) => {
     const picker = h('input', { type: 'color', 'aria-label': 'Colour', title: 'Pick a colour' });
     const hexIn = h('input', { type: 'text', spellcheck: 'false', 'aria-label': 'Colour as hex', placeholder: '#rrggbb', style: 'font-family: var(--mono)' });
-    // the two inputs show the object's own colour (its first material's); also after a cancelled change
-    const showColour = (o) => {
+    // the two inputs show the object's own colour (its first material's); also after a cancelled change. keepText:
+    // the hex field has the focus, so what is typed there stays (Enter keeps the focus), and only the swatch follows
+    const showColour = (o, keepText = false) => {
       const first = o ? firstMaterial(o) : null;
-      const hex = first && first.hex ? first.hex : '#cccccc';
-      picker.value = /^#[0-9a-f]{6}$/i.test(hex) ? hex.toLowerCase() : '#cccccc';
-      hexIn.value = first ? picker.value : '';
+      const hex = swatchHex(first && first.hex, '#cccccc');
+      if (!picker._busy || !picker._busy()) picker.value = hex;
+      if (keepText) return;
+      hexIn.value = first ? hex : '';
       hexIn.placeholder = first ? '#rrggbb' : 'its own colours';
     };
     // (a change that asks first is pending until it is answered: Save, Export, Render, Open and quitting wait)
     const apply = (hex) => pendingEdit(applyNow(hex));
+    // objects with colours of their own (a photo texture, vertex colours, a scan's point colours) lose them: the
+    // question about that, for these objects as they are now (null: none of them has colours of its own)
+    const colourQuestion = (names) => {
+      const mats = (S.state && S.state.scene && S.state.scene.materials) || [];
+      const photo = names.map((n) => S.objects.get(n)).filter((o) => o && ACCEPTS.color.includes(o.kind) && (showsOwnColours(o, mats)
+        || (o.materials || []).some((m) => mats.find((x) => x.name === m && x.texture))));
+      if (!photo.length) return null;
+      const meshes = photo.some((o) => o.kind === 'mesh');
+      const text = `${photo.map((o) => o.name).join(', ')} ${photo.length === 1 ? 'has' : 'have'} colours of ${photo.length === 1 ? 'its' : 'their'} own `
+        + (meshes ? '(a photo texture, vertex colours or a scan\'s colours). ' : '(the colours of the scan). ')
+        + `Colour paints ${photo.length === 1 ? 'it' : 'them'} one flat colour instead; Undo brings them back.`
+        + (meshes ? ' To keep them on a mesh and change only the finish, use Look (except chrome and gold, which bring their own colour).' : '');
+      return { title: photo.length === 1 ? 'Replace its own colours?' : 'Replace their own colours?', text,
+        buttons: [{ label: 'Cancel', value: 'cancel' }, { label: 'Paint it', value: 'ok', primary: true }] };
+    };
     const applyNow = async (hex) => {
+      // the objects (and the document) this colour was typed for: what is selected later, while it waits, is not
+      const names = S.selection.filter((n) => S.objects.has(n));
+      const doc = docId(S.state && S.state.doc) || null;
       let arg;
       try { arg = hexArg(hex); } catch { flashBad(hexIn); return; }
-      const mats = (S.state.scene && S.state.scene.materials) || [];
-      // objects with colours of their own (a photo texture, vertex colours, a scan's point colours) lose them
-      const photo = S.selection.map((n) => S.objects.get(n)).filter((o) => o && ACCEPTS.color.includes(o.kind) && (o.has_colors
-        || (o.materials || []).some((m) => mats.find((x) => x.name === m && x.texture))));
-      if (photo.length) {
-        const meshes = photo.some((o) => o.kind === 'mesh');
-        const text = `${photo.map((o) => o.name).join(', ')} ${photo.length === 1 ? 'has' : 'have'} colours of ${photo.length === 1 ? 'its' : 'their'} own `
-          + (meshes ? '(a photo texture, vertex colours or a scan\'s colours). ' : '(the colours of the scan). ')
-          + `Colour paints ${photo.length === 1 ? 'it' : 'them'} one flat colour instead; Undo brings them back.`
-          + (meshes ? ' To keep them on a mesh and change only the finish, use Look (except chrome and gold, which bring their own colour).' : '');
-        const v = await ask(photo.length === 1 ? 'Replace its own colours?' : 'Replace their own colours?', text, [
-          { label: 'Cancel', value: 'cancel' }, { label: 'Paint it', value: 'ok', primary: true }]);
-        if (v !== 'ok') {
-          // the fields show the object's colour again (leaving the field first: its 'last value' is then this one)
-          if (document.activeElement === hexIn) hexIn.blur();
-          showColour(get());
-          return;
-        }
+      let v = 'ok';
+      const q = colourQuestion(names);
+      if (q && (asking() || S.colourRuns.size)) {
+        // what it would ask about may be gone by its turn: another question is open (the system's colour panel stays
+        // usable while one is), or a colour picked just before is still on its way. So this colour is decided at its
+        // turn, once the changes queued ahead have run, from the state they left (the colour before may have replaced
+        // these colours already: then it just paints, nothing more is asked). It counts as a question meanwhile.
+        v = (await ask(async () => {
+          await new Promise((r) => setTimeout(r, 0));          // (an answer's own change is queued by then)
+          await enqueue(async () => {});                       // (and has run: S.objects is what it left)
+          return colourQuestion(names);
+        }, null, null, { doc })) || 'ok';
+      } else if (q) {
+        v = await ask(q.title, q.text, q.buttons, { doc });
       }
-      forSelection((n) => cmd.color(n, arg), { kinds: ACCEPTS.color, what: 'Colour' });
+      if (v !== 'ok') {
+        // the fields show the object's colour again. The field keeps the focus the question gave back (no blur: a
+        // value set while it has the focus is also its new 'last value', so typing the cancelled colour again asks
+        // again, and leaving the field sends nothing). Had nothing the focus when it asked (Save committed the field
+        // first), or was the panel rebuilt meanwhile: the colour field takes it, never the page itself
+        showColour(get());
+        const ae = document.activeElement;
+        if (!ae || ae === document.body) {
+          const field = hexIn.isConnected ? hexIn : document.querySelector('#props-body input[aria-label="Colour as hex"]');
+          (field || $('#tree'))?.focus({ preventScroll: true });
+        }
+        return;
+      }
+      // (exactly those objects, in that document: the server runs nothing when another one was opened meanwhile)
+      colourRun(forSelection((n) => cmd.color(n, arg), { names, doc: doc || undefined, kinds: ACCEPTS.color, what: 'Colour' }));
     };
     colorInputs(picker, hexIn, apply);
     body.append(prow('Colour', picker, hexIn));
@@ -2949,19 +3380,22 @@ function materialSection(o0, get) {
     // them off, and another look later does not bring them back (asked first: pending till then, as a colour is)
     const pickLook = async (v) => {
       if (!v) return;
+      // the objects (and the document) this look was picked for, as for a colour
+      const names = S.selection.filter((n) => S.objects.has(n));
+      const doc = docId(S.state && S.state.doc) || null;
       const before = (() => { const o = get(); const m = o && firstMaterial(o); return m && m.preset ? m.preset : ''; })();
       const own = Array.isArray(ch.material_presets_own_color) ? ch.material_presets_own_color : ['chrome', 'gold'];
       if (own.includes(v)) {
-        const lose = S.selection.map((n) => S.objects.get(n)).filter((o) => o && o.kind === 'mesh' && o.has_colors
-          && (!(o.materials || []).length || materialsOf(o).some((m) => m.use_vertex_colors !== false)));
+        const mats = (S.state.scene && S.state.scene.materials) || [];
+        const lose = names.map((n) => S.objects.get(n)).filter((o) => o && o.kind === 'mesh' && showsOwnColours(o, mats));
         if (lose.length) {
           const a = await ask(`Use ${v}?`, `${v} gives ${lose.map((o) => o.name).join(', ')} a colour of its own and turns `
             + `${lose.length === 1 ? 'its' : 'their'} vertex colours off. Another look later does not bring them back; Undo does.`, [
-            { label: 'Cancel', value: 'cancel' }, { label: `Use ${v}`, value: 'ok', primary: true }]);
+            { label: 'Cancel', value: 'cancel' }, { label: `Use ${v}`, value: 'ok', primary: true }], { doc });
           if (a !== 'ok') { look.value = before; return; }
         }
       }
-      forSelection((n) => cmd.material(n, v), { kinds: ACCEPTS.material, what: 'Look' });
+      colourRun(forSelection((n) => cmd.material(n, v), { names, doc: doc || undefined, kinds: ACCEPTS.material, what: 'Look' }));
     };
     if (o0.kind === 'mesh') {
       const presets = ch.material_presets || [];
@@ -2976,11 +3410,12 @@ function materialSection(o0, get) {
       const mats = (S.state.scene.materials || []);
       const mine = o.materials.map((m) => mats.find((x) => x.name === m)).filter(Boolean);
       const first = mine[0];
-      if (document.activeElement !== hexIn) showColour(o);
+      showColour(o, document.activeElement === hexIn);    // (the swatch follows the state, focus or not)
       if (look && document.activeElement !== look) look.value = first && first.preset ? first.preset : '';
       const notes = [];
       if (o.kind === 'mesh') {
-        if (o.has_colors) notes.push('It has its own vertex colours; Colour paints the whole object one colour.');
+        if (showsOwnColours(o, mats)) notes.push('It has its own vertex colours; Colour paints the whole object one colour.');
+        else if (o.has_colors) notes.push(`Its own vertex colours are off: ${shownInstead(mine)}.`);
         if (!mine.length) notes.push('No material yet: a colour or a look makes one.');
       } else {
         notes.push(o.has_colors ? 'It has the colours of its scan; Colour paints every point one colour (Undo brings them back).'
@@ -3034,11 +3469,7 @@ function lightSection(o0, get) {
     ups.push((o) => {
       if (!o || !o.light) return;
       if (document.activeElement !== kindSel) kindSel.value = o.light.kind;
-      if (document.activeElement !== hexIn) {
-        const hex = /^#[0-9a-f]{6}$/i.test(o.light.hex || '') ? o.light.hex.toLowerCase() : '#ffffff';
-        picker.value = hex;
-        hexIn.value = hex;
-      }
+      showColourFields(picker, hexIn, swatchHex(o.light.hex, '#ffffff'));   // (the swatch follows the state, focus or not)
       power.set(o.light.power);
       size.set(o.light.size);
       if (angle) angle.set(o.light.spot_angle);
@@ -3229,7 +3660,9 @@ function scenePanel() {
   const st = S.state;
   const out = [h('div', { class: 'p-head' }, icon('world', 'kind-ic'), h('span', { class: 'title', text: 'Scene' }))];
   if (!st.scene) {
-    out.push(h('div', { class: 'p-note', text: st.doc.problem || 'The scene cannot be read right now.' }));
+    const note = h('div', { class: 'p-note' });
+    out.push(note);
+    ups.push(() => { note.textContent = (S.state && S.state.doc.problem) || 'The scene cannot be read right now.'; });
     return out;
   }
   out.push(section('world', 'World', 'world', (body) => {
@@ -3248,11 +3681,7 @@ function scenePanel() {
     ups.push(() => {
       const w = S.state.scene && S.state.scene.world;
       if (!w) return;
-      if (document.activeElement !== hexIn) {
-        const hex = /^#[0-9a-f]{6}$/i.test(w.hex || '') ? w.hex.toLowerCase() : '#3f3f45';
-        picker.value = hex;
-        hexIn.value = hex;
-      }
+      showColourFields(picker, hexIn, swatchHex(w.hex, '#3f3f45'));        // (the swatch follows the state, focus or not)
       strength.set(w.strength);
     });
   }));
@@ -3331,12 +3760,13 @@ function renderHistory() {
   if (!list.length) box.replaceChildren(h('div', { class: 'empty-note', text: 'Nothing has changed yet. Changes made here and by agents are listed here, as commands.' }));
   else box.querySelector('.empty-note')?.remove();
   for (const e of list.slice(start)) box.append(historyEntry(e));
-  // the panel shows the newest steps: say how many older ones there are (Copy still has your commands from them)
+  // the panel shows the newest steps: say how many older ones there are, and whether Copy still has your commands
+  // from them (state.copy.cut: the server no longer keeps the oldest steps of a long session)
   const older = Number(S.state && S.state.history_older) || 0;
   let olderNote = box.querySelector('.h-older');
   if (older > 0 && list.length) {
     if (!olderNote) { olderNote = h('div', { class: 'h-older' }); box.prepend(olderNote); }
-    olderNote.textContent = `${older.toLocaleString()} older step${older === 1 ? '' : 's'} not shown (Copy still has your commands from them).`;
+    olderNote.textContent = olderStepsNote(older, copyLines(S.state));
   } else if (olderNote) olderNote.remove();
   S.histKeys = keys;
   $('#hist-count').textContent = list.length ? String(list.length) : '';
@@ -3366,6 +3796,17 @@ export function replayLines(history) {
     });
   }
   return out;
+}
+
+/** The History panel's line about the older steps it does not show. copy: copyLines(state). Copy still has your
+ *  commands from them unless the server dropped some (copy.cut: past the steps it keeps of a long session); then
+ *  it says so, as Copy's own message does. */
+export function olderStepsNote(older, copy) {
+  const n = `${Number(older).toLocaleString()} older step${Number(older) === 1 ? '' : 's'} not shown`;
+  if (!copy || !copy.cut) return `${n} (Copy still has your commands from them).`;
+  return copy.lines && copy.lines.length
+    ? `${n}. The first steps of this session are no longer kept, so Copy has your commands from the rest, not from those.`
+    : `${n}. The first steps of this session are no longer kept, so Copy does not have your commands from them.`;
 }
 
 /** What History's Copy copies: {lines, cut}. The server's state.copy covers every step of the session it keeps
@@ -3438,8 +3879,10 @@ function setupConsole() {
   });
   $('#console-toggle').addEventListener('click', () => setPanel('bottom', !!S.prefs.get('no-bottom', false)));
 
-  // the command box: sends the line as typed; ↑/↓ walk earlier lines; Tab completes a command name
-  let hist = S.prefs.get('cmd-history', []).filter((x) => typeof x === 'string');
+  // the command box: sends the line as typed; ↑/↓ walk earlier lines; Tab completes a command name. The lines are
+  // read from the settings when a walk starts and when a line is sent (a late settings answer may have added some)
+  const readHist = () => S.prefs.get('cmd-history', []).filter((x) => typeof x === 'string');
+  let hist = readHist();
   let pos = hist.length, draft = '';
   let hint = null;
   const hideHint = () => { if (hint) { hint.remove(); hint = null; } };
@@ -3448,7 +3891,7 @@ function setupConsole() {
     hideHint();
     const line = cmdIn.value.trim();
     if (!line) return;
-    hist = [...hist.filter((x) => x !== line), line].slice(-200);
+    hist = [...readHist().filter((x) => x !== line), line].slice(-200);
     S.prefs.set('cmd-history', hist);
     pos = hist.length;
     draft = '';
@@ -3458,6 +3901,7 @@ function setupConsole() {
   });
   cmdIn.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowUp') {
+      if (pos === hist.length) { hist = readHist(); pos = hist.length; }
       if (!hist.length) return;
       e.preventDefault();
       if (pos === hist.length) draft = cmdIn.value;
@@ -3502,7 +3946,7 @@ const SAVE_FORMATS = [
   ['.spz', 'SPZ splats (.spz)'], ['.splat', 'Splats (.splat)'],
 ];
 
-const FD = { mode: 'open', where: 'recent', folder: null, files: [], pick: null, req: 0, loading: null };
+const FD = { mode: 'open', where: 'recent', folder: null, files: [], pick: null, req: 0, loading: null, saving: false };
 
 /** The Studio's Open / Save As dialog. start: the place to show first in Open (a place key: 'recent', 'chimera',
  *  'out' ...). In the Mac app, Open also has "Choose a file…" (the system's panel). */
@@ -3550,9 +3994,9 @@ function fileDialog(mode, start = null) {
     if (start === 'chimera' && !want) {
       // (Open from Chimera, but no chats folder: say where it looked and how to point it elsewhere)
       const looked = st.chimera_looked ? ` (there is no ${st.chimera_looked})` : '';
+      // (written after loadPlace began: it goes with the Recent list shown now, and goes when another is listed)
       note(`Chimera's chats were not found${looked}. Is Chimera on this computer? If it keeps its data somewhere else ` +
-        '(its --data-dir), start the Studio with CHIMERA_DATA set to that folder (the one that holds sessions/). ' +
-        'These are the files opened lately.', true);
+        '(its --data-dir), start the Studio with CHIMERA_DATA set to that folder (the one that holds sessions/).', true);
     }
   }
   openDialog(dlg);
@@ -3573,6 +4017,10 @@ function loadPlace(p, keepFields = false) {
 async function listPlace(p, keepFields) {
   FD.where = p.key;
   FD.folder = p.path || null;
+  // a note is about the listing it came with (Open from Chimera's "not found", Save As's "press Save again"): it
+  // goes when another place is listed. (Cleared here, before the first await: a note written right after this
+  // listing began, or after it ended, stays with it. FD.note is not set yet on the dialog's first opening.)
+  { const n = $('#files-note'); n.textContent = ''; n.classList.remove('bad'); }
   for (const b of $('#files-places').querySelectorAll('button')) b.setAttribute('aria-current', String(b.dataset.key === p.key));
   if (FD.mode === 'save' && p.path && !keepFields) $('#files-path').value = p.path;
   const where = $('#files-where');
@@ -3678,16 +4126,21 @@ async function fileDialogOk() {
   const fmtExt = $('#files-format').value;
   if (!OPENABLE.includes(extOf(name))) name += fmtExt;
   const path = `${folder}/${name}`;
-  // (a quick question when the listing shows it; the server checks the real folder in any case and asks then)
-  let replace = false;
-  if (FD.files.some((f) => f.path === path) && path !== docPath()) {
-    const v = await ask(`Replace ${name}?`, `${path} already exists. Saving replaces it.`, [
-      { label: 'Cancel', value: 'cancel', primary: true }, { label: 'Replace', value: 'ok', danger: true }]);
-    if (v !== 'ok') return;
-    replace = true;
+  // (a file already there is asked about once, by saveAsPath: the server looks at the real file, and says what would
+  // be lost, such as a skeleton, and its Replace holds only for that file as the question saw it). About the document
+  // this Save As was started for: saved only while it is still the open one. The dialog stays while it is asked
+  // about: Cancel there goes back to it, to pick another name
+  if (FD.saving) return;
+  const doc = S.saveAsDoc || docId(S.state && S.state.doc) || null;
+  FD.saving = true;
+  let r;
+  try {
+    r = await saveAsPath(path, { replace: false, doc });
+  } finally {
+    FD.saving = false;
   }
+  if (r && !r.ok && r.exists) { FD.note(`${name} was not replaced: pick another name, or save again.`); return; }
   $('#dlg-files').close();
-  saveAsPath(path, { replace });
 }
 
 function setupFileDialog() {
@@ -3892,7 +4345,7 @@ function setTool(t) {
 
 function setViewOption(k, v) {
   S.view[k] = v;
-  S.prefs.set('view', S.view);
+  S.prefs.set('view', { ...S.prefs.get('view', {}), [k]: v });   // (the stored view plus this option, never defaults)
   for (const b of document.querySelectorAll(`[data-opt="${k}"]`)) b.setAttribute('aria-pressed', String(!!v));
   vcall('setOptions', { [k]: v });
 }
@@ -4000,7 +4453,8 @@ function nativeMenu(name, arg) {
     case 'open-agents-scene': openAgentsScene(); break;
     case 'save': save(); break;
     case 'save-as-ask': saveAs(); break;                               // (commits what is typed, then the save panel)
-    case 'save-as': saveAsPath(arg, { replace: true }); break;         // (the save panel asked about replacing)
+    // (the save panel asked about replacing; it answers for the document it was opened for, saveAs: S.saveAsDoc)
+    case 'save-as': saveAsPath(arg, { replace: true, doc: S.saveAsDoc || undefined }); break;
     case 'export': exportTo(arg || 'blender'); break;                  // the whole scene, as the menu says
     case 'reveal': revealDoc(); break;
     case 'undo': undo(); break;
@@ -4206,33 +4660,60 @@ export function boot() {
       openPath: (p) => openPath(String(p || '')),
       menu: (name, arg) => nativeMenu(String(name || ''), arg == null ? arg : String(arg)),
       isDirty: () => isDirty(),
-      /** Before the window closes or the app quits: {dirty, name, kind}, once what is being typed is committed and
-       *  every queued change has run (dirty: a model file with changes not written to it). */
-      quitCheck: async () => {
-        const committing = commitEditing();
-        const doc = () => S.state && S.state.doc;
-        const answer = (extra = {}) => {
-          const d = doc();
-          return { dirty: !!(d && d.kind === 'file' && d.dirty), name: (d && d.name) || '', kind: (d && d.kind) || '', ...extra };
-        };
-        // a question waits on the person ("Replace its own colours?" for a colour just typed): never wait for them
-        // here. The app calls the quit off and brings the window forward; they answer, then quit again.
-        if (asking()) return answer({ asking: true });
-        await committing;
-        await enqueue(async () => {});
-        const later = (ms) => new Promise((r) => setTimeout(r, ms));
-        // the settings changed just before (a panel, a view option): sent now, before the server stops (at most 1 s)
-        await Promise.race([Promise.all([reloadNow().catch(() => {}), S.prefs && S.prefs.send ? S.prefs.send() : null]), later(1500)]);
-        return answer();
-      },
-      /** Save (the page's own Save: it asks when the file changed on disk). true when it is saved (a scene always). */
-      save: async () => {
+      // (one check at a time: a quit started again while one still waits, after Cancel on the app's 'not answering'
+      // sheet, gets that check's answer; once it has answered, the next quit starts a new one)
+      quitCheck: () => S.quitChecking || (S.quitChecking = checkForQuit().finally(() => { S.quitChecking = null; })),
+      /** Save (the page's own Save: it asks when the file changed on disk). true when it is saved (a scene always).
+       *  doc: the document the quit question named (quitCheck's doc): only that one is saved, under the name the
+       *  page's own Save As gave it since if it did (save follows it); when another one is open by then nothing is
+       *  saved, the page says so, and the answer is false. */
+      save: async (doc) => {
         let ok = false;
-        try { ok = !!(await save()); } catch (e) { console.error('save', e); }
+        try { ok = !!(await save(doc ? { doc: String(doc) } : {})); } catch (e) { console.error('save', e); }
         if (S.prefs && S.prefs.send) await Promise.race([S.prefs.send(), new Promise((r) => setTimeout(r, 1000))]);
         return ok;
       },
+      /** A question is on screen or waiting for its turn (Save's, say, while the app waits to quit). */
+      asking: () => S.askCount > 0,
     };
+
+    /** Before the window closes or the app quits: {dirty, name, kind, doc}, once what is being typed is committed and
+     *  every queued change has run, also one made after the quit started (dirty: a model file with changes not
+     *  written to it; doc: the document they describe, its docId, for the Save that answers them). */
+    async function checkForQuit() {
+      let typing = commitEditing();
+      const doc = () => S.state && S.state.doc;
+      const answer = (extra = {}) => {
+        const d = doc();
+        return { dirty: !!(d && d.kind === 'file' && d.dirty), name: (d && d.name) || '', kind: (d && d.kind) || '',
+          doc: docId(d) || null, ...extra };
+      };
+      const later = (ms) => new Promise((r) => setTimeout(r, ms));
+      const dialogOpen = () => !!(document.querySelector('#dlg-confirm') || {}).open;
+      // Pass after pass, until one finds nothing new: the window stays editable while the app waits for this answer
+      // (a Save, Export or Render may still be running), so an edit made after Quit, or a value typed meanwhile,
+      // queues behind what was there and must be in the answer too. Long waits are the app's to bound: its 'not
+      // answering' sheet, which this answer settles when it comes.
+      for (;;) {
+        // a question still to be built (a colour waiting for its turn) has no dialog yet: whether it asks is known
+        // once the changes queued before it have run, so that is waited for (also with a question queued behind it)
+        while (S.askWaiting > 0 && !dialogOpen()) await later(50);
+        // a question waits on the person ("Replace its own colours?" for a colour just typed): never wait for them
+        // here. The app calls the quit off and brings the window forward; they answer, then quit again.
+        if (asking()) return answer({ asking: true });
+        await typing;
+        // (counted, not compared by identity: this wait itself is not a change, so nothing else that waits on the
+        // queue can keep it going)
+        const n = S.queued;
+        await enqueue(async () => {}, { mark: false });
+        typing = commitEditing();                             // (a value typed meanwhile queues at once)
+        if (S.queued === n && !S.pendingEdits.size) break;    // (nothing more was queued while it waited)
+      }
+      if (asking()) return answer({ asking: true });
+      // the settings changed just before (a panel, a view option): sent now, before the server stops (at most 1 s)
+      await Promise.race([Promise.all([reloadNow().catch(() => {}), S.prefs && S.prefs.send ? S.prefs.send() : null]), later(1500)]);
+      return answer();
+    }
   }
 
   readToken();
@@ -4240,13 +4721,30 @@ export function boot() {
   start().catch(startFailed);
 }
 
+/** The view options and panel sizes as the settings hold them (known keys, right types only). */
+function readViewPrefs() {
+  const view = S.prefs.get('view', {});
+  for (const k of Object.keys(S.view)) if (typeof view[k] === typeof S.view[k]) S.view[k] = view[k];   // (known keys only)
+  const sizes = { left: S.prefs.get('left-w', 248), right: S.prefs.get('right-w', 308), bottom: S.prefs.get('bottom-h', 172) };
+  if (S.sizes) Object.assign(S.sizes, sizes);           // (in place: the splitters keep a reference to it)
+  else S.sizes = sizes;
+}
+
+/** Settings that came late (after the page was put together): show them. (The command box reads its lines from the
+ *  settings when it uses them; the panel sections take theirs when they are next built.) */
+function applyPrefs() {
+  readViewPrefs();
+  for (const b of document.querySelectorAll('[data-opt]')) b.setAttribute('aria-pressed', String(!!S.view[b.dataset.opt]));
+  vcall('setOptions', { ...S.view });
+  layout();                                              // (the sizes, and the panels kept hidden)
+  if (S.state) renderTree();                             // (the groups kept folded)
+}
+
 async function start() {
   // the settings first: panel sizes and view options are read while the page is put together
   const server = S.token ? await fetchPrefs() : null;
   S.prefs = makePrefs(server);
-  const view = S.prefs.get('view', {});
-  for (const k of Object.keys(S.view)) if (typeof view[k] === typeof S.view[k]) S.view[k] = view[k];   // (known keys only)
-  S.sizes = { left: S.prefs.get('left-w', 248), right: S.prefs.get('right-w', 308), bottom: S.prefs.get('bottom-h', 172) };
+  readViewPrefs();
   wire();
   if (!S.token) {
     S.tokenBad = true;
@@ -4262,7 +4760,7 @@ async function start() {
     if (!S.state) { if (S.readyResolve) S.readyResolve(false); return; }
     connectEvents();
     // the settings did not come in time at the start (a slow server): ask once more, and keep them there from now on
-    if (!S.prefs.onServer) fetchPrefs(5000).then((p) => { if (p) S.prefs.attach(p); });
+    if (!S.prefs.onServer) fetchPrefs(5000).then((p) => { if (p && S.prefs.attach(p)) applyPrefs(); });
   });
 }
 

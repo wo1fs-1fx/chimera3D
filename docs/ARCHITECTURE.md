@@ -134,7 +134,8 @@ and all-or-nothing.
 **`Arg` fields:** `name`, `type` (obj str text float int vec3 color choice path bool rest), `help`,
 `default` (`REQUIRED` = must be given; `None` = optional without a value), `choices`, `flag`
 (only as `--name v` / `name=v`), `kinds` (obj: allowed object kinds), plus:
-* `show`: the usage label (`[--res WxH]`). Without it a flag with a None/REQUIRED default shows a
+* `show`: the label of the value in usage, never the option itself (`show="WxH"` -> `[--res WxH]`; a whole
+  option there reads twice, and the registry warns). Without it a flag with a None/REQUIRED default shows a
   type hint (N, x,y,z, color, file, name, text, words, a|b|c for <= 8 choices); bool flags show
   `[--name]`, or `[--no-name]` when they are on by default (`mirror ... [--no-merge]`).
 * `synonyms`: `{word: choice}` matched case-insensitively with `-` = `_`, silently (no note). Tool
@@ -232,8 +233,10 @@ like #ff0044, or r,g,b like 255,0,68")`, never an IndexError or a cut colour.
 **Names** (`scene.unique_name(base, taken)`, used by `Scene.add`): the base is cleaned first
 (`scene.clean_name`: letters of any script, digits, `_ . -`; a clean name is kept as it is, so
 `C3D_CAM_hero` stays; other characters become `_`, ends are stripped, at most 48: `../../x` -> `x`,
-`a;b` -> `a_b`); `Scene.rename` and `Scene.load` clean names the same way (a loaded scene's parents and
-active camera follow). A taken base ending in a digit keeps all of it and gets `_2`, `_3` (`gray16` ->
+`a;b` -> `a_b`); `Scene.rename` cleans names the same way. `Scene.load` renames only a stored name that
+commands cannot type, a reserved word (`all`, `everything`, `and`, `with`) or a repeat, through
+`unique_name` (a loaded scene's parents and active camera follow); a typeable name longer than 48
+characters is kept, because `Scene.add` makes those (`<48-character base>2`). A taken base ending in a digit keeps all of it and gets `_2`, `_3` (`gray16` ->
 `gray16_2`, `tiny_4x4` -> `tiny_4x4_2`); any other base gets `2`, `3` (`rock` -> `rock2`). `Scene.get`
 reads `it`/`this`/`that` as the only object of the wanted kinds; a name that names nothing suggests
 near names of the wanted kinds first ("did you mean"), else, when only some objects fit, names them
@@ -257,11 +260,16 @@ unreadable scene file is a C3DError; a failed save puts the undo levels back. `-
 The scene is `--scene PATH`, else `$C3D_SCENE`, else `./scene.c3d` when the current folder has one
 (older setups), else `<data>/scenes/scene.c3d` (`Session.scene_path` is worked out when first
 needed, so `help` runs without a data folder). Undo levels are `.<scene>.undo1-3` beside it; a new
-level is copied under a temp name first, so a stopped copy never becomes one. In `main()`, SIGTERM
+level is copied into a new `.c3d_<random>.tmp` file first (made new, written through its own descriptor),
+so a stopped copy never becomes one and a link put beside the scene is never written through; the level
+copy reads the scene only when it is a regular file (never through a link), the level gets its permissions
+by `scene.copy_mode` (as `Scene.save` and `io._write_files` keep a replaced file's: only a file of this
+user's, its group when the user may give it, never setuid), and `pop_undo` moves only regular files back
+(never a link put at a level's name). Commands still load a scene path that is itself a link through it. In `main()`, SIGTERM
 and SIGHUP unwind like Ctrl-C (exit 143 / 129): finally blocks run, so a save's temp file goes, a
 Blender child is killed and temp folders are removed, and nothing is saved. A save removes
-`.c3d_*.tmp` / `.<scene>.undo1.tmp` files older than 15 minutes left beside the scene by a process
-that was killed outright.
+`.c3d_*.tmp` files (and `.<scene>.undo1.tmp`, which older versions used) older than 15 minutes left
+beside the scene by a process that was killed outright.
 
 **Scene files (`Scene.load`):** nothing is unpacked before the sizes are checked: the parts the
 JSON names (counted once per reference) may unpack to at most max(64 MB, 100 x the file's size)
@@ -312,7 +320,11 @@ load_file(path: str, name: str | None = None, **opts) -> Scene
     # World transforms are baked into geometry on import (objects come in with identity TRS),
     # except cameras and lights, which keep their transforms. A skinned glTF mesh comes in static, in its rest
     # pose: Obj.meta["rig"] = {"bones", "animations"} says what its file had (info and the agent's scene summary
-    # show it, export notes it), since Chimera3D keeps no skeleton or animations.
+    # show it, export notes it), since Chimera3D keeps no skeleton, and no animations but camera moves
+    # (animations: gltf.lost_animations, the ones that move anything else). Obj.rig_counts() reads it: a
+    # hand-edited count that is not a whole number from 0 to 999,999,999 reads as 0 (left out of the wording),
+    # never an error. The Studio asks before it writes over a glTF that has a skeleton (it reads the file's own
+    # skins with gltf.rig_summary, counted as the reader counts them, not meta).
 save_file(scene: Scene, path: str, objects: list[str] | None = None, fmt: str | None = None, **opts) -> dict
     # returns {"path", "format", "bytes" (main file), "files", "info", "total_bytes"}; fmt from the
     # extension when None

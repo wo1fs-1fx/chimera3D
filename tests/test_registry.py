@@ -119,6 +119,24 @@ def test_help_omits_none_defaults_and_keeps_real_ones():
     assert c.usage() == "t <obj> [--scale N] [--seed 0] [--target all] [--mode a]"
 
 
+def test_usage_labels_are_values_not_whole_options():
+    # show labels the value (--res WxH): a whole option there reads twice ('[--onto [--onto obj]]')
+    assert not [(c.name, a.name, a.show) for c in R.COMMANDS.values() for a in c.args
+                if a.show.strip().startswith(("[", "<", "-"))]
+    assert not [(c.name, a.name) for c in R.COMMANDS.values() for a in c.args if "[--" in a.usage()[1:]]
+    assert R.COMMANDS["move"].usage() == "move <obj> [offset] [--to x,y,z] [--onto obj]"
+    assert R.COMMANDS["add"].usage().endswith(" [--color color] [--onto obj]")
+
+
+def test_a_whole_option_as_show_is_warned_about(reg):
+    # (a plugin's mistake shows in its usage twice: the registry says so when it loads)
+    @reg.command("zzshow", "test", "a command with a bad usage label",
+                 args=[Arg("seed", "int", "seed", default=None, flag=True, show="[--seed N]")])
+    def _zz(scene, seed=None):
+        return None
+    assert any("zzshow seed: show='[--seed N]' is a whole option" in w for w in reg.REGISTRY_WARNINGS)
+
+
 def test_real_usage_lines():
     assert R.COMMANDS["settings"].usage() == "settings [--fps N] [--start N] [--end N] [--res WxH]"
     assert "[--scale N]" in R.COMMANDS["noise"].usage()

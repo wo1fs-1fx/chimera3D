@@ -2684,9 +2684,10 @@ export class Viewer {
   _splatCap(e) { return Math.max(MIN_SPLAT_ORDERS, Math.floor(SPLAT_SORT_BUDGET / (e.n + 65536))); }
 
   // the view directions an entry's visible copies need orders for, each once, into this.splatDirs (grown to fit),
-  // the count returned. Past the entry's cap, the copies biggest on the screen get theirs (the others draw with the
-  // closest order: small, off to the side or behind the camera). _maybeSortSplats and _sortSplats ask the same
-  // thing at rest, so once each of these directions has its order the view rests.
+  // the count returned. Past the entry's cap, the copies covering most of the screen get theirs (_splatScreenSize;
+  // a copy the camera stands in first): the others draw with the closest order (small, off screen or behind the
+  // camera). _maybeSortSplats and _sortSplats ask the same thing at rest, so once each of these directions has its
+  // order the view rests.
   _splatDirs(e) {
     const d = this.splatDirA;
     let k = 0;
@@ -2723,17 +2724,32 @@ export class Viewer {
     return k;
   }
 
-  // how big a copy looks: its bounds' radius over its distance in front of the camera (behind it: -1)
+  // how much of the view a copy covers (which copies get their own order past the cap): the area of its world box's
+  // corners on the screen, clipped to the view (0..4); 4 when the box reaches the near plane (the camera stands in it
+  // or right at it); -1 when it is wholly off screen or behind the camera. The same for ortho and perspective views.
   _splatScreenSize(rec) {
-    const b = rec.bounds;
-    if (!b) return 0;
-    const cx = (b[0][0] + b[1][0]) / 2, cy = (b[0][1] + b[1][1]) / 2, cz = (b[0][2] + b[1][2]) / 2;
-    const r = Math.hypot(b[1][0] - b[0][0], b[1][1] - b[0][1], b[1][2] - b[0][2]) / 2;
-    if (this.cam && this.cam.ortho) return r;
-    const v = this.view;
-    if (!v) return r;
-    const z = -(v[2] * cx + v[6] * cy + v[10] * cz + v[14]);
-    return z > 1e-6 ? r / z : -1;
+    const b = rec.bounds, m = this.viewProj;
+    if (!b || !m) return 0;
+    const dl = rec.delta;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity, reaches = false;
+    let l = 0, r = 0, dn = 0, up = 0, nr = 0, fr = 0;              // corners past each clip plane
+    for (let k = 0; k < 8; k++) {
+      let p = [k & 1 ? b[1][0] : b[0][0], k & 2 ? b[1][1] : b[0][1], k & 4 ? b[1][2] : b[0][2]];
+      if (dl) p = xformPoint(dl, p);
+      const x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+      const z = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14], w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+      if (x < -w) l++;
+      if (x > w) r++;
+      if (y < -w) dn++;
+      if (y > w) up++;
+      if (z > w) fr++;
+      if (z < -w || !(w > 1e-9)) { nr++; reaches = true; continue; }     // (nearer than the near plane, or behind the eye)
+      x0 = Math.min(x0, x / w); x1 = Math.max(x1, x / w); y0 = Math.min(y0, y / w); y1 = Math.max(y1, y / w);
+    }
+    if (l === 8 || r === 8 || dn === 8 || up === 8 || nr === 8 || fr === 8) return -1;
+    if (reaches) return 4;
+    const sw = Math.min(x1, 1) - Math.max(x0, -1), sh = Math.min(y1, 1) - Math.max(y0, -1);
+    return sw > 0 && sh > 0 ? sw * sh : -1;
   }
 
   _drawSplats() {
@@ -3121,6 +3137,22 @@ export class Viewer {
 
   _canScale(rec) { return GEO_KINDS.has(rec.kind) || rec.kind === 'empty'; }
 
+  // the object a transform of the active one turns about and moves (it only follows a selected ancestor: see
+  // _startSession): its topmost visible selected ancestor (for a resize, one that can resize), else itself
+  _pivotRec(op, rec) {
+    const sel = this.selSet || new Set(this.selection);
+    let top = rec;
+    const seen = new Set([rec.name]);
+    for (let p = rec.parent; p && !seen.has(p);) {
+      seen.add(p);
+      const r = this.byName.get(p);
+      if (!r) break;
+      if (sel.has(p) && r.visible && (op !== 'scale' || this._canScale(r))) top = r;
+      p = r.parent;
+    }
+    return top;
+  }
+
   // screen layout of the gizmo (CSS px) for drawing and hit tests
   _gizmoLayout() {
     const s = this.session;
@@ -3128,7 +3160,8 @@ export class Viewer {
     if (op === 'select' || !this.cssW) return null;
     const rec = s ? this.byName.get(s.name) : this._activeRec();
     if (!rec || (op === 'scale' && !this._canScale(rec))) return null;
-    const C = s ? (s.op === 'move' ? v3.add(s.pivot, s.moveDelta || [0, 0, 0]) : s.pivot) : this._pivot(rec);
+    // (idle: where a session will turn about, the selected parent the active object follows, so it never jumps)
+    const C = s ? (s.op === 'move' ? v3.add(s.pivot, s.moveDelta || [0, 0, 0]) : s.pivot) : this._pivot(this._pivotRec(op, rec));
     const c = this._project(C);
     if (!(c[2] > 0)) return null;
     const L = GIZMO_PX * this._worldPerPx(C);
@@ -3373,7 +3406,9 @@ export class Viewer {
     };
     const top = s.members.filter((m) => !under(m.name));
     if (top.some((m) => m.base.has(rec.name))) s.members = top;            // (a parent loop: all of them stay)
-    const own = s.members.find((m) => m.base.has(rec.name));
+    // the same object the idle gizmo is drawn on (_pivotRec), so grabbing a handle never moves it
+    const pr = this._pivotRec(op, rec);
+    const own = s.members.find((m) => m.name === pr.name && m.base.has(rec.name)) || s.members.find((m) => m.base.has(rec.name));
     if (!own) return false;
     s.base = own.base;
     if (own.name !== rec.name) s.pivot = own.pivot.slice();                // (it turns about the parent it follows)

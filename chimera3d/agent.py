@@ -762,13 +762,12 @@ def request_notes(request: str, session=None) -> List[str]:
             any(o.kind == "mesh" for o in objs):
         out.append("Floating bits on a mesh: clean <obj> --bits removes the loose pieces much smaller than the "
                    "main one, in one step.")
-    rigged = [o for o in objs if isinstance(o.meta, dict) and isinstance(o.meta.get("rig"), dict)]
+    rigged = [o for o in objs if o.rig_counts() is not None]
     if rigged and _RIG_RE.search(req):
         o = rigged[0]
-        an = int(o.meta["rig"].get("animations") or 0)
-        nb = int(o.meta["rig"].get("bones") or 0)
-        gone = f"its skeleton ({nb} bone{'s' if nb != 1 else ''})" + (f" and {an} animation{'s' if an != 1 else ''}"
-                                                                        if an else "")
+        nb, an = o.rig_counts()
+        gone = ((f"its skeleton ({nb} bone{'s' if nb != 1 else ''})" if nb else "its skeleton")
+                + (f" and {an} animation{'s' if an != 1 else ''}" if an else ""))
         out.append(f"{o.name} came from a rigged file, and Chimera3D keeps meshes only: {gone} "
                    f"{'were' if an else 'was'} not kept when "
                    f"it was imported, so it is already a static mesh and there is nothing to remove. If the request "

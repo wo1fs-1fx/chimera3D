@@ -280,7 +280,7 @@ RADIUS_SHAPES = ("sphere", "ico", "cylinder", "cone", "capsule", "disc")
                Arg("at", "vec3", "where the bottom centre goes", default=(0.0, 0.0, 0.0), flag=True),
                Arg("color", "color", "colour like red or ff0044 (hex)", default=None, flag=True),
                Arg("onto", "str", "stand it on top of this object, centred on it", default=None, flag=True,
-                   show="[--onto obj]")],
+                   show="obj")],
          example="add sphere ball 0.5 --at 1,0,0 --color red", aliases=["create", "spawn", "primitive"])
 def add_cmd(scene: Scene, shape, name=None, size=SIZE, radius="auto", height="auto", segments="auto",
             thickness="auto", at=(0.0, 0.0, 0.0), color=None, onto=None):

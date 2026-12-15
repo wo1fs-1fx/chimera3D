@@ -776,7 +776,7 @@ def parse_offset(text: str, name: str = "rock") -> np.ndarray:
                Arg("offset", "text", "metres x,y,z (z is up), or a direction: up 0.5, left 2", default=None),
                Arg("to", "vec3", "put the center at this point instead", default=None, flag=True),
                Arg("onto", "str", "stand it on top of this object, centred on it", default=None, flag=True,
-                   show="[--onto obj]")],
+                   show="obj")],
          example="move rock 0,0,1", aliases=["translate"])
 @mu.quiet
 def move_cmd(scene: Scene, obj, offset=None, to=None, onto=None):

@@ -19,9 +19,10 @@ to type instead.
 
 Arg options beyond name/type/help/default/choices/flag/kinds:
 
-* ``show``: the usage label (``--res WxH``). Without it a flag whose default is None or
-  REQUIRED shows a type hint (N, x,y,z, color, file, name, text, a|b|c) and any other flag
-  shows its default value.
+* ``show``: the label of the value in usage, never the option itself (``show="WxH"`` -> ``[--res WxH]``; a
+  whole option there reads twice, and command() warns). Without it a flag whose default is None or
+  REQUIRED shows a type hint (N, x,y,z, color, file, name, text, a|b|c), a bool flag shows
+  ``[--name]`` (``[--no-name]`` when it is on by default), and any other flag shows its default value.
 * ``synonyms``: {word: choice} for a choice arg (``{"middle": "center"}``); tool schemas list
   only the real choices.
 * ``single``: vec3 given one number: "repeat" (2 -> 2,2,2, the default), "x" (2 -> 2,0,0, with a note:
@@ -236,6 +237,9 @@ def command(name: str, group: str, summary: str, args: Optional[List[Arg]] = Non
                 REGISTRY_WARNINGS.append(f"{name} {a.name}: a 'rest' arg must be the last positional (not a flag)")
             if a.single not in ("repeat", "x", "error"):
                 REGISTRY_WARNINGS.append(f"{name} {a.name}: single='{a.single}' is not repeat, x or error")
+            if a.show.strip().startswith(("[", "<", "-")):
+                REGISTRY_WARNINGS.append(f"{name} {a.name}: show='{a.show}' is a whole option, which usage shows "
+                                         f"twice: give only the value's label (show='WxH' -> [--res WxH])")
         COMMANDS[name] = cmd
         kept = []
         for al in cmd.aliases:

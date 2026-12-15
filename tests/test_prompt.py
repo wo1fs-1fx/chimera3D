@@ -188,6 +188,19 @@ def test_studio_app(tmp_path, capsys):
     M = _mac_app()
     apps = tmp_path / "Apps"
     apps.mkdir()
+    try:
+        _check_studio_app(M, apps)
+    finally:                                   # (macOS must never send chimera3d:// links or files to a test copy)
+        for name in ("Chimera3D Studio.app", "Chimera3D.app"):
+            subprocess.run([LSREGISTER, "-u", str(apps / name)], capture_output=True)
+    capsys.readouterr()
+
+
+LSREGISTER = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/"
+              "lsregister")
+
+
+def _check_studio_app(M, apps):
     app = M.install(str(apps), which="studio")
     assert app == str(apps / "Chimera3D Studio.app")
     with open(os.path.join(app, "Contents", "Info.plist"), "rb") as fh:
@@ -213,7 +226,6 @@ def test_studio_app(tmp_path, capsys):
     prompt = M.install(str(apps), which="prompt")
     assert M.install(str(apps), which="studio") == app and os.path.isdir(prompt)
     assert M.bundle_id(prompt) == M.BUNDLE_ID and M.bundle_id(app) == M.STUDIO_ID
-    capsys.readouterr()
 
 
 def test_dry_run_names_both_apps(capsys):

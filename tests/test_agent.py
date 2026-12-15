@@ -1038,6 +1038,10 @@ def test_request_notes_for_where_models_went_wrong(tmp_path):
     sc.objects["rock"].meta["rig"] = {"bones": 65, "animations": 20}
     n = ag.request_notes("Make it lighter, keeping its skeleton and all its animations.", ses)
     assert any("rock came from a rigged file" in x and "65 bones) and 20 animations were not kept" in x for x in n)
+    sc.objects["rock"].meta["rig"] = {"bones": "many", "animations": [20]}       # (a hand-edited scene: no error)
+    n = ag.request_notes("Keep its skeleton.", ses)
+    assert any("rock came from a rigged file" in x and "only: its skeleton was not kept" in x for x in n), n
+    sc.objects["rock"].meta["rig"] = {"bones": 65, "animations": 20}
     p = ag.system_prompt(ses, "Make it lighter, keeping its skeleton and all its animations.")
     head = "For this request these commands may help:"
     hints = p.split(head, 1)[1].split("\n\n", 1)[0] if head in p else ""

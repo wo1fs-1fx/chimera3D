@@ -149,6 +149,91 @@ def load_doc(data: bytes, path: str) -> Tuple[dict, Optional[bytes]]:
     return doc, None
 
 
+def _index(v: Any) -> Optional[int]:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def _imported_nodes(doc: dict) -> List[int]:
+    """The nodes the reader builds (world_matrices): those reachable from the scene it reads, in its order."""
+    nodes = doc.get("nodes") if isinstance(doc.get("nodes"), list) else []
+    scenes = doc.get("scenes") if isinstance(doc.get("scenes"), list) else []
+    si = _index(doc.get("scene", 0))
+    if scenes and si is not None and 0 <= si < len(scenes) and isinstance(scenes[si], dict):
+        roots = scenes[si].get("nodes") or []
+    else:
+        kids = {c for n in nodes if isinstance(n, dict) and isinstance(n.get("children"), list)
+                for c in n["children"] if _index(c) is not None}
+        roots = [i for i in range(len(nodes)) if i not in kids]
+    order: List[int] = []
+    done = set()
+    stack = [r for r in reversed(roots) if _index(r) is not None] if isinstance(roots, list) else []
+    while stack:
+        ni = stack.pop()
+        if ni in done or not (0 <= ni < len(nodes)) or not isinstance(nodes[ni], dict):
+            continue
+        done.add(ni)
+        order.append(ni)
+        kids = nodes[ni].get("children")
+        if isinstance(kids, list):
+            stack.extend(c for c in reversed(kids) if _index(c) is not None)
+    return order
+
+
+def lost_animations(doc: Any) -> int:
+    """How many of a glTF's animations Chimera3D does not keep. It keeps camera moves as camera_anims reads them:
+    for each imported camera, the first track of its translation, rotation and yfov; so an animation counts when one
+    of its channels is anything else (a skeleton's joints, an object, morph weights, a later take of a camera)."""
+    anims = doc.get("animations") if isinstance(doc, dict) else None
+    if not isinstance(anims, list):
+        return 0
+    nodes = doc.get("nodes") if isinstance(doc.get("nodes"), list) else []
+    n_cams = len(doc["cameras"]) if isinstance(doc.get("cameras"), list) else 0
+    cams = [ni for ni in _imported_nodes(doc)
+            if _index(nodes[ni].get("camera")) is not None and 0 <= nodes[ni]["camera"] < n_cams]
+    cam_index = {nodes[ni]["camera"]: ni for ni in cams}
+    kept = set()                                    # (animation, channel) pairs the reader keeps
+    for ni in cams:
+        got = set()
+        for ai, an in enumerate(anims):
+            chans = an.get("channels") if isinstance(an, dict) else None
+            for ci, ch in enumerate(chans if isinstance(chans, list) else []):
+                tg = ch.get("target") if isinstance(ch, dict) else None
+                if not isinstance(tg, dict):
+                    continue
+                ext = tg.get("extensions")
+                ptr = ext.get("KHR_animation_pointer") if isinstance(ext, dict) else None
+                p = str(ptr.get("pointer", "")) if isinstance(ptr, dict) else ""
+                parts = p.split("/")
+                is_fov = (tg.get("path") == "pointer" and p.endswith("/perspective/yfov") and len(parts) >= 3
+                          and parts[2].isdigit() and cam_index.get(int(parts[2])) == ni)
+                if _index(tg.get("node")) != ni and not is_fov:
+                    continue
+                key = "yfov" if is_fov else tg.get("path")
+                if key not in ("translation", "rotation", "scale", "yfov") or key in got:
+                    continue
+                got.add(key)
+                if key != "scale":                  # (read, but a camera move has no scale)
+                    kept.add((ai, ci))
+    return sum(1 for ai, an in enumerate(anims) if isinstance(an, dict) and isinstance(an.get("channels"), list)
+               and any((ai, ci) not in kept for ci in range(len(an["channels"]))))
+
+
+def rig_summary(doc: Any) -> Optional[Dict[str, int]]:
+    """A glTF's skeleton as the reader reports it, or None when the file has no skins: {'bones': the biggest skin
+    an imported mesh uses (the import note's number), else the biggest skin in the file; 'animations':
+    lost_animations}. What writing over the file loses, since Chimera3D keeps meshes only (any skin in it is lost,
+    so a file whose skins no imported mesh uses still has one)."""
+    skins = doc.get("skins") if isinstance(doc, dict) else None
+    if not isinstance(skins, list) or not skins:
+        return None
+    nodes = doc.get("nodes") if isinstance(doc.get("nodes"), list) else []
+    used = {_index(nodes[ni].get("skin")) for ni in _imported_nodes(doc) if "mesh" in nodes[ni]} - {None}
+    picked = [s for i, s in enumerate(skins) if i in used] or skins
+    bones = max((len(s["joints"]) for s in picked if isinstance(s, dict) and isinstance(s.get("joints"), list)),
+                default=0)
+    return {"bones": bones, "animations": lost_animations(doc)}
+
+
 def compression_used(doc: dict) -> Optional[str]:
     req = set(doc.get("extensionsRequired") or [])
     used = set(doc.get("extensionsUsed") or [])
@@ -1007,8 +1092,7 @@ class _Reader:
                     if skin is not None:
                         # what this file had that Chimera3D does not keep (shown by info and the agent's scene
                         # summary, so a model knows the skeleton is gone rather than looking for it)
-                        o.meta["rig"] = {"bones": int(len(skin)),
-                                         "animations": len(self.doc.get("animations") or [])}
+                        o.meta["rig"] = {"bones": int(len(skin)), "animations": lost_animations(self.doc)}
                     self.sc.add(o)
                 if "EXT_mesh_gpu_instancing" in (node.get("extensions") or {}):
                     self.note("GPU instances (EXT_mesh_gpu_instancing) imported once")
@@ -1032,7 +1116,7 @@ class _Reader:
         if skinned_nodes:
             bones = max((int(o.meta["rig"]["bones"]) for o in self.sc.objects.values()
                          if isinstance(o.meta, dict) and "rig" in o.meta), default=0)
-            n_an = len(self.doc.get("animations") or [])
+            n_an = lost_animations(self.doc)                 # (camera moves are kept: not among what is lost)
             self.note(f"a rigged file: its skeleton ({bones} bone{'s' if bones != 1 else ''})"
                       + (f" and {n_an} animation{'s' if n_an != 1 else ''}" if n_an else "")
                       + f" {'are' if n_an else 'is'} not kept (Chimera3D keeps the mesh, in its rest pose)")
