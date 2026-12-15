@@ -13,7 +13,7 @@ this file cites theirs.
 
 How facts were checked (tags used below):
 - **[verified-local]** run on this Mac (Apple M4 Pro 10P+4E, 24 GB, macOS 26.5, Blender 5.2.2 LTS, the
-  project venv `/Users/fxfx/Desktop/Chimera3D/.venv` = Python 3.12.13, onnxruntime 1.32.0, numpy 2.5.5,
+  project venv `~/Desktop/Chimera3D/.venv` = Python 3.12.13, onnxruntime 1.32.0, numpy 2.5.5,
   Pillow 13.0.0). No model weights were downloaded (downloads need the user's OK); model I/O contracts were
   read from the ONNX graph headers by in-memory HTTP range reads.
 - **[verified-src]** read in the upstream source / model card / HF API (URL + line numbers given).
@@ -72,7 +72,7 @@ How facts were checked (tags used below):
 |---|---|
 | CPU / RAM | Apple M4 Pro (`hw.perflevel0.physicalcpu` 10, `perflevel1` 4), 25,769,803,776 B |
 | OS | macOS-26.5-arm64 |
-| Project venv | `/Users/fxfx/Desktop/Chimera3D/.venv`: Python 3.12.13 (Homebrew), onnxruntime 1.32.0 (85 MB on disk), numpy 2.5.5 (34 MB), Pillow 13.0.0 (13 MB), fonttools 4.69.1 (23 MB), protobuf 7.36.2, flatbuffers 25.12.19 |
+| Project venv | `~/Desktop/Chimera3D/.venv`: Python 3.12.13 (Homebrew), onnxruntime 1.32.0 (85 MB on disk), numpy 2.5.5 (34 MB), Pillow 13.0.0 (13 MB), fonttools 4.69.1 (23 MB), protobuf 7.36.2, flatbuffers 25.12.19 |
 | ORT providers (macOS wheel) | `['CoreMLExecutionProvider', 'AzureExecutionProvider', 'CPUExecutionProvider']`, `ort.get_device() == 'CPU'` |
 | Blender | `/Applications/Blender.app`, **5.2.2 LTS** (hash d13f752e3b9c, built 2026-09-15), bundled **Python 3.13.13**, numpy **2.3.4**, **zstandard 0.25.0**, requests 2.32.3, OpenImageIO, PyOpenColorIO, MaterialX, Cython; **no** Pillow, scipy, cv2, torch, onnxruntime |
 | Native splats in 5.2.2 | none: no "splat"/"gaussian" strings in the binary or `5.2/scripts`; no `GeometryNodeSetPointCloudType` / `GeometryNodeImportSPZ` node types (those are 5.3) |

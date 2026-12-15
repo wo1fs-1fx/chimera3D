@@ -74,7 +74,7 @@ marked *(verified)*: then it was also run on this Mac with the installed Chimera
 | Heads installed here today | `hunyuan3d-glb-mac`, `hunyuan3d-mac`, `mixxer-visualizer` (an older user-made Mixxer Head), `perspective-shadow`, `sf3d-mac`, `zimage-mac` |
 | Blender | `/Applications/Blender.app` 5.2.2; bundled Python 3.13 with numpy 2.3.4 (`Contents/Resources/5.2/python/bin/python3.13`), no Pillow |
 | Python Chimera uses for Heads here | `/usr/bin/python3` 3.9.6 (no `/opt/homebrew/bin/python3`; Xcode present). numpy/Pillow live in the user site (`~/Library/Python/3.9/...`), which `-E -s` hides *(verified: `python3 -s -E -c "import numpy"` fails)* |
-| Chimera3D project venv | `/Users/fxfx/Desktop/Chimera3D/.venv` (Homebrew Python 3.12.13; numpy 2.5.5, Pillow 13.0.0, onnxruntime 1.32.0; 188 MB, 5,043 files) |
+| Chimera3D project venv | `~/Desktop/Chimera3D/.venv` (Homebrew Python 3.12.13; numpy 2.5.5, Pillow 13.0.0, onnxruntime 1.32.0; 188 MB, 5,043 files) |
 
 Files read: `heads/README.md`, `heads/MAKE-A-HEAD.md`, `heads/TEMPLATE/*`, `heads/room-3d/*`,
 `heads/hunyuan3d-mesh/*`, `heads/hunyuan3d-mac/*`, `heads/comfyui-image/*`, `heads/rig-transfer/*`,
