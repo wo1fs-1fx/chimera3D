@@ -331,6 +331,10 @@ class _Runner:
             if old != new and os.path.dirname(os.path.abspath(f)) == self.out and (
                     name.startswith(old + "__") or os.path.splitext(name)[0] == old):
                 to = os.path.join(self.out, new + name[len(old):])
+                from ..io import WRITE_CHECK   # noqa: PLC0415
+                check = WRITE_CHECK.get()
+                if check is not None:
+                    check(to)                  # (a write over that file, as any export's: the Studio may ask first)
                 try:
                     os.replace(f, to)
                     f = to

@@ -2332,6 +2332,54 @@ def test_a_rigged_file_says_what_was_not_kept(tmp_path):
     assert "(static: its skeleton of 3 bones was not kept on import)" in one.describe_object(only(one, "mesh"))
 
 
+def test_hand_edited_rig_counts_never_stop_info(c3d):
+    # a scene edited by hand can hold anything in meta['rig']: info still says the skeleton was not kept (without a
+    # number), never an internal error
+    assert c3d("add cube")[0]
+    for bad in ("many", [3], float("inf"), float("nan"), -2, True, 2.5, 10 ** 30, None, {"x": 1}):
+        sc = c3d.load()
+        sc.objects["cube"].meta["rig"] = {"bones": bad, "animations": bad}
+        sc.save(c3d.scene_path)
+        ok, res = c3d("info cube")
+        assert ok and "(static: its skeleton was not kept on import)" in res[-1]["message"], (bad, res[-1])
+    o = c3d.load().objects["cube"]
+    o.meta["rig"] = {"bones": 4.0, "animations": 1}
+    assert o.rig_counts() == (4, 1)
+    o.meta["rig"] = "a rig"
+    assert o.rig_counts() is None
+
+
+def test_what_a_rigged_file_loses_is_counted_as_the_reader_keeps_it():
+    # bones: the skin a mesh uses (a leftover bigger skin is not it); animations: the ones Chimera3D does not keep
+    # (it keeps camera moves), as the import note, info and the Studio's question all say
+    from chimera3d.io.gltf import lost_animations, rig_summary
+    yfov = {"path": "pointer", "extensions": {"KHR_animation_pointer": {"pointer": "/cameras/0/perspective/yfov"}}}
+    doc = {"nodes": [{"name": "hips"}, {"name": "body", "mesh": 0, "skin": 0}, {"name": "cam", "camera": 0}],
+           "cameras": [{"type": "perspective"}], "skins": [{"joints": [0, 1, 2]}, {"joints": list(range(30))}],
+           "animations": [{"channels": [{"target": {"node": 0, "path": "rotation"}}]},       # a joint: lost
+                          {"channels": [{"target": {"node": 2, "path": "translation"}}]},    # a camera move: kept
+                          {"channels": [{"target": yfov}]},                                 # a camera's lens: kept
+                          {"channels": [{"target": {"node": 1, "path": "weights"}}]}]}       # morph weights: lost
+    assert lost_animations(doc) == 2 and rig_summary(doc) == {"bones": 3, "animations": 2}
+    del doc["nodes"][1]["skin"]
+    assert rig_summary(doc)["bones"] == 30                                   # (no mesh uses one: any skin)
+    assert rig_summary({"skins": []}) is None and rig_summary([]) is None and lost_animations({"animations": 1}) == 0
+    odd = {"skins": [{"joints": "x"}, 5], "nodes": [{"mesh": 0, "skin": [1]}, 7],
+           "animations": [{"channels": [5, {"target": {"node": [1]}}]}, {"channels": "x"}, 3]}
+    assert rig_summary(odd) == {"bones": 0, "animations": 1}
+    # only what the reader imports (the scene it reads) is counted, and only a camera's first take is kept
+    two = {"scene": 0, "scenes": [{"nodes": [0, 1]}, {"nodes": [2, 3]}], "cameras": [{"type": "perspective"}],
+           "nodes": [{"name": "hips"}, {"name": "body", "mesh": 0, "skin": 0}, {"name": "big", "mesh": 0, "skin": 1},
+                     {"name": "cam", "camera": 0}],
+           "skins": [{"joints": [0, 1, 2]}, {"joints": list(range(40))}],
+           "animations": [{"channels": [{"target": {"node": 3, "path": "translation"}}]}]}   # (a camera not imported)
+    assert rig_summary(two) == {"bones": 3, "animations": 1}
+    takes = {"nodes": [{"name": "cam", "camera": 0}], "cameras": [{"type": "perspective"}], "skins": [{"joints": [0]}],
+             "animations": [{"channels": [{"target": {"node": 0, "path": "translation"}}]},
+                            {"channels": [{"target": {"node": 0, "path": "translation"}}]}]}
+    assert lost_animations(takes) == 1
+
+
 def test_export_says_a_rigged_mesh_is_static(tmp_path, c3d):
     path = _skinned_glb(tmp_path)
     ok, res = c3d(f"import {path} body")

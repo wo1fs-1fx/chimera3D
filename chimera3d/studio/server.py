@@ -409,7 +409,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(lines, list) or not all(isinstance(x, str) for x in lines) or len(lines) > 200:
                     return self._error(HTTPStatus.BAD_REQUEST, "give lines: a list of command lines")
                 res = doc.run(lines, by=str(body.get("by") or "studio")[:20], force_source=body.get("force") is True,
-                              expect_doc=_opt_str(body.get("doc")), seen=_opt_str(body.get("seen")))
+                              expect_doc=_opt_str(body.get("doc")), seen=_opt_str(body.get("seen")),
+                              answers=_opt_answers(body.get("answers")))
                 self.studio.produced.update(res.get("files") or [])
                 return self._reply(res)
             if path == "/api/undo":
@@ -433,7 +434,7 @@ class Handler(BaseHTTPRequestHandler):
                                             seen=_opt_str(body.get("seen"))))
             if path == "/api/save-as":
                 return self._reply(doc.save_as(str(body.get("path") or ""), replace=body.get("replace") is True,
-                                               expect_doc=_opt_str(body.get("doc"))))
+                                               expect_doc=_opt_str(body.get("doc")), seen=_opt_str(body.get("seen"))))
             if path == "/api/prefs":
                 prefs = body.get("prefs")
                 if not isinstance(prefs, dict):
@@ -616,7 +617,8 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("format"):
             parts += ["--format", D.quote(str(body["format"]))]
         res = self.studio.doc.run([" ".join(parts)], force_source=body.get("force") is True,
-                                  expect_doc=_opt_str(body.get("doc")), seen=_opt_str(body.get("seen")))
+                                  expect_doc=_opt_str(body.get("doc")), seen=_opt_str(body.get("seen")),
+                                  answers=_opt_answers(body.get("answers")))
         self.studio.produced.update(res.get("files") or [])
         self._reply(res)
 
@@ -671,6 +673,14 @@ def _header_value(v: Any) -> str:
 def _opt_str(v: Any) -> Optional[str]:
     """A request's optional text field (anything else counts as not given)."""
     return v if isinstance(v, str) else None
+
+
+def _opt_answers(v: Any) -> Optional[Dict[str, str]]:
+    """A forced request's answers, {path: seen} (at most 64; anything else counts as not given)."""
+    if not isinstance(v, dict) or len(v) > 64:
+        return None
+    out = {k: s for k, s in v.items() if isinstance(k, str) and isinstance(s, str) and len(k) <= 4096 and len(s) <= 100}
+    return out or None
 
 
 def _opt_int(v: Any) -> Optional[int]:

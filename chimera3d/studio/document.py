@@ -6,8 +6,9 @@ Two kinds:
 * a model file (.glb .gltf .obj .ply .stl .spz .splat): opened into a working scene of this open's own
   (<data>/scenes/studio/.run<pid>-<id>/<name>-<hash>.c3d: the file name stays the model's, so default export and
   render names stay the same); Save writes it back to the file, so until then it is "unsaved". Save never replaces a
-  file that changed on disk since it was opened or saved without being told to, and a format that cannot hold
-  everything (a light in an .obj) leaves the document unsaved and says what it left out.
+  file that changed on disk since it was opened or saved without being told to, nor a glTF with a skeleton (Chimera3D
+  keeps meshes only, so the skeleton and its animations would be lost), and a format that cannot hold everything (a
+  light in an .obj) leaves the document unsaved and says what it left out.
 
 Edits run as Chimera3D command lines (chimera3d.cli.run_lines). Undo and redo keep whole copies of the scene file in
 <data>/scratch/studio/<run>/ (the data folder: the SSD on the main Mac), up to UNDO_STEPS, and changes made outside
@@ -25,6 +26,7 @@ import re
 import shlex
 import shutil
 import stat
+import struct
 import tempfile
 import threading
 import time
@@ -35,6 +37,7 @@ import numpy as np
 
 from .. import config
 from .. import io as c3dio
+from ..io.gltf import rig_summary
 from ..scene import C3DError, Scene, keep_mode
 from . import chimera
 
@@ -46,6 +49,7 @@ EXPORT_KINDS = ("mesh", "points", "splats", "camera", "light")      # what expor
 FORMAT_KINDS = {"glb": EXPORT_KINDS, "gltf": EXPORT_KINDS,              # what each written format can hold
                 "obj": ("mesh", "points", "splats"), "ply": ("mesh", "points", "splats"), "stl": ("mesh",),
                 "spz": ("points", "splats"), "splat": ("points", "splats")}
+GLTF_EXTS = (".glb", ".gltf")              # the formats that can hold a skeleton (which Chimera3D never writes back)
 HISTORY_KEEP = 2000
 LINKED = ("the scene file was replaced by a link (from outside the Studio), which the Studio neither reads nor writes "
           "through: Undo puts the scene back as the Studio last saw it")
@@ -85,6 +89,74 @@ def _seen_of(st: Optional[Tuple[int, int, int]]) -> str:
     return "none" if st is None else "-".join(str(x) for x in st)
 
 
+def _rig_at(path: Optional[str]) -> Tuple[Optional[Dict[str, int]], Optional[Tuple[int, int, int]]]:
+    """The skeleton a glTF file on disk holds, which Chimera3D cannot write back (it keeps meshes only: export writes
+    the plain mesh), and the file's stamp as it was read: ({'bones', 'animations'} or None, stamp). None for no
+    skin, another format, no such file, a link (never read through) or a file that does not read as glTF. Only the
+    JSON is read (a .glb's binary chunk is skipped), and it is parsed only when it can name skins."""
+    if not path or os.path.splitext(path)[1].lower() not in GLTF_EXTS:
+        return None, _stamp(path) if path else None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None, _stamp(path)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):         # (a folder, a pipe: never read)
+            return None, (st.st_mtime_ns, st.st_size, st.st_ino)
+        fh = os.fdopen(fd, "rb")
+        fd = -1                                  # (the file object closes it now)
+    except OSError:
+        return None, _stamp(path)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+    with fh:
+        try:
+            return _skeleton(_gltf_json(fh)), stamp
+        except (OSError, ValueError, RecursionError, struct.error):
+            return None, stamp
+
+
+def _gltf_json(fh) -> Optional[str]:
+    """A glTF file's JSON (a .glb's first JSON chunk, as the reader takes it; a .gltf whole), or None when it cannot
+    name skins: the key written plainly, or with an escape in it (base64 data never holds a quote or a backslash)."""
+    head = fh.read(12)
+    if head[:4] == b"glTF":
+        while True:
+            ch = fh.read(8)
+            if len(ch) < 8:
+                return None
+            clen, ctype = struct.unpack("<II", ch)
+            if ctype == 0x4E4F534A:              # JSON
+                data = fh.read(clen)
+                break
+            fh.seek(clen, os.SEEK_CUR)
+    else:
+        data = head + fh.read()
+    if b'"skins"' not in data and b"\\u" not in data:
+        return None
+    return data.decode("utf-8-sig").rstrip(" \x00\t\r\n")
+
+
+def _skeleton(text: Optional[str]) -> Optional[Dict[str, int]]:
+    """glTF JSON's skeleton as the reader counts it (gltf.rig_summary), or None without skins."""
+    return None if text is None else rig_summary(json.loads(text))
+
+
+def _rig_words(rig: Dict[str, int]) -> str:
+    nb, na = rig.get("bones") or 0, rig.get("animations") or 0
+    words = f"a skeleton ({nb} bone{'s' if nb != 1 else ''})" if nb else "a skeleton"
+    return words + (f" and {na} animation{'s' if na != 1 else ''}" if na else "")
+
+
+def _rig_loss(rig: Dict[str, int], subject: str, keep: str) -> str:
+    """What writing over a rigged file loses, as every question about it says (keep: how to keep the file)."""
+    return (f"{subject} has {_rig_words(rig)}, which Chimera3D cannot keep: written over, the file keeps only the "
+            f"plain mesh and {'they are' if rig.get('animations') else 'it is'} lost ({keep})")
+
+
 def _same(a: Optional[str], b: Optional[str]) -> bool:
     """One file (or one place) on disk: by the file system when both exist (letter case, links), else by path."""
     if not a or not b:
@@ -97,12 +169,17 @@ def _same(a: Optional[str], b: Optional[str]) -> bool:
     return os.path.realpath(a) == os.path.realpath(b)
 
 
-def _copy(src: str, dst: str, nofollow: bool = False) -> None:
+class _Moved(Exception):
+    """dst was not what the copy expected right before it would have been replaced: nothing was written."""
+
+
+def _copy(src: str, dst: str, nofollow: bool = False, expect: Optional[str] = None) -> None:
     """dst becomes a copy of src, all at once (readers never see half a file; a failed copy leaves nothing). The
     temporary file gets a name nobody can guess and is made new, and it is written and given its mode through the open
     file, never by name (so a link planted or swapped in beside dst is never written through or changed). dst keeps
     its permissions when it is a file of yours (as c3d's own writes do); anything else is 0600. nofollow: src is read
-    only when it is a regular file, never through a link (the scene file: OSError otherwise)."""
+    only when it is a regular file, never through a link (the scene file: OSError otherwise). expect: dst's seen as
+    the decision to write it saw it, looked at again right before dst is replaced (_Moved when it is not so)."""
     if nofollow:
         fd_in = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         try:
@@ -121,6 +198,8 @@ def _copy(src: str, dst: str, nofollow: bool = False) -> None:
             with os.fdopen(fd, "wb") as out:
                 shutil.copyfileobj(fh, out, 1 << 20)
                 keep_mode(out.fileno(), dst)
+            if expect is not None and _seen_of(_stamp(dst)) != expect:
+                raise _Moved(dst)
             os.replace(tmp, dst)
         except BaseException:
             _unlink(tmp)
@@ -296,6 +375,10 @@ class Document:
             else:
                 self._mark_source_clean()
                 res["message"] = f"{where}: Save writes it to {save_to}, where the mesh-tweaks Head finds it by name"
+            rig = res.get("rig")
+            if rig:                                  # (Chimera's file keeps it: Save writes only into out)
+                res["message"] += (f". It had {_rig_words(rig)}, which Chimera3D cannot keep: Save writes the plain "
+                                   f"mesh (the file in Chimera keeps {'them' if rig.get('animations') else 'it'})")
             return res
 
     def open_agents_scene(self) -> Dict[str, Any]:
@@ -440,8 +523,11 @@ class Document:
         self._record(["open " + quote(path)], ok, results, by="studio", kind="file")
         if remember:
             _remember(path)
-        return {"ok": True, "message": f"opened {os.path.basename(path)}: Save writes your changes back to it",
-                "results": results}
+        rig, _ = _rig_at(path)
+        held = (f". It has {_rig_words(rig)}, which Chimera3D cannot keep: Save asks before it writes the plain mesh "
+                f"over the file" if rig else "")
+        return {"ok": True, "message": f"opened {os.path.basename(path)}: Save writes your changes back to it{held}",
+                "results": results, **({"rig": rig} if rig else {})}
 
     # ------------------------------------------------------------------ watching
     def check_outside(self, by: str = "outside", message: Optional[str] = None) -> bool:
@@ -594,13 +680,17 @@ class Document:
             self._undo[-1] = (copy, dirty, hids + (hid,))
 
     def run(self, lines: List[str], by: str = "studio", force_source: bool = False,
-            expect_doc: Optional[str] = None, seen: Optional[str] = None) -> Dict[str, Any]:
+            expect_doc: Optional[str] = None, seen: Optional[str] = None,
+            answers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         """Runs command lines on the scene (one undo step for all of them). For a model document no line writes the
         open model file unless force_source: such a write is refused before anything is written (export, save,
         recipes: every model write asks io.WRITE_CHECK first), and the reply says why, as Save's question does (with
-        seen: the file as it was then). expect_doc (key()): only while that document is the open one (a question's
+        seen: the file as it was then, and path). In any document no line writes over another glTF with a skeleton
+        unasked either (conflict 'rig'). expect_doc (key()): only while that document is the open one (a question's
         answer is about that one). seen: force_source holds only while the file is still as that question saw it
-        (else it is asked again, about what the file is now)."""
+        (else it is asked again, about what the file is now); answers ({path: seen}) answer several such questions
+        at once (one command that writes several of these files). A force with neither replaces anything but a
+        skeleton."""
         from ..cli import run_lines
         from ..registry import split_line
         lines = [str(ln).strip() for ln in lines if str(ln).strip()]
@@ -632,52 +722,108 @@ class Document:
             source = self.source if self.kind == "file" else None
             # (the file as check_outside's _check_source just judged it: the same look that gave `conflict`)
             start_seen = _seen_of(self._source_seen) if source else "none"
-            asked = force_source                     # (a Replace: refused, it is about a file that changed again)
-            again = [False]
-            if force_source and seen is not None and seen != start_seen:
-                force_source, again[0] = False, True   # (changed since that question: ask about it as it is now)
-            refused: List[Tuple[str, str, str]] = []   # (path, why: changed/exists/open, the file as it was then)
+            asked = force_source                     # (a Replace: it answers questions about files)
+            # its answers, per file (path -> the seen of that file's question), gathered over the Replaces of one
+            # command (a lone seen with no answers: see answer())
+            told = {os.path.abspath(k): v for k, v in (answers or {}).items() if isinstance(k, str) and isinstance(v, str)}
+            refused: List[Tuple[str, str, str, bool]] = []   # (path, why: changed/exists/open, as it was then, again)
+            rig_refused: List[Tuple[str, str, Dict[str, int], bool]] = []   # (another file, as it was, its rig, again)
             made: List[str] = []                     # this run's own writes of the source
             mine: List[Optional[Tuple[int, int, int]]] = [None]   # the stamp its last one left
+
+            by_answer: List[str] = []                # files a write was let through for, by an answer
+
+            def answer(path: str, now: str) -> Optional[set]:
+                """The seens this forced request answered for path's file (under any spelling of its path), or None
+                (not asked). A lone seen (no answers) is about the open model file, as it always was, or else only
+                about the file whose state it is: any other file was not asked about."""
+                if not asked:
+                    return None
+                if told:
+                    got = {v for k, v in told.items() if k == os.path.abspath(path) or _same(k, path)}
+                    return got or None
+                if seen is None:
+                    return None
+                return {seen} if (source and _same(path, source)) or seen == now else None
+
+            def look(path: str) -> Tuple[Optional[Dict[str, int]], str]:
+                rig, st = _rig_at(path)
+                if _stamp(path) != st:               # (it changed while it was read: once more, as it is now)
+                    rig, st = _rig_at(path)
+                return rig, _seen_of(st)
+
+            def keep_rig(path: str) -> None:
+                # Another file than the open model (an export's default name, a path typed): a glTF with a skeleton
+                # there is written over only for the question that named it (force with that file's seen), in any
+                # document, so the Studio never drops a skeleton unasked
+                if os.path.splitext(path)[1].lower() not in GLTF_EXTS:
+                    return
+                rig, now = look(path)
+                if not rig:
+                    return
+                said = answer(path, now)
+                if said is not None and now in said:
+                    by_answer.append(path)
+                    return
+                rig_refused.append((path, now, rig, said is not None))
+                raise C3DError(f"{os.path.basename(path)} has {_rig_words(rig)}, which Chimera3D cannot keep: not "
+                               f"written over (the Studio asks first)")
 
             def keep_source(path: str) -> None:
                 # Every model-file write asks first: the open model file is written only by Save, or when asked
                 # (force_source: for the file as its question saw it, seen). A Save target that is not there yet,
                 # such as an unsaved Chimera result's, has nothing to write over: the write makes it, and the document
-                # stays unsaved. A later write of this run replaces what this run wrote, while nobody else wrote it
+                # stays unsaved. A later write of this run replaces what this run wrote, while nobody else wrote it.
+                # A force with no question behind it (no seen, no answers) replaces anything but a skeleton
                 if not (source and _same(path, source)):
+                    keep_rig(path)
                     return
                 now = self._seen()
+                again = bool(asked)
                 if mine[0] is not None:
                     if _stamp(source) == mine[0]:
                         return
                     why = "changed"                  # (someone else wrote it since this run did)
-                elif force_source:
-                    if seen is None or now in (seen, "none"):
-                        return
-                    why, again[0] = "changed", True
-                elif now == "none" and not conflict:
-                    return
                 else:
-                    why = "changed" if now != start_seen else (conflict or "open")
-                refused.append((path, why, now))
+                    said = answer(source, now)
+                    if said is not None and (now in said or now == "none"):
+                        by_answer.append(source)
+                        return
+                    if asked and said is None and seen is None and not told and not look(source)[0]:
+                        return
+                    if said is not None:
+                        why = "changed"              # (since that question: it is asked about as it is now)
+                    elif now == "none" and not conflict:
+                        return
+                    else:
+                        why, again = ("changed" if now != start_seen else (conflict or "open")), False
+                refused.append((path, why, now, again))
                 raise C3DError(f"{os.path.basename(source)} is the file open in the Studio: not written over "
                                f"(Save writes your whole document there)")
+
+            keep_source.last_look = keep_source      # type: ignore[attr-defined]  (again, right before it replaces)
+
+            rewritten: Dict[str, str] = {}           # files this run wrote over for an answer: as they are now
 
             def written(path: str) -> None:          # (io._write_files: a write of path has just ended)
                 if source and _same(path, source):
                     made.append(path)
                     mine[0] = _stamp(source)
+                if any(_same(p, path) for p in by_answer):
+                    new = _seen_of(_stamp(path))
+                    rewritten[os.path.abspath(path)] = new
+                    for k in told:                   # (under every spelling its answers gave that file)
+                        if _same(k, path):
+                            rewritten[k] = new
 
             keep_source.written = written            # type: ignore[attr-defined]
-            token = c3dio.WRITE_CHECK.set(keep_source) if source else None
+            token = c3dio.WRITE_CHECK.set(keep_source)
             before = _stamp(self.scene_path)
             held, held_dirty = self._current, self.dirty
             try:
                 ok, results = run_lines(lines, self.scene_path)
             finally:
-                if token is not None:
-                    c3dio.WRITE_CHECK.reset(token)
+                c3dio.WRITE_CHECK.reset(token)
             after = _stamp(self.scene_path)
             changed = after != before
             note = ""
@@ -729,20 +875,42 @@ class Document:
                 out["note"] = note
             if refused:
                 name = os.path.basename(source)
-                _, kind, seen_then = refused[0]
-                now = self._seen()
+                _, kind, seen_then, again = refused[0]
+                rig, now = look(source)              # (a skeleton there is lost too: the question says so)
                 if now != seen_then:                 # (it changed again after that: the question is about it as it is)
                     kind, seen_then = (self.source_conflict or "changed"), now
                 why = {"changed": f"{name} changed on disk since the Studio opened or saved it",
                        "exists": f"{source} already exists (saved earlier)",
                        "open": f"{name} is the file you have open (Save writes your whole document there)"}[kind]
-                if asked or again[0]:
+                if again:                            # (its own question's answer, for a file that changed since)
                     why = f"{name} changed on disk again since that question (an agent may still be writing it)"
                     out["again"] = True
                 tail = ("an earlier step of this run wrote it, and the run stopped before writing over it again"
                         if made else "this would have written over it, so nothing was written there")
+                loss = f" {_rig_loss(rig, 'It', f'Save As another name keeps {name} as it is')}." if rig else ""
                 out.update(ok=False, conflict=kind, path=source, seen=seen_then,
-                           message=f"{why}: {tail}. Replace it with this export?")
+                           message=f"{why}: {tail}.{loss} Replace it with this export?")
+                if rig:
+                    out["rig"] = rig
+            elif rig_refused:
+                # another file with a skeleton (conflict 'rig'): its Replace sends this seen, that file as it was then
+                path, seen_then, rig, was_asked = rig_refused[0]
+                name = os.path.basename(path)
+                rig_now, now = look(path)
+                if now != seen_then:                 # (it changed again after that: the question is about it as it is)
+                    rig, seen_then = rig_now or rig, now
+                head = (f"{name} changed on disk again since that question (an agent may still be writing it). "
+                        if was_asked else "")
+                loss = _rig_loss(rig, "It" if head else name, "export it under another name to keep it")
+                out.update(ok=False, conflict="rig", path=path, seen=seen_then, rig=rig,
+                           message=f"{head}{loss}: this would have written the plain mesh over it, so nothing was "
+                                   f"written there. Replace it with this export?")
+                if was_asked:
+                    out["again"] = True
+            if (refused or rig_refused) and (told or rewritten):
+                # the answers given so far, each as the file is now where this run wrote it (its own write is no new
+                # question): the next Replace sends them back with this refusal's own
+                out["answers"] = {**told, **rewritten}
             return out
 
     def undo(self, version: Optional[int] = None, steps: int = 1, outside: bool = False,
@@ -928,7 +1096,10 @@ class Document:
              seen: Optional[str] = None) -> Dict[str, Any]:
         """A model file: writes the scene back to it (same format; a Mixxer file stays a Mixxer file). A file that
         changed on disk since it was opened or saved (or a Chimera result's target that was already there) is not
-        replaced unless force. A scene: nothing to do (it saves as it goes)."""
+        replaced unless force, nor is a glTF with a skeleton, which Chimera3D cannot keep (conflict 'rig'; the reply's
+        rig counts it, as it does with any conflict about such a file), unless force comes with the seen of that
+        question. Nor is a file that changes while it is being written (the reply asks about it as it is then). A
+        scene: nothing to do (it saves as it goes)."""
         with self.lock:
             self.check_outside()
             gone = self._not_open(expect_doc, forced=force)
@@ -942,23 +1113,25 @@ class Document:
             name = os.path.basename(self.source)
             if os.path.isdir(self.source):
                 return {"ok": False, "message": f"error: {self.source} is a folder now: use Save As", "key": self.key()}
+            # one look at the file: what a question says (a skeleton in it is lost too), the seen it carries, and what
+            # the write expects to find (anything else there by then is asked about, not written over)
+            rig, st = _rig_at(self.source)
+            now = _seen_of(st)
+            if st != self._source_seen:
+                self._check_source()                 # (changed since check_outside looked: judged as it is now)
             again = False
-            if force and seen is not None and seen != self._seen():
+            if force and seen is not None and seen != now:
                 force, again = False, True           # (the file changed since that question: ask about it as it is now)
-            if self.source_conflict and not force:
-                if again:
-                    msg = (f"{name} changed on disk again since that question (an agent may still be writing it): "
-                           f"replace it with this version?")
-                elif self.source_conflict == "exists":
-                    msg = f"{self.source} already exists (saved earlier): replace it with this version?"
-                else:
-                    msg = (f"{name} changed on disk since the Studio opened or saved it (an agent may have written "
-                           f"it): replace it with this version?")
-                return {"ok": False, "conflict": self.source_conflict, "path": self.source, "message": msg,
-                        "version": self.version, "key": self.key(), "seen": self._seen(),
-                        **({"again": True} if again else {})}
-            res = self._export_to(self.source)
+            elif force and seen is None and rig:
+                force = False                        # (a force with no question behind it never drops a skeleton)
+            if (self.source_conflict or rig) and not force:
+                return self._save_question(name, rig, now, again)
+            res = self._export_to(self.source, expect=now)
             res["key"] = self.key()
+            if res.pop("moved", False):              # (another file came while it was being written: kept)
+                self._check_source()
+                rig, st = _rig_at(self.source)
+                return self._save_question(name, rig, _seen_of(st), again=force, moved=True)
             if not res["ok"]:
                 return res
             if not _same(res["path"], self.source):
@@ -973,6 +1146,30 @@ class Document:
             res["version"] = self.version
             return res
 
+    def _save_question(self, name: str, rig: Optional[Dict[str, int]], seen: str, again: bool,
+                       moved: bool = False) -> Dict[str, Any]:
+        """Save's question: the file on disk is not the one opened or saved (changed, exists), or writing it loses a
+        skeleton (rig, named in every question about such a file). seen: the file as the question describes it.
+        moved: it changed while it was being written (nothing was written over it)."""
+        kind = self.source_conflict or ("rig" if rig else "changed")
+        if moved:
+            why = (f"{name} changed on disk while it was being saved (an agent may have written it), so nothing was "
+                   f"written over it")
+        elif again:
+            why = f"{name} changed on disk again since that question (an agent may still be writing it)"
+        elif kind == "exists":
+            why = f"{self.source} already exists (saved earlier)"
+        elif kind == "changed":
+            why = f"{name} changed on disk since the Studio opened or saved it (an agent may have written it)"
+        else:
+            why = ""
+        if rig:
+            keep = f"Save As another name keeps {name} as it is"
+            why = f"{why}. {_rig_loss(rig, 'It', keep)}" if why else _rig_loss(rig, name, keep)
+        return {"ok": False, "conflict": kind, "path": self.source, "message": f"{why}: replace it with this version?",
+                "version": self.version, "key": self.key(), "seen": seen,
+                **({"again": True} if again else {}), **({"rig": rig} if rig else {})}
+
     def _settle_save(self, res: Dict[str, Any]) -> None:
         """After a write of the document to its file: saved, unless the format left objects out (then no state of
         the Studio's matches the file, and closing or quitting still asks). Saved also when the Studio could not keep
@@ -986,9 +1183,14 @@ class Document:
         self._saved_now = not left and self._current is None
         self._update_dirty()
 
-    def save_as(self, path: str, replace: bool = False, expect_doc: Optional[str] = None) -> Dict[str, Any]:
+    def save_as(self, path: str, replace: bool = False, expect_doc: Optional[str] = None,
+                seen: Optional[str] = None) -> Dict[str, Any]:
         """.c3d: a copy of the scene, which the Studio then edits. A model file: the scene written as that file,
-        which the Studio then edits (Save writes to it). An existing file is only replaced with replace=True."""
+        which the Studio then edits (Save writes to it). An existing file is only replaced with replace=True ({exists,
+        seen} asks first), and a glTF with a skeleton (which Chimera3D cannot keep) only with the seen of the question
+        about it ({exists, rig, seen}), even after a save panel's own Replace. A replace sent with a seen holds only
+        while the file is still so: changed since that question, it is asked about again (again), as is a file that
+        changes while it is being written."""
         path = os.path.abspath(os.path.expanduser(str(path)))
         ext = os.path.splitext(path)[1].lower()
         if ext not in OPENABLE:
@@ -1009,29 +1211,53 @@ class Document:
                     self._ready_for_steps()          # (the Studio edits the new file next: check before writing)
                 except (OSError, C3DError) as e:
                     return {"ok": False, "message": f"error: not saved: {e}"}
+            # one look at the file there: a skeleton in it is lost too (asked even after a save panel's own Replace,
+            # which never says so), a Replace with a seen holds only for the file as its question saw it, and the
+            # write expects to find it so (anything else there by then is asked about, not written over)
+            rig, st = _rig_at(path)
+            now = _seen_of(st)
+            base = os.path.basename(path)
+            stale = replace and seen is not None and now not in (seen, "none")
+            if stale or (rig and not (replace and seen == now)):
+                why = (f"{base} changed on disk again since that question" if stale
+                       else f"{base} already exists in {os.path.dirname(path)}")
+                loss = f". {_rig_loss(rig, 'It', 'another name keeps it as it is')}" if rig else ""
+                return {"ok": False, "exists": True, "path": path, "seen": now, "message": f"{why}{loss}: replace it?",
+                        **({"rig": rig} if rig else {}), **({"again": True} if stale else {})}
             if os.path.exists(path) and not replace and (not (own_scene or own_source)
                                                          or (own_source and self.source_conflict)):
-                return {"ok": False, "exists": True, "path": path,
-                        "message": f"{os.path.basename(path)} already exists in {os.path.dirname(path)}: "
-                                   f"replace it?"}
+                return {"ok": False, "exists": True, "path": path, "seen": now,
+                        "message": f"{base} already exists in {os.path.dirname(path)}: replace it?"}
             before, was = self.key(), list(self._was)
             try:
                 if ext in SCENE_EXTS:
-                    res = self._save_as_scene(path, own_scene)
+                    res = self._save_as_scene(path, own_scene, expect=now)
                 else:
-                    res = self._save_as_model(path)
+                    res = self._save_as_model(path, expect=now)
             except (OSError, C3DError) as e:
                 return {"ok": False, "message": f"error: cannot write {path}: {getattr(e, 'strerror', None) or e}"}
+            if res.pop("moved", False):              # (another file came while it was being written: kept)
+                rig, st = _rig_at(path)
+                loss = f". {_rig_loss(rig, 'It', 'another name keeps it as it is')}" if rig else ""
+                return {"ok": False, "exists": True, "path": path, "seen": _seen_of(st),
+                        "message": f"{base} changed on disk while it was being saved, so nothing was written over "
+                                   f"it{loss}: replace it?", **({"rig": rig} if rig else {}),
+                        **({"again": True} if replace else {})}
             if res.get("ok") and self.key() != before:   # (the same document under its new name: was)
                 self._was = [k for k in was if k != self.key()][-19:] + [before]
             return res
 
-    def _save_as_scene(self, path: str, own: bool) -> Dict[str, Any]:
+    def _save_as_scene(self, path: str, own: bool, expect: Optional[str] = None) -> Dict[str, Any]:
         if own:
             return {"ok": True, "message": f"this is the scene being edited ({path})", "path": path,
                     "version": self.version}
         Scene.load(self.scene_path)                  # (never copy a scene that cannot be read over a file)
-        _copy(self.scene_path, path, nofollow=True)
+        try:                                         # (another file came there meanwhile: not written over)
+            if expect is not None and _seen_of(_stamp(path)) != expect:
+                raise _Moved(path)
+            _copy(self.scene_path, path, nofollow=True, expect=expect)
+        except _Moved:
+            return {"ok": False, "moved": True, "path": path}
         config.tidy_sidecars([path])
         try:
             res = self._open_scene(path, agents=False)
@@ -1049,13 +1275,13 @@ class Document:
                 "message": f"saved as {path}, but the Studio could not switch to it ({why}): it still edits "
                            f"{os.path.basename(self.source or self.scene_path)}"}
 
-    def _save_as_model(self, path: str) -> Dict[str, Any]:
+    def _save_as_model(self, path: str, expect: Optional[str] = None) -> Dict[str, Any]:
         from_scene = self.kind != "file"
         came_from = self.scene_path
         what = "the agents' scene" if self.agents_scene else os.path.basename(came_from)
         keeps = (f"they are still in {what} ({came_from}): open it again and Save As .glb to keep everything"
                  if from_scene else "Save As .glb keeps them")
-        res = self._export_to(path, keeps=keeps)
+        res = self._export_to(path, keeps=keeps, expect=expect)
         if not res["ok"]:
             return res
         written = res["path"]
@@ -1087,14 +1313,26 @@ class Document:
         res["version"] = self.version
         return res
 
-    def _export_to(self, path: str, keeps: str = "Save As .glb keeps them") -> Dict[str, Any]:
+    def _export_to(self, path: str, keeps: str = "Save As .glb keeps them",
+                   expect: Optional[str] = None) -> Dict[str, Any]:
         """Writes the whole document to a model file. Hidden objects are part of the document, so they go in too
-        (export leaves hidden objects out: here it runs on a copy with them shown; the scene is not changed)."""
+        (export leaves hidden objects out: here it runs on a copy with them shown; the scene is not changed).
+        expect: the file at path as the decision to write it saw it (seen): if it is not so any more when the write
+        comes (an agent wrote it meanwhile), nothing is written over it and the reply says moved."""
         from ..cli import run_lines
         ext = os.path.splitext(path)[1].lower().lstrip(".")
         stem = os.path.splitext(os.path.basename(path))[0]
         target = "mixxer" if ext == "glb" and stem.endswith("__mesh") else "blender"   # (as export names them)
         line = f"export {quote(path)} {target} --format {ext}"
+        moved: List[str] = []
+
+        def check(p: str) -> None:
+            if expect is not None and _same(p, path) and _seen_of(_stamp(p)) != expect:
+                moved.append(p)
+                raise C3DError(f"{os.path.basename(path)} changed on disk while it was being written: not written "
+                               f"over")
+
+        check.last_look = check                      # type: ignore[attr-defined]  (again, right before it replaces)
         hidden = self._hidden_objects()
         if hidden:
             try:
@@ -1106,13 +1344,19 @@ class Document:
                                                 f"some space on the data drive", "path": path, "files": [],
                         "results": [], "left_out": []}
             shows = [f"show {quote(n)}" for n, _ in hidden]
+            token = c3dio.WRITE_CHECK.set(check)
             try:
                 ok, results = run_lines(shows + [line], temp)
             finally:
+                c3dio.WRITE_CHECK.reset(token)
                 _remove_scene_files(temp)
             results = [r for r in results if r.get("command") not in shows] or results
         else:
-            ok, results = run_lines([line], self.scene_path)
+            token = c3dio.WRITE_CHECK.set(check)
+            try:
+                ok, results = run_lines([line], self.scene_path)
+            finally:
+                c3dio.WRITE_CHECK.reset(token)
         self._record([line], ok, results, by="studio", kind="file")
         files = [f for r in results for f in (r.get("files") or [])]
         if files:
@@ -1139,7 +1383,7 @@ class Document:
                 note += (f" (not in the file: {_names(left_out)}: a .{fmt} cannot hold "
                          f"{_kinds_word([k for n, k in every if n in left_out])}; {keeps})")
         return {"ok": ok, "message": msg + note, "note": note, "path": files[0] if files else path, "files": files,
-                "results": results, "left_out": left_out}
+                "results": results, "left_out": left_out, **({"moved": True} if moved else {})}
 
     def _hidden_objects(self) -> List[Tuple[str, str]]:
         try:

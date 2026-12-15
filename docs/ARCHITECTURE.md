@@ -134,7 +134,8 @@ and all-or-nothing.
 **`Arg` fields:** `name`, `type` (obj str text float int vec3 color choice path bool rest), `help`,
 `default` (`REQUIRED` = must be given; `None` = optional without a value), `choices`, `flag`
 (only as `--name v` / `name=v`), `kinds` (obj: allowed object kinds), plus:
-* `show`: the usage label (`[--res WxH]`). Without it a flag with a None/REQUIRED default shows a
+* `show`: the label of the value in usage, never the option itself (`show="WxH"` -> `[--res WxH]`; a whole
+  option there reads twice, and the registry warns). Without it a flag with a None/REQUIRED default shows a
   type hint (N, x,y,z, color, file, name, text, words, a|b|c for <= 8 choices); bool flags show
   `[--name]`, or `[--no-name]` when they are on by default (`mirror ... [--no-merge]`).
 * `synonyms`: `{word: choice}` matched case-insensitively with `-` = `_`, silently (no note). Tool
@@ -319,7 +320,11 @@ load_file(path: str, name: str | None = None, **opts) -> Scene
     # World transforms are baked into geometry on import (objects come in with identity TRS),
     # except cameras and lights, which keep their transforms. A skinned glTF mesh comes in static, in its rest
     # pose: Obj.meta["rig"] = {"bones", "animations"} says what its file had (info and the agent's scene summary
-    # show it, export notes it), since Chimera3D keeps no skeleton or animations.
+    # show it, export notes it), since Chimera3D keeps no skeleton, and no animations but camera moves
+    # (animations: gltf.lost_animations, the ones that move anything else). Obj.rig_counts() reads it: a
+    # hand-edited count that is not a whole number from 0 to 999,999,999 reads as 0 (left out of the wording),
+    # never an error. The Studio asks before it writes over a glTF that has a skeleton (it reads the file's own
+    # skins with gltf.rig_summary, counted as the reader counts them, not meta).
 save_file(scene: Scene, path: str, objects: list[str] | None = None, fmt: str | None = None, **opts) -> dict
     # returns {"path", "format", "bytes" (main file), "files", "info", "total_bytes"}; fmt from the
     # extension when None

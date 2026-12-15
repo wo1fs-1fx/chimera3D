@@ -45,10 +45,10 @@ func pictureFile(_ path: String) -> URL? {
 /// cannot hold some objects keeps the document unsaved: the reply's left_out names them).
 enum SaveOutcome: Equatable {
     case saved
-    /// The file on disk is not the one opened or saved: replace it? With the reply's seen (the file's state when the
-    /// server refused) and key (the open document), which a forced save sends back so that it holds only while both
-    /// are still so.
-    case conflict(String, seen: String?, key: String?)
+    /// The file on disk is not the one opened or saved, or (rig) it holds a skeleton Chimera3D cannot keep, which
+    /// writing over it loses: replace it? With the reply's seen (the file's state when the server refused) and key (the
+    /// open document), which a forced save sends back so that it holds only while both are still so.
+    case conflict(String, seen: String?, key: String?, rig: Bool)
     case notSaved(String, String)               // a title and what the server said
 }
 
@@ -64,7 +64,9 @@ func saveOutcome(_ obj: [String: Any]?) -> SaveOutcome {
         return .notSaved("Nothing was saved", "Another document is open in the Studio now, so the Save that was asked "
                          + "about was not done.")
     }
-    if obj["conflict"] is String { return .conflict(message, seen: obj["seen"] as? String, key: obj["key"] as? String) }
+    if let kind = obj["conflict"] as? String {
+        return .conflict(message, seen: obj["seen"] as? String, key: obj["key"] as? String, rig: kind == "rig")
+    }
     if (obj["ok"] as? Bool) == true {
         if let left = obj["left_out"] as? [Any], !left.isEmpty {
             return .notSaved("Some objects are not in the file",
@@ -688,12 +690,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             }
         }
         after(AppDelegate.saveForQuitLimit) { [weak self] in
-            guard !replied else { return }
+            guard !replied, let self = self else { return }
             replied = true
-            self?.quitWhenSaved = true
-            self?.setSavingNote("Still saving: the app quits once the file is written (and asks first if you change "
-                                + "something meanwhile)")
+            self.quitWhenSaved = true
+            let waiting = "Waiting for your answer in the window: the app quits once the file is written (and asks "
+                + "first if you change something meanwhile)"
+            self.setSavingNote(self.window.attachedSheet != nil ? waiting
+                : "Still saving: the app quits once the file is written (and asks first if you change something "
+                + "meanwhile)")
             done(false)
+            // (a question of the page's, such as Save's about a skeleton, may be what the Save waits on)
+            self.web.evaluateJavaScript("!!(window.studioNative && window.studioNative.asking && "
+                                        + "window.studioNative.asking())") { [weak self] v, _ in
+                guard let self = self, self.quitWhenSaved, (v as? Bool) == true else { return }
+                self.setSavingNote(waiting)
+            }
         }
         guard pageReady, isOurs(web.url) else { serverSave(force: false, doc: doc, finish); return }
         var pageDone = false
@@ -791,7 +802,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
     /// POST /api/save straight to the server (the page is not there to do it); done(true) when it is saved. doc: the
     /// document it is for (sent whenever known), so that when another one is open by then nothing is saved and a sheet
-    /// says so. A file that changed on disk is asked about first. Replace It sends back what that question was about
+    /// says so. A file that changed on disk, or one with a skeleton that writing over it loses, is asked about first.
+    /// Replace It sends back what that question was about
     /// (the reply's seen and key), so it replaces only the file as the question saw it, of the document that was open:
     /// a file that changed again is asked about again.
     func serverSave(force: Bool, seen: String? = nil, doc: String? = nil, _ done: @escaping (Bool) -> Void) {
@@ -806,10 +818,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             switch saveOutcome(obj) {
             case .saved:
                 done(true)
-            case .conflict(let message, let seen, let key):
+            case .conflict(let message, let seen, let key, let rig):
                 self.bringWindowForward()
                 let a = NSAlert()
-                a.messageText = force ? "The file on disk changed again" : "The file on disk is not the one you opened"
+                // (the server's message says what is lost: a skeleton is named in any question about such a file)
+                a.messageText = force ? "The file on disk changed again"
+                    : rig ? "Replace the file with a plain mesh?" : "The file on disk is not the one you opened"
                 a.informativeText = message
                 a.addButton(withTitle: "Cancel")
                 a.addButton(withTitle: "Replace It")

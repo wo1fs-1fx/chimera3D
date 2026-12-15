@@ -734,6 +734,24 @@ class Obj:
     def local_matrix(self) -> np.ndarray:
         return compose_matrix(self.location, self.rotation, self.scale)
 
+    def rig_counts(self) -> Optional[Tuple[int, int]]:
+        """(bones, animations) when this came from a rigged file (meta['rig'], set by the glTF reader: the skeleton
+        and its animations were left behind on import), else None. A count that is not a whole number from 0 to
+        999,999,999 (a hand-edited scene: text, a list, true, -2, 2.5, inf) reads as 0, never an error in a later
+        command; wording leaves a 0 out (its skeleton, without a number; no animations)."""
+        rig = self.meta.get("rig") if isinstance(self.meta, dict) else None
+        if not isinstance(rig, dict):
+            return None
+
+        def count(v: Any) -> int:
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return 0
+            if isinstance(v, float) and not v.is_integer():          # (inf and nan are not whole either)
+                return 0
+            return int(v) if 0 <= v < 1_000_000_000 else 0
+
+        return count(rig.get("bones")), count(rig.get("animations"))
+
     @property
     def mesh(self) -> Mesh:
         if self.kind != "mesh":
@@ -1019,11 +1037,12 @@ class Scene:
             parts.append("hidden")
         if o.parent:
             parts.append(f"parent {o.parent}")
-        rig = o.meta.get("rig") if isinstance(o.meta, dict) else None
-        if isinstance(rig, dict):
+        rig = o.rig_counts()
+        if rig is not None:
             # came from a rigged file: the skeleton and animations were left behind on import
-            an, nb = int(rig.get("animations") or 0), int(rig.get("bones") or 0)
-            parts.append(f"(static: its skeleton of {nb} bone{'s' if nb != 1 else ''}"
+            nb, an = rig
+            bones = f" of {nb} bone{'s' if nb != 1 else ''}" if nb else ""
+            parts.append(f"(static: its skeleton{bones}"
                          + (f" and {an} animation{'s' if an != 1 else ''}" if an else "")
                          + f" {'were' if an else 'was'} not kept on import)")
         return " ".join(parts)

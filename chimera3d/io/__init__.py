@@ -490,10 +490,11 @@ def png_picture(blob: bytes, mime: str, max_side: int = PHOTO_MAX_SIDE) -> Tuple
 
 
 # A check every model-file write goes through first, before anything is written (it raises C3DError to refuse a
-# path). Chimera3D Studio sets it while it runs command lines on a model it has open, so no line can write over that
-# file behind its Save question. If the check has a `written` attribute, it is called with each path once that file
-# has been written (so the check knows which writes were its run's own). Context-local: other threads and plain c3d
-# runs never see it.
+# path). Chimera3D Studio sets it while it runs command lines and saves, so no line writes over its open model file
+# behind its Save question, and nothing writes over a glTF with a skeleton unasked. If the check has a `last_look`
+# attribute, it is called with each path again right before that file is replaced (its temporary file written: a
+# refusal then removes it), and a `written` attribute is called with each path once that file has been written (so
+# the check knows which writes were its run's own). Context-local: other threads and plain c3d runs never see it.
 WRITE_CHECK: "contextvars.ContextVar[Optional[Callable[[str], None]]]" = contextvars.ContextVar("c3d_write_check",
                                                                                                default=None)
 
@@ -516,6 +517,14 @@ def _write_files(files: Dict[str, bytes], out_dir: str) -> List[str]:
             with os.fdopen(fd, "wb") as fh:
                 fh.write(blob)
                 keep_mode(fh.fileno(), p)          # (a file it replaces keeps its permissions, when it is yours)
+            last = getattr(check, "last_look", None)
+            if last is not None:
+                try:
+                    last(p)                        # (the check looks again right before the file is replaced)
+                except BaseException:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                    raise
             os.replace(tmp, p)
             done = getattr(check, "written", None)
             if done is not None:

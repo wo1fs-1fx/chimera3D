@@ -1719,6 +1719,7 @@ function runLines(lines, opts = {}) {
       if (opts.force) {
         body.force = true;
         if (opts.seen) body.seen = opts.seen;
+        if (opts.answers) body.answers = opts.answers;          // (every question this command's Replaces answered)
       }
       const res = await api('/api/run', body);
       // the document this reply is about, as the server named it under its lock: taken now, since the state read
@@ -1787,11 +1788,15 @@ function report(res, opts = {}, lines = null, about = null) {
   const here = id === docId(S.state && S.state.doc);
   if (from >= 0 && here) {
     const seen = typeof res.seen === 'string' ? res.seen : null;
+    // (one command can write several such files: each Replace adds its answer, path and seen, to the ones before, as
+    // the server gives them back: a file the command already wrote over is as it left it)
+    const before = res.answers && typeof res.answers === 'object' ? res.answers : (opts.answers || {});
+    const answers = { ...before, ...(seen && typeof res.path === 'string' ? { [res.path]: seen } : {}) };
     actions.push({ label: 'Replace it', run: () => runLines(() => {
       if (docId(S.state && S.state.doc) === id) return lines.slice(from);
       toast('That warning was about a file that is no longer open: nothing was written.', { kind: 'info', timeout: 3500 });
       return [];
-    }, { ...opts, force: true, doc: id, seen }) });
+    }, { ...opts, force: true, doc: id, seen, answers }) });
   }
   // (a run that stopped at an error keeps the lines before it: that is a step to undo too)
   if (res.changed && opts.undoable !== false && Number.isFinite(Number(res.version))) {
@@ -1808,9 +1813,7 @@ function report(res, opts = {}, lines = null, about = null) {
   }
   for (const n of [opts.note, resNote]) if (n && !msg.includes(n)) msg += `\n${n}`;
   // a Replace it refused: the file changed on disk again after its question (the server says so itself: again)
-  if (!res.ok && res.conflict && opts.force && !res.again) {
-    msg = `${basename(res.path || '') || 'The file'} changed on disk again after you chose Replace it, so nothing was written.\n${msg}`;
-  }
+  // (a Replace refused again says so itself, again: a refusal without it asks about another file of the command)
   if (from >= 0 && !here) {                                 // (its question cannot be answered here any more)
     msg = `${msg.replace(/\s*Replace it with this export\?\s*$/, '')}\n(Another document is open now.)`;
   }
@@ -1985,6 +1988,21 @@ function leftOutToast(res, from = null, extra = [], about = null) {
 const leftOut = (res) => !!(res && Array.isArray(res.left_out) && res.left_out.length);
 const notInFile = (res) => !!(res && res.kept_in && Array.isArray(res.not_in_file) && res.not_in_file.length);
 
+/** The skeleton a glTF on disk holds, in words: a reply's rig ({bones, animations}), which Chimera3D cannot keep. */
+export function rigWords(rig) {
+  const count = (v) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? n : 0; };
+  const nb = count(rig && rig.bones), na = count(rig && rig.animations);
+  return (nb ? `a skeleton (${nb} bone${nb === 1 ? '' : 's'})` : 'a skeleton')
+    + (na ? ` and ${na} animation${na === 1 ? '' : 's'}` : '');
+}
+
+/** What writing over such a file loses: every question about writing over it says so. */
+export function rigLoss(rig, subject) {
+  const na = Math.floor(Number(rig && rig.animations));
+  return `${subject} has ${rigWords(rig)}, which Chimera3D cannot keep: written over, the file keeps only the plain `
+    + `mesh, and ${Number.isFinite(na) && na > 0 ? 'they are' : 'it is'} lost.`;
+}
+
 /** Save: a model file is written back; a scene saves as it goes. Resolves true when it worked (false when the format
  *  could not hold everything: the document stays unsaved). A file that changed on disk since it was opened (or a
  *  Save target that was already there) is not replaced without asking. A Save is about the document open when it
@@ -2008,8 +2026,9 @@ async function save(opts = {}) {
       const about = res.key || asked;
       if (res.doc) mergeDoc(res.doc);
       await reloadNow().catch(() => {});
-      // (asked below, after the queue moves on; a forced Save refused: the file changed again after its question)
-      if (!res.ok && res.conflict) return { ...res, asked: about, again: !!(res.again || opts.force) };
+      // (asked below, after the queue moves on; a forced Save refused because the file changed again after its
+      // question says so itself, again: one refused for a skeleton no question named yet is a first question)
+      if (!res.ok && res.conflict) return { ...res, asked: about, again: !!res.again };
       if (res.stale) toast('Another document is open now: nothing was saved.', { kind: 'info' });
       else if (res.ok && leftOut(res)) leftOutToast(res, null, [], about);
       else toast(res.message || (res.ok ? 'Saved.' : 'error: not saved'), { kind: res.ok ? 'ok' : 'error' });
@@ -2027,10 +2046,12 @@ async function save(opts = {}) {
   return !!(r && r.ok) && !leftOut(r);
 }
 
-/** The file on disk is not the one the Studio opened or last saved: replace it, save under another name, or not.
- *  what: 'save', or 'export' (an export that would write over the open file). The question is about the document
- *  the refusal was about (r.asked): it closes, cancelled, when another one opens. r.again: it answers a Replace that
- *  was refused because the file changed on disk again after its question (an agent may still be writing it). */
+/** The file on disk is not the one the Studio opened or last saved, or it holds a skeleton Chimera3D cannot keep
+ *  (conflict 'rig'): replace it, save under another name, or not. what: 'save', or 'export' (an export that would
+ *  write over the open file). The question is about the document the refusal was about (r.asked): it closes,
+ *  cancelled, when another one opens. r.again: it answers a Replace that was refused because the file changed on disk
+ *  again after its question (an agent may still be writing it). r.rig: the file has a skeleton, which every question
+ *  about it names (writing over it loses it). */
 function askConflict(r, what = 'save') {
   const d = (S.state && S.state.doc) || {};
   const path = r.path || d.source || 'the file';
@@ -2038,7 +2059,12 @@ function askConflict(r, what = 'save') {
   const exists = r.conflict === 'exists';
   const how = what === 'export' ? 'This export would write over it.' : 'Save replaces it with what you see here.';
   const about = { doc: r.asked || r.key || undefined };
+  const loss = r.rig ? ` ${rigLoss(r.rig, 'It')}` : '';
   const buttons = [{ label: 'Cancel', value: 'cancel' }, { label: 'Save As…', value: 'saveas', primary: true },
+    { label: 'Replace it', value: 'replace', danger: true }];
+  // (an export over another file than the open one: Save As… is no way to keep it, so no such button)
+  const other = what === 'export' && r.conflict === 'rig';
+  const exportButtons = [{ label: 'Cancel', value: 'cancel', primary: true },
     { label: 'Replace it', value: 'replace', danger: true }];
   if (r.again) {
     // (not the same question again: the Replace just chosen wrote nothing, because the file is not the one it saw)
@@ -2046,22 +2072,30 @@ function askConflict(r, what = 'save') {
       ? `This export would write over ${path}, the file you have open, with only what it exports. Save writes your whole document there.`
       : `${what === 'export' ? how : 'Save replaces that newer version with yours.'}`;
     return ask(`${name} changed on disk again`, `${path} changed on disk again after you chose Replace it (an agent `
-      + `or another app may still be writing it), so nothing was written. ${rest}`, buttons, about);
+      + `or another app may still be writing it), so nothing was written. ${rest}${loss}`, other ? exportButtons : buttons,
+    about);
   }
   if (r.conflict === 'open') {
     // (nothing changed on disk: the export would land on the file that is open, with only what it exports)
     return ask(`Write over ${name}?`, `This export would write over ${path}, the file you have open, with only what it `
       + 'exports (hidden objects, or the other objects for an export of one, are left out). Save writes your whole '
-      + 'document there.', [
-      { label: 'Cancel', value: 'cancel' }, { label: 'Save As…', value: 'saveas', primary: true },
-      { label: 'Replace it', value: 'replace', danger: true }], about);
+      + `document there.${loss}`, buttons, about);
+  }
+  if (other) {
+    // (another file than the open one: an export's default name, or a path typed in the command box)
+    return ask(`Write a plain mesh over ${name}?`, `This export would write over ${path}. ${rigLoss(r.rig || {}, 'It')} `
+      + 'To keep it, cancel and export under another name (an export is named after its object).', exportButtons,
+    about);
+  }
+  if (r.conflict === 'rig') {
+    // (the file is as the Studio opened or saved it, but writing it again loses what Chimera3D did not keep)
+    return ask(`Replace ${name} with a plain mesh?`, `${rigLoss(r.rig || {}, name)} Save As… keeps ${name} as it is `
+      + 'and saves what you see here under another name.', buttons, about);
   }
   const text = exists
     ? `${path} is already there (changes saved to it earlier, or another file with this name). ${how}`
     : `${path} changed on disk after the Studio opened it (an agent or another app wrote it). ${what === 'export' ? how : 'Save replaces that version with yours.'}`;
-  return ask(exists ? `Replace ${name}?` : `${name} changed on disk`, text, [
-    { label: 'Cancel', value: 'cancel' }, { label: 'Save As…', value: 'saveas', primary: true },
-    { label: 'Replace it', value: 'replace', danger: true }], about);
+  return ask(exists ? `Replace ${name}?` : `${name} changed on disk`, text + loss, buttons, about);
 }
 
 function suggestedSave() {
@@ -2082,8 +2116,12 @@ async function saveAs() {
 }
 
 /** Save As to a path. opts.replace: a file already there may be replaced (the Mac app's save panel asked). Without
- *  it the server refuses an existing file ({exists}) and the page asks first. opts.doc: the document the Save As was
- *  started for (the server saves nothing when another one is open by then, whoever opened it). */
+ *  it the server refuses an existing file ({exists, seen}) and the page asks first. A glTF there with a skeleton,
+ *  which Chimera3D cannot keep, is refused even with replace ({exists, rig, seen}: the save panel's question does not
+ *  say what would be lost), and so is a file that changed after its question or while it was written ({exists, again,
+ *  seen}): the page asks, and its Replace sends opts.seen (that file as the question saw it; changed since, it is
+ *  asked about again). opts.doc: the document the Save As was started for (the server saves nothing when another one
+ *  is open by then, whoever opened it). */
 async function saveAsPath(path, opts = {}) {
   path = String(path || '').trim();
   if (!path) return null;
@@ -2101,7 +2139,8 @@ async function saveAsPath(path, opts = {}) {
       S.saveAsBusy = asked || null;
       let res;
       try {
-        res = await api('/api/save-as', { path, replace: !!opts.replace, ...(asked ? { doc: asked } : {}) });
+        res = await api('/api/save-as', { path, replace: !!opts.replace, ...(opts.seen ? { seen: opts.seen } : {}),
+          ...(asked ? { doc: asked } : {}) });
       } finally {
         S.saveAsBusy = null;
       }
@@ -2115,7 +2154,7 @@ async function saveAsPath(path, opts = {}) {
       if (res.doc) mergeDoc(res.doc);
       settleSwitch();                                       // (a change seen while it was written: this, or another)
       closeStaleQuestion();                                 // (another document was opened meanwhile: now it is known)
-      if (res.exists && !opts.replace) return { ...res, asked };     // (asked below)
+      if (res.exists && (!opts.replace || res.rig || res.again)) return { ...res, asked };     // (asked below)
       await reloadNow().catch(() => {});
       const where = res.path || path;
       const show = { label: S.macKeys ? 'Show in Finder' : 'Show the file', run: () => reveal(where) };
@@ -2132,12 +2171,18 @@ async function saveAsPath(path, opts = {}) {
       return res;
     } finally { busy(-1); }
   });
-  if (r && r.exists && !opts.replace) {
+  if (r && r.exists && (!opts.replace || r.rig || r.again)) {
     const shown = r.path || path;
-    const v = await ask(`Replace ${basename(shown)}?`, `${shown} already exists. Saving replaces it.`, [
+    const nm = basename(shown);
+    // (its Replace holds only for that file as this question saw it, r.seen: a skeleton there is lost too)
+    const head = r.again ? `${shown} changed on disk again after you chose Replace (or while it was being saved), so `
+      + 'nothing was written.' : `${shown} already exists.`;
+    const text = r.rig ? `${head} ${rigLoss(r.rig, 'It')}` : `${head} Saving replaces it.`;
+    const title = r.again ? `${nm} changed on disk again` : r.rig ? `Replace ${nm} with a plain mesh?` : `Replace ${nm}?`;
+    const v = await ask(title, text, [
       { label: 'Cancel', value: 'cancel', primary: true }, { label: 'Replace', value: 'ok', danger: true }],
     { doc: r.asked || undefined });
-    if (v === 'ok') return saveAsPath(shown, { replace: true, doc: r.asked });
+    if (v === 'ok') return saveAsPath(shown, { replace: true, doc: r.asked, ...(r.seen ? { seen: r.seen } : {}) });
   }
   return r;
 }
@@ -2158,20 +2203,25 @@ async function exportTo(target, obj, opts = {}) {
       if (opts.force) {
         body.force = true;
         if (opts.seen) body.seen = opts.seen;
+        if (opts.answers) body.answers = opts.answers;          // (every question this export's Replaces answered)
       }
       const res = await api('/api/export', body);
       const about = res.key || asked;
       if (res.doc) mergeDoc(res.doc);
       scheduleReload(0);                                    // (its line in the history)
-      // (asked below; a forced export refused: the file changed again after its question)
-      if (!res.ok && res.conflict) return { ...res, asked: about, again: !!(res.again || opts.force) };
+      // (asked below; a forced export refused because a file changed again after its question says so itself: again)
+      if (!res.ok && res.conflict) return { ...res, asked: about, again: !!res.again };
       report(res, { undoable: false }, null, about);
       return res;
     } finally { busy(-1); }
   });
   if (r && !r.ok && r.conflict) {
     const v = await askConflict(r, 'export');
-    if (v === 'replace') return exportTo(target, obj, { force: true, doc: r.asked, seen: r.seen });
+    // (an export can write several such files: each Replace adds its answer to the ones before, as the server gives
+    // them back)
+    const before = r.answers && typeof r.answers === 'object' ? r.answers : (opts.answers || {});
+    const answers = { ...before, ...(r.seen && typeof r.path === 'string' ? { [r.path]: r.seen } : {}) };
+    if (v === 'replace') return exportTo(target, obj, { force: true, doc: r.asked, seen: r.seen, answers });
     if (v === 'saveas') saveAs();
   }
   return r;
@@ -3896,7 +3946,7 @@ const SAVE_FORMATS = [
   ['.spz', 'SPZ splats (.spz)'], ['.splat', 'Splats (.splat)'],
 ];
 
-const FD = { mode: 'open', where: 'recent', folder: null, files: [], pick: null, req: 0, loading: null };
+const FD = { mode: 'open', where: 'recent', folder: null, files: [], pick: null, req: 0, loading: null, saving: false };
 
 /** The Studio's Open / Save As dialog. start: the place to show first in Open (a place key: 'recent', 'chimera',
  *  'out' ...). In the Mac app, Open also has "Choose a file…" (the system's panel). */
@@ -4076,18 +4126,21 @@ async function fileDialogOk() {
   const fmtExt = $('#files-format').value;
   if (!OPENABLE.includes(extOf(name))) name += fmtExt;
   const path = `${folder}/${name}`;
-  // (a quick question when the listing shows it; the server checks the real folder in any case and asks then). Both
-  // are about the document this Save As was started for: saved only while it is still the open one
+  // (a file already there is asked about once, by saveAsPath: the server looks at the real file, and says what would
+  // be lost, such as a skeleton, and its Replace holds only for that file as the question saw it). About the document
+  // this Save As was started for: saved only while it is still the open one. The dialog stays while it is asked
+  // about: Cancel there goes back to it, to pick another name
+  if (FD.saving) return;
   const doc = S.saveAsDoc || docId(S.state && S.state.doc) || null;
-  let replace = false;
-  if (FD.files.some((f) => f.path === path) && path !== docPath()) {
-    const v = await ask(`Replace ${name}?`, `${path} already exists. Saving replaces it.`, [
-      { label: 'Cancel', value: 'cancel', primary: true }, { label: 'Replace', value: 'ok', danger: true }], { doc });
-    if (v !== 'ok') return;
-    replace = true;
+  FD.saving = true;
+  let r;
+  try {
+    r = await saveAsPath(path, { replace: false, doc });
+  } finally {
+    FD.saving = false;
   }
+  if (r && !r.ok && r.exists) { FD.note(`${name} was not replaced: pick another name, or save again.`); return; }
   $('#dlg-files').close();
-  saveAsPath(path, { replace, doc });
 }
 
 function setupFileDialog() {
@@ -4620,6 +4673,8 @@ export function boot() {
         if (S.prefs && S.prefs.send) await Promise.race([S.prefs.send(), new Promise((r) => setTimeout(r, 1000))]);
         return ok;
       },
+      /** A question is on screen or waiting for its turn (Save's, say, while the app waits to quit). */
+      asking: () => S.askCount > 0,
     };
 
     /** Before the window closes or the app quits: {dirty, name, kind, doc}, once what is being typed is committed and
