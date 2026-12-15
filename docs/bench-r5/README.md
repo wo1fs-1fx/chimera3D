@@ -210,6 +210,31 @@ Found:
 - **`open` names an object after the file's node.** Every prop Chimera makes is called "asset", while `import <file> <name>` names it. The Studio could name a model document's object after its file ("crate") when the node's name is generic.
 - **`export` with no target names one anyway:** it says *"exported asset for blender"*.
 
+## The Studio in Chimera's real app: eight edits by hand
+
+Later on Dec 14 the editor was driven in Chimera's own app the way a person uses it, in a hidden Chrome. The game came from five shelf models, and each edit was typed in the Studio's command box, saved, checked on disk where the game loads it, then put back. 9 of 10 checks came out as wanted:
+
+| edit | result |
+|---|---|
+| `color asset red` on a textured crate | passed: plain red, texture removed |
+| `decimate asset 2000` on the crate | passed: 7,999 → 1,999 triangles, still textured, same height |
+| `fit asset 2.79 height` on a wagon | passed: 1.469 → 2.79 m tall |
+| the same, with the shelf's copy too | passed |
+| `fit character 1.6 height` on the rigged ranger | passed as a mesh. The Studio asked before dropping the 65 bones and 20 animations, and the reply said so. |
+| the game's file changed after the editor opened it | passed: Chimera asked first, then wrote over it |
+| unsaved changes, then closing the window | passed |
+| **`rotate asset z 180` on a rifle whose grip is at the origin** | **failed**: the same as item 2 above. The box stayed the same, so it turned about its centre and the grip moved off the origin. |
+
+File sizes after a save, from the real files (item "Saving makes files bigger" above):
+
+| model | before | after |
+|---|---|---|
+| rifle | 352,836 bytes | 1,085,084 bytes (3.1x) |
+| wagon | 1,003,508 bytes | 2,306,564 bytes (2.3x) |
+| crate, recoloured (texture removed) | 400,268 bytes | 304,060 bytes |
+
+A game reloads its models after each save, so each one downloads the bigger files.
+
 ## Checking it again
 
 The bench stays on the Studio, in `~/chimera-tools/chimera3d-bench`. Once your changes are on a branch, it runs again as R6 on the same five models and is compared with this run. Each item above names its jobs.
