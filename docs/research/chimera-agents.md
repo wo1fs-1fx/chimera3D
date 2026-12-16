@@ -14,7 +14,7 @@ contract below is quoted or pinned to a file and line so it can be implemented w
 | Blender here | `/Applications/Blender.app`, 5.2.2 (the only one; not on PATH). Chimera finds it there (`app/tools.go:341-396`). |
 | Hardware | Apple M4 Pro, 24 GiB RAM. In the user's own notes this Mac is very likely "FX1" (the Mac with bonsai 27B and qwen3.5 2B: `~/Desktop/Mixxer/agent/toolkit/MIXXER_IN_CHIMERA.md`). |
 | Also read (the user's own, outside the Chimera repo) | `~/Desktop/Mixxer/agent/toolkit/MIXXER_TOOLS.md`, `MIXXER_IN_CHIMERA.md`, `tests/model_check.py`. The GitHub clone `refs/Mixxer` (v56, `d4673bf`, Nov 30) has **no** `agent/toolkit/`; the local checkout `~/Desktop/Mixxer` does, and Chimera's built-in Mixxer Head requires it (`app/heads/mixxer/run.py:109-121`). Tell the Mixxer research agent. |
-| Measured here | Four small probes of the three local models (section 1.10). Scripts and raw results: `/Users/fxfx/Desktop/Chimera3D/docs/research/probes/chimera-agents/`. |
+| Measured here | Four small probes of the three local models (section 1.10). Scripts and raw results: `~/Desktop/Chimera3D/docs/research/probes/chimera-agents/`. |
 
 ---
 
@@ -503,7 +503,7 @@ the same: `"tools": [...]` in, `message.tool_calls[].function.{name, arguments}`
 
 ### 1.10 Measured on this Mac: native tools vs JSON vs command lines
 
-Probe scripts: `/Users/fxfx/Desktop/Chimera3D/docs/research/probes/chimera-agents/probe*.py` (stdlib; results
+Probe scripts: `~/Desktop/Chimera3D/docs/research/probes/chimera-agents/probe*.py` (stdlib; results
 `*.json` beside them). One sample each, temperature 0, thinking off where the model has it, `num_ctx` 8192.
 Indicative, not rates. Three requests: P1 "Make the car about 4 meters long, paint it red, and cut it down to
 5000 triangles. Then save it as a GLB." (4 calls), P2 "Turn the statue 90 degrees around the vertical axis and
@@ -1065,7 +1065,7 @@ before the next one."
 
 ## Appendix B. Probe files
 
-`/Users/fxfx/Desktop/Chimera3D/docs/research/probes/chimera-agents/`: `probe.py` (8 tools, formats A/B/C),
+`~/Desktop/Chimera3D/docs/research/probes/chimera-agents/`: `probe.py` (8 tools, formats A/B/C),
 `probe2.py` (32 tools, one turn), `probe3.py` (32 tools, loop), `probe4.py` (Chimera's Head-options path);
 results `results_small.json` (qwen3.5:2b and hydra:1.0, probe 1), `results_bonsai.json`, `results32.json`,
 `results_loop.json` (probe 4 printed only; numbers in 1.10). Run with `python3 -I probeN.py [model …]` while

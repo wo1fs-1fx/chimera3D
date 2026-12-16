@@ -625,7 +625,7 @@ Through the MCP door (`execute_blender_code`) with a song already open:
 
 ```python
 import sys, importlib, bpy
-sys.path.insert(0, '/Users/fxfx/Desktop/Mixxer/agent')
+sys.path.insert(0, '/Users/<you>/Desktop/Mixxer/agent')
 import mixxer_kit as mk; importlib.reload(mk)
 mk.put_on('CC_MEMORYSCAN')                      # or 'CC_POINTSCAN', 'BN_PIXELHAND', 'BN_PENTAGON'
 r1 = mk._op(bpy.ops.mixxer.load_model, 'EXEC_DEFAULT', filepath='/path/<slug>__mesh.glb')

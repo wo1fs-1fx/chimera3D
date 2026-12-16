@@ -61,7 +61,7 @@ Short paths used below:
 | Other bundled modules (import OK) | zstandard 0.25.0, requests 2.32.3, OpenImageIO 3.1.13.1, PyOpenColorIO 2.5.0, MaterialX 1.39.4, pxr (USD), openvdb, tomllib, tomli_w 1.2.0, Cython 3.0.11, sqlite3, ssl, ctypes, multiprocessing, concurrent.futures |
 | Not bundled | PIL, scipy, cv2, torch, onnxruntime (all `ModuleNotFoundError`) |
 | `bpy.app.online_access` | `False` (factory startup) |
-| User resource dir | `/Users/fxfx/Library/Application Support/Blender/5.2` (the user's real config, which has extensions installed; probes never wrote there) |
+| User resource dir | `~/Library/Application Support/Blender/5.2` (the user's real config, which has extensions installed; probes never wrote there) |
 | `bpy.utils.user_resource('EXTENSIONS')` | `.../Blender/5.2/extensions` |
 | `bpy.utils.resource_path('LOCAL')` | `/Applications/Blender.app/Contents/Resources/5.2` |
 

@@ -1,4 +1,17 @@
-# Chimera3D
+# chimera3D
+
+<p align="center">
+  <img src="docs/images/chimera3d-icon.png" width="160" alt="Chimera3D icon: three silver triangles, all selected in orange, around red, green and blue axes, on a dark tile">
+</p>
+
+<p align="center"><strong>A 3D workspace that small local AI models drive with short commands, and a Studio for people to fix up what the models made.</strong></p>
+
+Chimera3D is part of the Chimera family of apps,
+[Chimera](https://chimera.engineering).
+
+![Chimera3D Studio on the agents' scene: the CHIMERA logo selected with move arrows, a low-poly rock, a crate, a glass orb on a pedestal, a gold ring and a pink-to-blue point cloud. The objects are listed on the left, the logo's transform and chrome material are on the right, and History below lists an agent's change and then the hand edits, each as a c3d command](docs/images/studio.png)
+
+<sub>The screenshots show a demo scene made with c3d commands.</sub>
 
 A small 3D workspace that local AI models (2B-9B, through Ollama) and people drive with short commands
 instead of Blender Python: `c3d decimate rock 0.3`, `c3d export rock mixxer`. It is pure Python (numpy and
@@ -7,6 +20,10 @@ that Mixxer (the song -> audio-visualizer app built on Blender 5.2.2) and plain 
 
 It plugs into Chimera (the local-AI harness) three ways: its own agent loop (`c3d agent`), two Chimera
 Heads (`heads/`), and a Blender extension (`blender/`).
+
+**Chimera3D Studio** is the window for people (in a browser or as a Mac app): see what agents made as they
+make it, then move, turn, resize, delete, recolour, light and save it, with every change shown as a
+c3d command. It can also be embedded in other harnesses. See [docs/STUDIO.md](docs/STUDIO.md).
 
 ## Install
 
@@ -65,6 +82,17 @@ The scene lives in one file, `<data>/scenes/scene.c3d` (or `--scene PATH`, or `$
 already in the current folder is used as before), saved after every command (`do "a; b"` and
 `run steps.txt` save once); `undo` goes back up to 3 saves. Results are one to three lines of facts; `--json`
 prints them as JSON. Conventions: metres, Z up, the front faces -Y (as in Blender and Mixxer).
+
+## Chimera3D Studio
+
+Open the agents' scene, a model file or a 3D result from a Chimera chat, and fix it by hand. Select an object to
+move, turn or resize it with handles, change its colour and material, or clean up a mesh. A point cloud gets its
+own tools: point size, fewer points, strays removed, a crop. Render makes a preview picture with the scene's own
+lights. History lists each change as its c3d command. [docs/STUDIO.md](docs/STUDIO.md) has the rest.
+
+![Chimera3D Studio with the point cloud selected: rotate rings around it, and on the right its point tools: point size, fewer points, strays and a crop](docs/images/studio-points.png)
+
+![The Render a preview window over the Studio: the demo scene rendered from three-quarter view under the scene's pink and blue neon lights, with Show in Finder and Download below](docs/images/studio-render.png)
 
 ## The pipeline across Chimera computers
 
