@@ -680,3 +680,14 @@ body.embed .brand { display: none; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.001s !important; transition-duration: 0.001s !important; }
 }
+
+/* the rig tools (a rigged mesh's bones and weights) */
+.rig-box { display: flex; flex-direction: column; gap: 7px; }
+.rig-box[hidden] { display: none; }
+.rig-time { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 11px; white-space: nowrap; min-width: 64px; text-align: right; }
+.rig-nudge { display: grid; grid-template-columns: 14px repeat(4, minmax(0, 1fr)); gap: 4px; align-items: center; }
+.rig-nudge .ax { font-weight: 600; font-size: 11px; text-align: center; }
+.rig-nudge .ax.x { color: var(--x); }
+.rig-nudge .ax.y { color: var(--y); }
+.rig-nudge .ax.z { color: var(--z); }
+.rig-nudge .btn { padding: 0 2px; }

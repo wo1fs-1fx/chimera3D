@@ -171,6 +171,10 @@ MAX_TOOLS = 16
 RESULT_MAX = 700               # characters of one tool result sent back (help and lists: LONG_RESULT_MAX)
 LONG_RESULT_MAX = 2000
 LONG_RESULT_CMDS = {"help", "campresets", "recipes", "recipe", "formats", "list", "info", "models"}
+# Groups of commands people drive by hand, never offered to the models: the Rig section's bones and weights (bone,
+# bones, weights, straighten: chimera3d/ops/rig_ops.py), which need the mesh in view. Left out of the agent's sheet,
+# its c3d tool's list and reroutes, so its prompts are what they were without them; typed in the c3d tool, they run.
+HAND_GROUPS = ("rig",)
 NOT_HERE = {"agent": "the agent cannot start another agent",
             "ask": "ask is a words parser for Chimera Heads; call the commands themselves",
             "tools": "tools prints JSON schemas; you already have the tools"}
@@ -460,7 +464,7 @@ def c3d_tool(tool_cmds: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         {"undo", "recipe", "recipes"}
     names = [n for n in FREQUENT if n in R.COMMANDS and n not in tools] + \
         [c.name for c in R.ordered_commands() if c.name not in tools and c.name not in FREQUENT
-         and c.group != "help"]
+         and c.group != "help" and c.group not in HAND_GROUPS]
     return {"type": "function", "function": {
         "name": "c3d",
         "description": "Run one Chimera3D command line, for every command without a tool of its own: "
@@ -759,7 +763,7 @@ def _reroute(cmd: R.Command, args: Dict[str, Any]) -> Optional[R.Command]:
         return None
     best = None
     for c in R.ordered_commands():
-        if c is cmd or c.name in NOT_HERE or c.group == "help":
+        if c is cmd or c.name in NOT_HERE or c.group == "help" or c.group in HAND_GROUPS:
             continue
         names = {a.name.lower().replace("-", "_") for a in c.args if not a.hidden}     # (x/y/z: never to add)
         req = {a.name.lower().replace("-", "_") for a in c.args if a.required and a.type != "obj"}
@@ -2961,7 +2965,7 @@ def pose_hints(request: str, obj: str = "<obj>") -> List[str]:
 def system_prompt(session, request: str = "") -> str:
     from .ops import recipes as RC
     sc = session.scene
-    lines = [RULES, "", "Commands (for the c3d tool):", R.cheat_sheet()]
+    lines = [RULES, "", "Commands (for the c3d tool):", R.cheat_sheet(leave_out=HAND_GROUPS)]
     rec: Dict[str, Any] = {}
     try:
         rec = RC.load_recipes()

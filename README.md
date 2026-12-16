@@ -87,8 +87,10 @@ prints them as JSON. Conventions: metres, Z up, the front faces -Y (as in Blende
 
 Open the agents' scene, a model file or a 3D result from a Chimera chat, and fix it by hand. Select an object to
 move, turn or resize it with handles, change its colour and material, or clean up a mesh. A point cloud gets its
-own tools: point size, fewer points, strays removed, a crop. Render makes a preview picture with the scene's own
-lights. History lists each change as its c3d command. [docs/STUDIO.md](docs/STUDIO.md) has the rest.
+own tools: point size, fewer points, strays removed, a crop. A rigged character gets a Rig section: play its
+animations, fit its bones into the mesh, paint its skin weights, and straighten an A-pose into its T-pose. Render
+makes a preview picture with the scene's own lights. History lists each change as its c3d command.
+[docs/STUDIO.md](docs/STUDIO.md) has the rest.
 
 ![Chimera3D Studio with the point cloud selected: rotate rings around it, and on the right its point tools: point size, fewer points, strays and a crop](docs/images/studio-points.png)
 
@@ -119,7 +121,7 @@ Big files stay on the data folder (the SSD on the main Mac); a recipe's folder i
 
 ## Commands
 
-`c3d help` prints all 78; `docs/AGENTS.md` is the short guide written for models.
+`c3d help` prints all 82; `docs/AGENTS.md` is the short guide written for models.
 
 | group | commands |
 |---|---|
@@ -127,6 +129,7 @@ Big files stay on the data folder (the SSD on the main Mac); a recipe's folder i
 | shapes, text | `add <shape>` (cube sphere ico cylinder cone torus plane ...), `text <words>` |
 | edit | `move` `rotate` `scale` `fit` `size` `center` `ground` `upaxis` `face` `apply` `unrig` `duplicate` `array` `join` `separate` `delete` `rename` `hide` `show` |
 | mesh | `decimate` `lowpoly` `clean` `merge` `normals` `fill-holes` `smooth` `subdivide` `solidify` `mirror` `cut` `noise` |
+| rig (by hand) | `bones` `bone` (turn, move) `weights` (auto, paint, smooth, give, mirror, clean) `straighten`: a rigged character's bones and skin weights, as the Studio's Rig section edits them (not offered to the agent's models) |
 | colour | `color` `gradient` `material` (matte glossy metal chrome gold glass neon toon unlit ...) `texture` `world` |
 | light, camera | `light` `lights <rig>` `camera` `cammove <preset>` (62 beat-synced moves: all 52 of Mixxer's BPM, cameras-only and Eduard moves plus 10 basic ones; `campresets` lists the main 41, `campresets more` the other 21, `campresets every` all) `campresets` `camexport` `camclear` |
 | points, splats | `sample` `downsample` `denoise` `crop` `pointsize` `points-to-mesh` `to-points` `splat-tune` |

@@ -13,7 +13,10 @@ matrix from the summary):
 
     mesh     positions f32x3, normals f32x3, colors u8x4 (sRGB, only with vertex colours), uvs f32x2 (only with a
              texture), indices u32x1 (triangles, grouped by material: "groups" [{start, count, material}],
-             start/count in indices), "smooth"
+             start/count in indices), "smooth"; a mesh with a kept skeleton (chimera3d/rig.py) also joints u16x4,
+             weights f32x4, clip_times f32 and clip_values f32, and, when its bind pose is not its rest pose (fitted
+             bones), bind_positions and bind_normals f32x3 (the mesh as bound, for the Rig tools), with its skeleton
+             and animations in "rig" (rig_part)
     points   positions f32x3, colors u8x4 (sRGB), radii f32x1 (object units; absent: "point_size")
     splats   positions f32x3, scales f32x3 (std devs, object units), rotations f32x4 (w,x,y,z),
              colors u8x4 (sRGB + opacity)
@@ -52,7 +55,7 @@ def _finite(a: np.ndarray, fill: float = 0.0) -> np.ndarray:
 def _pack(header: Dict[str, Any], buffers: List[Tuple[str, np.ndarray, str, int]]) -> bytes:
     parts, offset, table = [], 0, {}
     for name, arr, typ, size in buffers:
-        dt = {"f32": "<f4", "u32": "<u4", "u8": "u1"}[typ]
+        dt = {"f32": "<f4", "u32": "<u4", "u16": "<u2", "u8": "u1"}[typ]
         raw = np.ascontiguousarray(arr, dtype=dt).tobytes()
         count = len(raw) // (np.dtype(dt).itemsize * size) if size else 0
         table[name] = {"offset": offset, "type": typ, "size": size, "count": count}
@@ -118,6 +121,8 @@ def encode(scene: Scene, obj: Obj, fingerprint: str = "", limit: Optional[int] =
         bufs.append(("indices", faces.astype(np.uint32).reshape(-1), "u32", 1))
         head.update(groups=groups, smooth=bool(getattr(d, "smooth", True)), verts=int(n), faces=int(len(faces)),
                     has_colors=cols is not None)
+        if scene.rig_of(obj) is not None:
+            rig_part(scene, obj, head, bufs)
         return _pack(head, bufs)
     if obj.kind == "points" and d is not None:
         total = len(d.positions)
@@ -146,6 +151,66 @@ def encode(scene: Scene, obj: Obj, fingerprint: str = "", limit: Optional[int] =
         head.update(splats=int(total), shown=int(len(pos)), total=int(total))
         return _pack(head, bufs)
     return _pack(head, [])
+
+
+def rig_part(scene: Scene, obj: Obj, head: Dict[str, Any], bufs: List) -> None:
+    """A rigged mesh's skin for the page (chimera3d/rig_edit.py's Skeleton, in the object's own space): buffers joints
+    (u16x4) and weights (f32x4), the mesh as bound (bind_positions, bind_normals) when that is not its rest pose, the
+    skeleton in head['rig'] (nodes parents first, parents, rest as 10 floats a node, joints, bind as 16 row-major
+    floats a joint, top) and every animation (each channel: node, path 0 t/1 r/2 s, interpolation 0 LINEAR/1 STEP/2
+    CUBICSPLINE, first time, keys, first value, into the clip_times and clip_values buffers). Nothing for a skeleton
+    the rig tools cannot edit."""
+    from .. import rig_edit as RE
+    from ..scene import C3DError
+    try:
+        sk = RE.skeleton(scene, obj)
+        bind_p, bind_n, moved = RE.bind_pose(scene, obj)
+    except (C3DError, ValueError, np.linalg.LinAlgError):
+        return
+    d = obj.data
+    bufs.append(("joints", np.asarray(d.joints, np.uint16), "u16", 4))
+    bufs.append(("weights", _finite(d.weights), "f32", 4))
+    if moved.any():
+        bufs.append(("bind_positions", _finite(bind_p), "f32", 3))
+        if bind_n is None:                       # (no normals of its own: the page shades the mesh as bound by its own)
+            from ..scene import Mesh
+            try:
+                bind_n = Mesh(positions=bind_p, faces=d.faces).vertex_normals()
+            except C3DError:
+                bind_n = None
+        if bind_n is not None:
+            bufs.append(("bind_normals", _finite(bind_n), "f32", 3))
+    clips, times, values, toff, voff = [], [], [], 0, 0
+    for c in sk.clips:
+        ch = np.asarray(c.channels, dtype=np.int64).copy()
+        if len(ch):
+            ch[:, 3] += toff
+            ch[:, 5] += voff
+        clips.append({"name": c.name, "start": c.start, "end": c.end, "channels": ch.reshape(-1).tolist()})
+        times.append(c.times)
+        values.append(c.values)
+        toff += len(c.times)
+        voff += len(c.values)
+    if times:
+        bufs.append(("clip_times", _finite(np.concatenate(times)), "f32", 1))
+        bufs.append(("clip_values", _finite(np.concatenate(values)), "f32", 1))
+    head["rig"] = {"nodes": list(sk.nodes), "parents": [int(x) for x in sk.parents],
+                   "rest": [float(x) for x in np.nan_to_num(sk.rest).reshape(-1)],
+                   "joints": [int(x) for x in sk.joints],
+                   "bind": [float(x) for x in np.nan_to_num(sk.bind).reshape(-1)],
+                   "top": [float(x) for x in np.nan_to_num(sk.top).reshape(-1)], "clips": clips}
+
+
+def rig_summary_of(scene: Scene, o: Obj) -> Optional[Dict[str, Any]]:
+    """What the page's rig panel lists (small): bones (names, parents as joint numbers, mirror partners), animations,
+    the bones fitted since the mesh was bound, the end markers (rig_edit.studio_summary). None for no kept skeleton."""
+    if o.kind != "mesh" or scene.rig_of(o) is None:
+        return None
+    from .. import rig_edit as RE
+    try:
+        return RE.studio_summary(scene, o)
+    except Exception:  # noqa: BLE001 - a skeleton that cannot be shown: the mesh is drawn as it is
+        return None
 
 
 def _jsonable_small(v):
@@ -196,6 +261,9 @@ def summary(scene: Scene, prints: Dict[str, str]) -> Dict[str, Any]:
         if o.kind == "mesh" and o.data is not None:
             item["has_colors"] = o.data.colors is not None
             item["smooth"] = bool(getattr(o.data, "smooth", True))
+            rs = rig_summary_of(scene, o)
+            if rs is not None:
+                item["rig"] = rs                     # (its kept skeleton: the Rig section's bones and weights)
         if o.kind in ("points", "splats") and o.data is not None:
             item["has_colors"] = _varied(getattr(o.data, "colors", None), prints.get(name, ""))
         if o.kind == "light" and o.data is not None:

@@ -196,6 +196,22 @@ own between launches). Numbers JSON cannot carry (NaN, Infinity) are refused the
   colours off; the other looks keep a texture), world colour and strength, light rigs
   (studio soft rim club neon sunset dark), lights (add, power, colour, size, angle), a camera's lens (the camera renders
   use stays the same: `camera <name> --lens <mm> --keep-active`).
+* **Rig** (a rigged mesh, with the skeleton, weights and animations it keeps: chimera3d/rig.py; the edits:
+  chimera3d/rig_edit.py): the Rig section has four views. **Look** is the plain view: the mesh as it is kept, exported
+  and saved (its rest pose). **Pose** plays an animation (or shows the rest pose, the T-pose they start from), skinned
+  in the page. **Bones** shows the skeleton and the mesh as it was bound to it: drag a joint and the bone above it
+  swings about its own joint (Turn), or the joint itself moves (Move joint: the pivot moves, the mesh stays), each a
+  `bone` command; with a bone picked, R or G does the same from the keyboard (X, Y, Z keep to an axis, click or Enter
+  keeps it, Esc cancels), and the panel's buttons turn by 5 degrees or move by 1 cm. A turned bone fits the skeleton
+  into the mesh: the animations stay as they are, and the rest pose (Look, Pose) bends the mesh to the bones. **Weights**
+  colours the mesh as bound by the picked bone's weights and paints them (a drag paints; Shift-click picks a joint; each
+  stroke is one `weights ... paint` command), works them out from the bones (`weights auto`: bone heat), smooths them,
+  gives a bone's weights to its parent or takes its children's (a mitten hand), and copies one side onto the other.
+  **Both sides** mirrors every bone edit and stroke (hand_l and hand_r). **Straighten into the rest pose** binds the
+  mesh in the T-pose the fitted bones bend it into (an A-pose character: fit the arm bones down onto the arms, weights
+  from bones, straighten). Save writes the rigged file back (skeleton, weights, animations, node names), fitted or
+  straightened. Every mesh of one character (one skeleton) changes with a bone edit. The bone and weights commands
+  are for people: the agent's models are not offered them.
 * **Add**: shapes, 3D text, lights, a camera.
 * **Out**: Export the whole scene (or only the selected object) for Blender, Mixxer or the web, into `<data>/out` (in
   the app, File > Export exports the whole scene); an export that would write over the model file you have open asks
@@ -227,8 +243,8 @@ python -m chimera3d.studio [FILE] --no-browser --port 0 [--parent-pipe] [--allow
 
 | call | does |
 |---|---|
-| `GET /api/state` | the document (`doc`: kind, name, source, scene, dirty, version, can_undo, can_redo, problem, source_conflict, was (its keys before your own Save As, newest last; cleared when another document opens) ...), the scene summary (objects with transforms, bounds, world matrices, materials, lights, cameras; `name_in_file`: what the file it came from calls an object, where that differs, and what a written glTF calls it), menus, `history` (below), `copy`, `places`, `chimera_looked` |
-| `GET /api/geometry/<object>[?max=N]` | one object's geometry: a small binary format (`chimera3d/studio/geometry.py` describes it) |
+| `GET /api/state` | the document (`doc`: kind, name, source, scene, dirty, version, can_undo, can_redo, problem, source_conflict, was (its keys before your own Save As, newest last; cleared when another document opens) ...), the scene summary (objects with transforms, bounds, world matrices, materials, lights, cameras; `name_in_file`: what the file it came from calls an object, where that differs, and what a written glTF calls it; `rig` on a mesh whose skeleton is kept: `{bones, parents, mirror, clips: [{name, start, end}], fitted, leaves}`, its skin's bone names, each bone's parent and other side as bone numbers, the animations, the bones fitted since it was bound and the end markers: a harness can tell from `rig.bones` that the Studio keeps the skeleton), menus, `history` (below), `copy`, `places`, `chimera_looked` |
+| `GET /api/geometry/<object>[?max=N]` | one object's geometry: a small binary format (`chimera3d/studio/geometry.py` describes it; a rigged mesh's also carries its skin, skeleton and animations for the Rig section, and the mesh as bound when that is not its rest pose) |
 | `GET /api/image/<name>` | one of the scene's pictures (textures), typed by its bytes (png, jpeg, webp, gif; else `application/octet-stream`) |
 | `GET /api/file?path=` | a file this run wrote, or one under `<data>/renders` or `<data>/out` (to show a render) |
 | `GET /api/files?where=recent\|out\|chimera\|downloads\|home` | scenes and models to open; `?path=<folder>` lists that folder (`~` works; the reply's `folder` is absolute) |

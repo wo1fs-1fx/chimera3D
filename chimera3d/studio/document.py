@@ -364,7 +364,7 @@ def quote(value: str) -> str:
 
 def fingerprint(obj, scene: Optional[Scene] = None) -> str:
     """A short hash of everything an object's geometry blob holds (what the viewer fetches again when it
-    changes): its arrays, and the materials and textures its blob names (groups, uvs)."""
+    changes): its arrays, the materials and textures its blob names (groups, uvs), and its kept skeleton."""
     h = hashlib.blake2b(digest_size=8)
     h.update(obj.kind.encode())
     data = obj.data
@@ -381,6 +381,11 @@ def fingerprint(obj, scene: Optional[Scene] = None) -> str:
     for extra in ("point_size", "smooth"):
         if hasattr(data, extra):
             h.update(repr(getattr(data, extra)).encode())
+    if scene is not None and obj.kind == "mesh":      # (a kept skeleton travels in the blob too: a bone edit can
+        from ..rig_edit import blob_print             # leave the vertices as they were)
+        rp = blob_print(scene, obj)
+        if rp:
+            h.update(f"|rig:{rp}".encode())
     for m in obj.materials:
         mat = scene.materials.get(m) if scene is not None else None
         h.update(f"|{m}:{mat.texture if mat is not None else ''}".encode())

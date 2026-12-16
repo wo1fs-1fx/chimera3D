@@ -8,7 +8,8 @@
 
 Only the text between the two markers is written; the rules and the examples around it are kept as they
 are. Commands that are about the setup rather than the scene (doctor, tools, version, ask, agent) are left
-out; 'help <command>' shows any of them.
+out, and so are those people drive by hand (agent.HAND_GROUPS: the Rig section's bones and weights); 'help
+<command>' shows any of them.
 """
 from __future__ import annotations
 
@@ -54,8 +55,9 @@ def sheet() -> str:
     lines = []
     group = None
     brief = []
+    from chimera3d.agent import HAND_GROUPS
     for c in R.ordered_commands():
-        if c.name in SKIP:
+        if c.name in SKIP or c.group in HAND_GROUPS:
             continue
         if c.name in BRIEF:
             brief.append(c.name)

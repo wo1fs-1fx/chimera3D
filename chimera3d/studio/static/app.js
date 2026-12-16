@@ -361,6 +361,20 @@ export const cmd = {
   denoise: (n, strength) => `denoise ${quoteWord(n)} ${num(strength)}`,
   crop: (n, region, values, invert) => `crop ${quoteWord(n)} ${quoteWord(region)}` +
     (String(values ?? '').trim() ? ' ' + amountArg(values) : '') + (invert ? ' --invert' : ''),
+  // the rig tools (chimera3d/ops/rig_ops.py)
+  boneTurn: (n, bone, axis, deg, mirror) => `bone ${quoteWord(n)} ${quoteWord(bone)} turn ${vecStr(axis, 5)} ${num(deg, 3)}` +
+    (mirror ? ' --mirror' : ''),
+  boneMove: (n, bone, d, mirror) => `bone ${quoteWord(n)} ${quoteWord(bone)} move ${vecStr(d, 5)}${mirror ? ' --mirror' : ''}`,
+  weightsPaint: (n, bone, p) => `weights ${quoteWord(n)} paint ${quoteWord(bone)} --mode ${p.mode} --radius ${num(p.radius, 4)} ` +
+    `--strength ${num(p.strength, 3)}${p.mode === 'set' ? ` --value ${num(p.value, 3)}` : ''} --path ${quoteWord(pathArg(p.path))}` +
+    (p.mirror ? ' --mirror' : ''),
+  weightsAuto: (n, bone, mirror) => `weights ${quoteWord(n)} auto ${bone ? quoteWord(bone) : 'all'}${bone && mirror ? ' --mirror' : ''}`,
+  weightsSmooth: (n, bone) => `weights ${quoteWord(n)} smooth ${bone ? quoteWord(bone) : 'all'}`,
+  weightsGive: (n, bone, to, children, mirror) => `weights ${quoteWord(n)} give ${quoteWord(bone)} --to ${quoteWord(to)}` +
+    (children ? '' : ' --no-children') + (mirror ? ' --mirror' : ''),
+  weightsMirror: (n, side) => `weights ${quoteWord(n)} mirror --to ${side}`,
+  straighten: (n) => `straighten ${quoteWord(n)}`,
+  unrig: (n) => `unrig ${quoteWord(n)}`,
 };
 
 // ---- typed numbers: "1.5", "0,5", "90/4", "2*(1+0.5)", "50cm", "45°", "50%"
@@ -544,6 +558,11 @@ const S = {
   askChain: Promise.resolve(),
   lastTitle: '',
   prefs: null,
+  // the rig tools: the rigged object they are for, what they show, the bone, the clip and the brush
+  rig: { name: null, mode: 'off', bone: -1, mirror: true, clip: -1, t: 0, playing: false, speed: 1, tool: 'turn',
+    brush: { mode: 'add', radius: 0.03, strength: 0.5, value: 1 } },
+  rigUpdaters: [],
+  rigTimeUpdaters: [],
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -1225,6 +1244,10 @@ async function startViewer() {
       onTransformLive: (t) => onViewerTransformLive(t),
       onContextMenu: (e) => onViewerContextMenu(e || {}),
       onHover: (name) => setHover(name),
+      onRigBone: (j) => onRigBone(j),
+      onRigEdit: (ed) => onRigEdit(ed),
+      onRigPaint: (p) => onRigPaint(p),
+      onRigTime: (t) => onRigTime(t),
       onReady: () => { S.viewerReady = true; },
       // textures come with the page's key (an embedded page may not be allowed to keep it in sessionStorage)
       loadImage: async (name) => new Blob([await fetchBinary(`/api/image/${encodeURIComponent(name)}`)]),
@@ -3117,8 +3140,9 @@ function renderProps() {
   if (!body) return;
   const o = activeObject();
   const many = S.selection.length > 1;
-  const key = !S.state ? 'none' : o ? `obj\n${o.name}\n${o.kind}\n${S.selection.length}\n${o.light ? o.light.kind : ''}\n${!!o.text}`
+  const key = !S.state ? 'none' : o ? `obj\n${o.name}\n${o.kind}\n${S.selection.length}\n${o.light ? o.light.kind : ''}\n${!!o.text}\n${!!o.rig}`
     : S.state.scene ? 'scene' : 'scene-unreadable';       // (readable or not: the panel's sections differ)
+  rigFollowSelection();
   if (key !== S.propsKey) {
     S.propsKey = key;
     endPreview();
@@ -3267,9 +3291,260 @@ function objectPanel(o0, many) {
   if (geoKind) out.push(materialSection(o0, get));
   if (o0.kind === 'light') out.push(lightSection(o0, get));
   if (o0.kind === 'camera') out.push(cameraSection(o0, get));
+  if (o0.kind === 'mesh' && o0.rig) out.push(rigSection(o0, get));
   if (o0.kind === 'mesh') out.push(meshSection(o0, get));
   if (o0.kind === 'points' || o0.kind === 'splats') out.push(pointsSection(o0, get));
   return out;
+}
+
+// ============================================================================================ the rig tools
+// A rigged mesh (its skeleton kept from a rigged .glb: chimera3d/rig.py; edited by chimera3d/rig_edit.py) gets a Rig
+// section: Pose plays its clips (or shows the rest pose, the T-pose), Bones fits the skeleton into the mesh (drag a
+// joint: its bone swings; Move joint moves the pivot), Weights shows a bone's weights as heat and paints them. Look
+// (and Pose's rest pose) shows the mesh as it is kept and saved; Bones and Weights show it as it is bound. Every
+// change is a bone/weights/straighten command.
+
+export const RIG_MODES = [['off', 'Look'], ['pose', 'Pose'], ['fit', 'Bones'], ['weights', 'Weights']];
+
+/** "x,y,z x,y,z" for a painted path (4 decimals: a tenth of a millimetre) */
+export function pathArg(points) {
+  return points.map((p) => [0, 1, 2].map((i) => num(p[i], 4)).join(',')).join(' ');
+}
+
+function rigOf(name) { const o = S.objects.get(name); return o && o.kind === 'mesh' && o.rig ? o.rig : null; }
+
+function rigSync(extra = {}) {
+  const R = S.rig;
+  vcall('setRig', { name: R.name, mode: R.mode, bone: R.bone, mirror: R.mirror, clip: R.clip, playing: R.playing,
+    speed: R.speed, tool: R.tool, brush: { ...R.brush }, ...extra });
+}
+
+/** the rig tools follow the active object: another object (or none) turns them off */
+function rigFollowSelection() {
+  const o = activeObject();
+  const R = S.rig;
+  if (!o || !o.rig || o.name !== R.name) {
+    if (R.mode !== 'off' || R.name) { R.mode = 'off'; R.playing = false; R.name = o && o.rig ? o.name : null; rigSync(); }
+  }
+}
+
+function onRigBone(j) {
+  S.rig.bone = j;
+  for (const up of S.rigUpdaters || []) up();
+}
+
+function onRigTime(t) {
+  S.rig.t = t;
+  for (const up of S.rigTimeUpdaters || []) up(t);
+}
+
+function onRigEdit(ed) {
+  const name = S.rig.name, rig = rigOf(name);
+  if (!rig || !ed || !rig.bones[ed.bone]) return;
+  const bone = rig.bones[ed.bone];
+  const line = ed.how === 'turn' ? cmd.boneTurn(name, bone, ed.axis, ed.degrees, ed.mirror)
+    : cmd.boneMove(name, bone, ed.d, ed.mirror);
+  runLines([line]);
+}
+
+function onRigPaint(p) {
+  const name = S.rig.name, rig = rigOf(name);
+  if (!rig || !p || !rig.bones[p.bone] || !p.path.length) return;
+  runLines([cmd.weightsPaint(name, rig.bones[p.bone], p)], { quiet: true });   // (a stroke: History says it)
+}
+
+function rigSection(o0, get) {
+  const name = o0.name;
+  const R = S.rig;
+  if (R.name !== name) { R.name = name; R.mode = 'off'; R.bone = -1; R.clip = -1; R.playing = false; R.t = 0; }
+  S.rigUpdaters = [];
+  S.rigTimeUpdaters = [];
+  const ups = S.propsUpdaters;
+  const rig = () => rigOf(name);
+  const boneName = () => { const r = rig(); return r && R.bone >= 0 ? r.bones[R.bone] : null; };
+  return section('rig', 'Rig: bones and weights', 'tools', (body, aside) => {
+    const r0 = rig();
+    aside.textContent = `${r0.bones.length} bones`;
+    // ---- mode and bone
+    const modeSeg = segmented(RIG_MODES, R.mode, (v) => {
+      R.mode = v;
+      if (v === 'weights' && R.bone < 0) R.bone = firstBone(rig(), 'hand');
+      if (v !== 'pose') R.playing = false;
+      rigSync();
+      refresh();
+    }, 'What the rig tools show');
+    const boneSel = h('select', { 'aria-label': 'Bone' });
+    boneSel.addEventListener('change', () => { R.bone = Number(boneSel.value); rigSync(); refresh(); });
+    const mirror = h('input', { type: 'checkbox', checked: R.mirror });
+    mirror.addEventListener('change', () => { R.mirror = mirror.checked; rigSync(); });
+    const mirrorRow = h('label', { class: 'check', title: 'Turn, move and paint the other side’s bone the same way (hand_l and hand_r)' },
+      mirror, 'Both sides (mirror)');
+    body.append(modeSeg.el, prow('Bone', boneSel), mirrorRow);
+
+    // ---- pose: clips and the rest pose
+    const pose = h('div', { class: 'rig-box' });
+    const clipSel = h('select', { 'aria-label': 'Animation' });
+    clipSel.addEventListener('change', () => { R.clip = Number(clipSel.value); R.t = 0; R.playing = R.clip >= 0; rigSync({ t: 0 }); refresh(); });
+    const playText = h('span', { text: 'Play' });
+    const play = h('button', { type: 'button', class: 'btn small', title: 'Play or pause the animation' }, icon('play'), playText);
+    play.addEventListener('click', () => {
+      if (R.clip < 0) { const r = rig(); if (r.clips.length) { R.clip = 0; } else return; }
+      R.playing = !R.playing; rigSync(); refresh();
+    });
+    const time = h('input', { type: 'range', min: '0', max: '1', step: 'any', 'aria-label': 'Time in the animation' });
+    const timeText = h('span', { class: 'rig-time' });
+    time.addEventListener('input', () => {
+      const c = rig().clips[R.clip];
+      if (!c) return;
+      R.playing = false;
+      R.t = Math.min(c.start, 0) + Number(time.value) * (c.end - Math.min(c.start, 0));
+      rigSync({ t: R.t });
+      refresh();
+    });
+    const speed = selectEl([['0.25', '¼×'], ['0.5', '½×'], ['1', '1×'], ['2', '2×']], String(R.speed), (v) => { R.speed = Number(v); rigSync(); }, 'Speed');
+    const bonesOn = h('input', { type: 'checkbox', checked: R.showBones !== false });
+    bonesOn.addEventListener('change', () => { R.showBones = bonesOn.checked; vcall('setRig', { showBones: R.showBones }); });
+    pose.append(prow('Clip', clipSel, play), h('div', { class: 'slider-row' }, time, timeText), prow('Speed', speed),
+      h('label', { class: 'check' }, bonesOn, 'Show the bones'),
+      h('div', { class: 'hint-text', text: 'Rest pose: the T-pose the animations start from, as Look shows the mesh and Save writes it: fitted bones show their effect here. Click a joint to pick its bone.' }));
+    S.rigTimeUpdaters.push((t) => {
+      const c = rig() && rig().clips[R.clip];
+      if (!c) return;
+      const s = Math.min(c.start, 0), len = Math.max(c.end - s, 1e-6);
+      if (document.activeElement !== time) time.value = String((t - s) / len);
+      timeText.textContent = `${fmt(t, 2)} / ${fmt(c.end, 2)} s`;
+    });
+
+    // ---- bones: fit the skeleton into the mesh
+    const fit = h('div', { class: 'rig-box' });
+    const toolSeg = segmented([['turn', 'Turn'], ['move', 'Move joint']], R.tool, (v) => { R.tool = v; rigSync(); }, 'What dragging a joint does');
+    const nudges = h('div', { class: 'rig-nudge' });
+    const turnBy = (axis, deg) => {
+      const b = boneName(); if (!b) return;
+      runLines(() => (rig() ? [cmd.boneTurn(name, b, axis, deg, R.mirror)] : []));
+    };
+    const moveBy = (d) => {
+      const b = boneName(); if (!b) return;
+      runLines(() => (rig() ? [cmd.boneMove(name, b, d, R.mirror)] : []));
+    };
+    for (const [ax, vec] of [['X', [1, 0, 0]], ['Y', [0, 1, 0]], ['Z', [0, 0, 1]]]) {
+      nudges.append(h('span', { class: 'ax ' + ax.toLowerCase(), text: ax }),
+        h('button', { type: 'button', class: 'btn small', text: '−5°', title: `Turn the bone 5° about ${ax}`, onclick: () => turnBy(vec, -5) }),
+        h('button', { type: 'button', class: 'btn small', text: '+5°', title: `Turn the bone 5° about ${ax}`, onclick: () => turnBy(vec, 5) }),
+        h('button', { type: 'button', class: 'btn small', text: '−1 cm', title: `Move the joint 1 cm along ${ax}`, onclick: () => moveBy(vec.map((x) => -0.01 * x)) }),
+        h('button', { type: 'button', class: 'btn small', text: '+1 cm', title: `Move the joint 1 cm along ${ax}`, onclick: () => moveBy(vec.map((x) => 0.01 * x)) }));
+    }
+    fit.append(prow('Drag', toolSeg.el), nudges,
+      h('div', { class: 'hint-text', text: 'The mesh as it is bound. Drag a joint: Turn swings the bone above it (the arm follows); Move joint moves the pivot, and the mesh stays. Or pick a bone and press R or G, then X, Y or Z to keep to an axis. An A-pose: in the front view (1), drag each elbow down onto the mesh’s arm, then Weights from bones, then Straighten.' }));
+
+    // ---- weights: heat and the brush
+    const wts = h('div', { class: 'rig-box' });
+    const brushSeg = segmented([['add', 'Add'], ['subtract', 'Subtract'], ['smooth', 'Smooth'], ['set', 'Set']], R.brush.mode,
+      (v) => { R.brush.mode = v; rigSync(); refresh(); }, 'Brush');
+    const radius = numField({ label: 'Brush radius in centimetres', digits: 1, unit: 'cm', step: 0.5, min: 0.2, max: 100,
+      commit: (v) => { R.brush.radius = v / 100; rigSync(); } });
+    const strength = h('input', { type: 'range', min: '0.05', max: '1', step: '0.05', value: String(R.brush.strength), 'aria-label': 'Brush strength' });
+    const strengthText = h('span', { class: 'rig-time' });
+    strength.addEventListener('input', () => { R.brush.strength = Number(strength.value); strengthText.textContent = fmt(R.brush.strength, 2); rigSync(); });
+    const value = numField({ label: 'The weight Set paints (0 to 1)', digits: 2, step: 0.1, min: 0, max: 1,
+      commit: (v) => { R.brush.value = v; rigSync(); } });
+    const valueRow = prow('Value', value.el);
+    const auto = h('button', { type: 'button', class: 'btn small', title: 'Work the weights out from where the bones are, round this bone and the bones after it (and the other side with mirror)' }, h('span', { text: 'From bones: this bone' }));
+    auto.addEventListener('click', () => { const b = boneName(); if (b) runLines(() => (rig() ? [cmd.weightsAuto(name, b, R.mirror)] : [])); });
+    const autoAll = h('button', { type: 'button', class: 'btn small', title: 'Work every weight out from where the bones are' }, h('span', { text: 'From bones: all' }));
+    autoAll.addEventListener('click', () => runLines(() => (rig() ? [cmd.weightsAuto(name, null, false)] : [])));
+    const smoothB = h('button', { type: 'button', class: 'btn small', title: 'Even out the weights round this bone' }, h('span', { text: 'Smooth' }));
+    smoothB.addEventListener('click', () => { const b = boneName(); if (b) runLines(() => (rig() ? [cmd.weightsSmooth(name, b)] : [])); });
+    const give = h('button', { type: 'button', class: 'btn small', title: 'Give this bone’s weights (and the bones after it) to the bone above it: a mitten hand’s fingers to the hand' }, h('span', { text: 'Give to parent' }));
+    give.addEventListener('click', () => {
+      const r = rig(), b = boneName();
+      if (!r || !b || r.parents[R.bone] < 0) return;
+      runLines([cmd.weightsGive(name, b, r.bones[r.parents[R.bone]], true, R.mirror)]);
+    });
+    const take = h('button', { type: 'button', class: 'btn small', title: 'Give the weights of the bones after this one to it: a mitten hand stops bending with its finger bones' }, h('span', { text: 'Take its children’s' }));
+    take.addEventListener('click', () => {
+      const r = rig(), b = boneName();
+      if (!r || !b) return;
+      const kids = r.bones.filter((_, k) => r.parents[k] === R.bone);
+      if (kids.length) runLines([cmd.weightsGive(name, kids.join(','), b, true, R.mirror)]);
+    });
+    const mirL = h('button', { type: 'button', class: 'btn small', title: 'Copy the left side’s weights (the character’s own left) onto the right side' }, h('span', { text: 'Left → right' }));
+    mirL.addEventListener('click', () => runLines(() => (rig() ? [cmd.weightsMirror(name, 'right')] : [])));
+    const mirR = h('button', { type: 'button', class: 'btn small', title: 'Copy the right side’s weights onto the left side' }, h('span', { text: 'Right → left' }));
+    mirR.addEventListener('click', () => runLines(() => (rig() ? [cmd.weightsMirror(name, 'left')] : [])));
+    wts.append(prow('Brush', brushSeg.el), prow('Radius', radius.el), prow('Strength', strength, strengthText), valueRow,
+      h('div', { class: 'btn-grid' }, auto, autoAll, smoothB, give, take, mirL, mirR),
+      h('div', { class: 'hint-text', text: 'Paint on the mesh: red moves fully with the bone, blue not at all. Shift-click a joint to pick its bone. Drag on empty space, or with the right button, to turn the view.' }));
+
+    // ---- straighten, and what was fitted
+    const fittedNote = h('div', { class: 'p-note info' });
+    const straight = h('button', { type: 'button', class: 'btn small primary', title: 'Bend the mesh into the rest pose (the T-pose) and bind it there' }, h('span', { text: 'Straighten into the rest pose' }));
+    straight.addEventListener('click', () => runLines(() => (rig() ? [cmd.straighten(name)] : [])));
+    body.append(pose, fit, wts, fittedNote, straight);
+
+    function firstBone(r, word) { const i = r ? r.bones.findIndex((b) => b.toLowerCase().includes(word)) : -1; return i >= 0 ? i : 0; }
+
+    function fillBones(r) {
+      const key = r.bones.join('\n');
+      if (boneSel.dataset.key !== key) {
+        boneSel.dataset.key = key;
+        const depth = r.bones.map(() => 0);
+        for (let j = 0; j < r.bones.length; j++) { let p = r.parents[j], d = 0; while (p >= 0 && d < 30) { d++; p = r.parents[p]; } depth[j] = d; }
+        const leaves = new Set(r.leaves || []);
+        boneSel.replaceChildren(h('option', { value: '-1', text: '(pick a bone)' }),
+          ...r.bones.map((b, j) => h('option', { value: String(j), text: `${' '.repeat(Math.min(depth[j], 8))}${b}${leaves.has(j) ? ' (end)' : ''}` })));
+      }
+      boneSel.value = String(R.bone);
+    }
+
+    function fillClips(r) {
+      const key = r.clips.map((c) => c.name).join('\n');
+      if (clipSel.dataset.key !== key) {
+        clipSel.dataset.key = key;
+        clipSel.replaceChildren(h('option', { value: '-1', text: 'Rest pose (T-pose)' }),
+          ...r.clips.map((c, i) => h('option', { value: String(i), text: c.name })));
+      }
+      clipSel.value = String(R.clip);
+    }
+
+    function refresh() {
+      const r = rig();
+      if (!r) return;
+      fillBones(r);
+      fillClips(r);
+      modeSeg.set(R.mode);
+      pose.hidden = R.mode !== 'pose';
+      fit.hidden = R.mode !== 'fit';
+      wts.hidden = R.mode !== 'weights';
+      mirror.checked = R.mirror;
+      setIcon(play.querySelector('svg'), R.playing ? 'pause' : 'play');
+      playText.textContent = R.playing ? 'Pause' : 'Play';
+      play.disabled = !r.clips.length;
+      time.disabled = R.clip < 0;
+      if (R.clip < 0) timeText.textContent = '';
+      else for (const up of S.rigTimeUpdaters) up(R.t);
+      brushSeg.set(R.brush.mode);
+      if (document.activeElement !== radius.input) radius.set(R.brush.radius * 100);
+      strength.value = String(R.brush.strength);
+      strengthText.textContent = fmt(R.brush.strength, 2);
+      if (document.activeElement !== value.input) value.set(R.brush.value);
+      valueRow.hidden = R.brush.mode !== 'set';
+      const picked = R.bone >= 0;
+      for (const b of [auto, smoothB, give, take]) b.disabled = !picked;
+      give.disabled = !picked || r.parents[R.bone] < 0;
+      take.disabled = !picked || !r.parents.some((p) => p === R.bone);
+      const fitted = r.fitted || [];
+      if (fitted.length) {
+        const shown = fitted.slice(0, 4).join(', ') + (fitted.length > 4 ? ` and ${fitted.length - 4} more` : '');
+        fittedNote.textContent = `Fitted into the mesh: ${shown}. Look and Pose show the result (the rest pose, which Save writes); Straighten binds the mesh there, so Bones and Weights show it too.`;
+      } else fittedNote.textContent = 'The mesh is bound in its rest pose. Fit bones (Bones), fix weights (Weights), then check the clips (Pose).';
+      straight.disabled = !fitted.length;
+    }
+    S.rigUpdaters.push(refresh);
+    ups.push((o) => { if (o && o.name === name && o.rig) refresh(); });
+    refresh();
+    rigSync();
+  });
 }
 
 /** The numbers on the right follow the gizmo while it drags. */

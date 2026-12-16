@@ -485,7 +485,7 @@ def test_a_call_that_changes_hidden_state_is_no_repeat(c3d):
 
 
 def test_agents_md_generator_covers_every_command():
-    A()
+    agent = A()
     import importlib.util
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     spec = importlib.util.spec_from_file_location("gen_agents_md", os.path.join(root, "tools", "gen_agents_md.py"))
@@ -498,8 +498,10 @@ def test_agents_md_generator_covers_every_command():
     more = next(ln for ln in sheet.splitlines() if ln.startswith("[more] "))[7:].split(", ")
     lines = {ln.split()[0] for ln in sheet.splitlines() if not ln.startswith("[")}
     for c in R.COMMANDS.values():
-        if c.name not in gen.SKIP:
+        if c.name not in gen.SKIP and c.group not in agent.HAND_GROUPS:
             assert c.name in lines or c.name in more, c.name
+        elif c.group in agent.HAND_GROUPS:                    # (the Rig section's commands: for people, by hand)
+            assert c.name not in lines and c.name not in more, c.name
     assert "mixxer-ready <file>" in gen.recipe_list()
     with open(gen.DOC, encoding="utf-8") as fh:
         doc = fh.read()

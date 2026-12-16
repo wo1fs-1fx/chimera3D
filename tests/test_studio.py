@@ -136,7 +136,7 @@ def parse_blob(data: bytes):
     header = strict_json(text)
     binary = data[8 + n:]
     assert header["bytes"] == len(binary), "'bytes' is the length of the binary part"
-    dtypes = {"f32": np.dtype("<f4"), "u32": np.dtype("<u4"), "u8": np.dtype("u1")}
+    dtypes = {"f32": np.dtype("<f4"), "u32": np.dtype("<u4"), "u16": np.dtype("<u2"), "u8": np.dtype("u1")}
     arrays, spans = {}, []
     for name, b in header["buffers"].items():
         dt = dtypes[b["type"]]
@@ -2025,6 +2025,37 @@ def test_save_writes_a_kept_skeleton_back_without_asking(studios, env):
     assert gltf_skins(model) == 1 and api.state()["doc"]["dirty"] is False
     lo, hi = load_file(str(model)).bounds()
     assert abs(float((hi - lo).max()) - 2.0) < 1e-5                    # (the size rides on the skeleton's root)
+
+
+def test_a_rigged_models_bones_and_weights_are_edited_and_saved(studios, env):
+    # the Rig section (chimera3d/rig_edit.py): the state lists the kept skeleton (Chimera's edit3d reads
+    # scene.objects[].rig.bones to tell a Studio that keeps rigs), the geometry blob carries it, a bone and weights
+    # edit run as commands, and Save writes the skeleton back with nothing to ask
+    model = rigged_model(env.tmp / "models" / "character.glb")
+    api = studios()
+    assert api.call("/api/open", {"path": str(model)})["ok"]
+    body = api.objects()["body"]
+    assert body["rig"]["bones"] == ["hips", "spine", "head"] and body["rig"]["parents"] == [-1, -1, -1]
+    assert [c["name"] for c in body["rig"]["clips"]] == ["clip0", "clip1"]
+    assert body["rig"]["fitted"] == ["spine", "head"]               # (bound at the origin: identity bind matrices)
+    header, arrays, _ = api.blob("body")
+    assert header["buffers"]["joints"]["type"] == "u16" and arrays["joints"].shape == (3, 4)
+    assert header["rig"]["nodes"] == ["hips", "spine", "head"] and len(header["rig"]["bind"]) == 3 * 16
+    assert "bind_positions" not in arrays                         # (bound in its rest pose: its own vertices)
+    before = body["fingerprint"]
+    assert api.run("bone body spine move 0,0,0.1")["ok"]
+    assert api.objects()["body"]["fingerprint"] != before         # (the bones moved, the vertices did not)
+    assert api.run("bone body hips turn x 30")["ok"]
+    body = api.objects()["body"]
+    assert body["rig"]["fitted"] == ["hips", "spine", "head"]       # (three top joints: hips turned alone)
+    header, arrays, _ = api.blob("body")
+    assert "bind_positions" in arrays and np.allclose(arrays["bind_positions"], [[0, 0, 0], [1, 0, 0], [0, 0, 1]],
+                                                          atol=1e-6)        # (the mesh as bound stays put)
+    assert api.run("weights body paint spine --path \"0,0,0 1,0,0\" --radius 0.5 --strength 1")["ok"]
+    res = api.call("/api/save")
+    assert res["ok"] and "conflict" not in res, res
+    assert gltf_skins(model) == 1 and api.state()["doc"]["dirty"] is False
+    assert D._rig_at(str(model))[0]["bones"] == 3 and D._rig_at(str(model))[0]["animations"] == 2
 
 
 def test_save_asks_before_writing_a_plain_mesh_over_a_rigged_file(studios, env):

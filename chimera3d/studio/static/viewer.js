@@ -19,6 +19,7 @@
 //  5. to the canvas with the orange outline, then the gizmo on top.
 
 import { DEG, v3, fmt, axisAngleMat3, closestOnAxis, rayPlane, rayFromNdc, m4 as M4 } from './math.js';
+import { RigData, heatColors, raycast, brushPreview, rotationAbout, mul4 } from './rigview.js';
 
 // ---------------------------------------------------------------------------------------------------- constants
 
@@ -211,7 +212,8 @@ export function parseGeometry(buffer) {
   if (!header || typeof header !== 'object') throw new Error('the geometry header is not an object');
   const base = 8 + n, arrays = {}, sizes = {};
   for (const [name, d] of Object.entries(header.buffers || {})) {
-    const T = d.type === 'f32' ? Float32Array : d.type === 'u32' ? Uint32Array : d.type === 'u8' ? Uint8Array : null;
+    const T = d.type === 'f32' ? Float32Array : d.type === 'u32' ? Uint32Array : d.type === 'u16' ? Uint16Array
+      : d.type === 'u8' ? Uint8Array : null;
     const size = d.size | 0, count = d.count | 0, start = base + (d.offset | 0);
     if (!T || size <= 0 || count < 0) continue;
     const len = size * count, bytes = len * T.BYTES_PER_ELEMENT;
@@ -908,6 +910,15 @@ export class Viewer {
     this.tween = null;
     this.cut = null;
     this.session = null;           // a running move/turn/resize (gizmo drag or G/R/S)
+    this.rig = { name: null, mode: 'off', bone: -1, mirror: false, clip: -1, t: 0, playing: false, speed: 1, tool: 'turn',
+      brush: { mode: 'add', radius: 0.03, strength: 0.5, value: 1 }, showBones: true };   // the rig tools (setRig)
+    this.rigDrag = null;           // a bone being turned or moved, or a stroke being painted
+    this.rigPending = null;        // a released bone edit's preview, until its new blob comes
+    this.rigCursor = null;         // the brush where it would paint
+    this.rigShown = null;          // the geometry entry the rig tools posed or coloured
+    this.rigScreen = null;         // the joints on screen this frame
+    this.rigDirty = false;
+    this.rigLast = 0;
     this.pending = null;           // a released one waiting for the server's new state
     this.drag = null;              // orbit/pan/click in progress
     this.touches = new Map();
@@ -1074,11 +1085,21 @@ export class Viewer {
     const entry = { key, kind, parsed, header: h, bytes: parsed.bytes, unusedSince: 0 };
     try {
       this._prepare(entry, rec);
+      if (kind === 'mesh' && h.rig) {
+        try { entry.rig = new RigData(h.rig, parsed.arrays, entry.n); } catch (err) {
+          console.warn(`Chimera3D Studio viewer: the skeleton of '${name}':`, err);
+          entry.rig = null;
+        }
+      }
       if (this.ok && !this.lost) this._upload(entry);
     } catch (e) {
       this._failed(key, e);
       console.warn(`Chimera3D Studio viewer: geometry of '${name}':`, e);
       return false;
+    }
+    if (entry.rig && name === this.rig.name) {         // (a bone or weights edit came back: its preview goes)
+      if (this.rigPending) { clearTimeout(this.rigPending.timer); this.rigPending = null; }
+      this.rigDirty = true;
     }
     entry.fetchedTextured = !!(rec && this._needsUV(rec)) || entry.hasUV;
     const old = this.geo.get(key);
@@ -1682,6 +1703,10 @@ export class Viewer {
       entry.hasNormals = !!(A.normals && S.normals === 3 && A.normals.length === pos.length);
       entry.hasColors = !!(A.colors && S.colors === 4 && A.colors.length === n * 4);
       entry.hasUV = !!(A.uvs && S.uvs === 2 && A.uvs.length === n * 2);
+      // a rigged mesh whose bind pose is not its rest pose (fitted bones): the mesh as bound, which the rig tools
+      // show and paint on; the vertices themselves are its rest pose, what Look shows and Save writes
+      entry.bindP = A.bind_positions && S.bind_positions === 3 && A.bind_positions.length === pos.length ? A.bind_positions : null;
+      entry.bindN = entry.bindP && A.bind_normals && S.bind_normals === 3 && A.bind_normals.length === pos.length ? A.bind_normals : null;
       entry.smooth = h.smooth !== false;
       const names = rec ? rec.materials : [];
       const groups = Array.isArray(h.groups) && h.groups.length ? h.groups : [{ start: 0, count: entry.indexCount, material: null }];
@@ -1773,8 +1798,10 @@ export class Viewer {
     };
     if (entry.kind === 'mesh') {
       entry.gl.posBuf = attr(0, A.positions, 3, gl.FLOAT, false);
-      if (entry.hasNormals) attr(1, A.normals, 3, gl.FLOAT, false);
-      if (entry.hasColors) attr(2, A.colors, 4, gl.UNSIGNED_BYTE, true);
+      if (entry.hasNormals) entry.gl.nrmBuf = attr(1, A.normals, 3, gl.FLOAT, false);
+      if (entry.hasColors) entry.gl.colBuf = attr(2, A.colors, 4, gl.UNSIGNED_BYTE, true);
+      entry.rigSig = 'stored';
+      entry.rigHeat = null;
       if (entry.hasUV) attr(3, A.uvs, 2, gl.FLOAT, false);
       const ib = gl.createBuffer();
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
@@ -2228,7 +2255,9 @@ export class Viewer {
       this._stepTween(t0);
       this._updateCamera();
       this._updateLights();
+      const animating = this._rigUpdate(t0);
       this._drawFrame();
+      if (animating) this.requestRender();              // (a clip playing: the next frame)
     } catch (e) {
       console.error('Chimera3D Studio viewer: drawing failed', e);
     }
@@ -2429,6 +2458,17 @@ export class Viewer {
     const gl = this.gl, u = P.u;
     if (cull) { gl.enable(gl.CULL_FACE); gl.cullFace(cull); } else gl.disable(gl.CULL_FACE);
     gl.uniform1i(u.u_pass, pass);
+    if (e.rigHeat && rec.name === this.rig.name && this.rig.mode === 'weights') {   // the chosen bone's weights
+      gl.uniform4fv(u.u_base, this.heatBase || (this.heatBase = new Float32Array([1, 1, 1, 1])));
+      gl.uniform1f(u.u_metal, 0);
+      gl.uniform1f(u.u_rough, 0.75);
+      gl.uniform3fv(u.u_emis, this.zero4.subarray(0, 3));
+      gl.uniform1i(u.u_mode, 0);
+      gl.uniform1i(u.u_useVC, 1);
+      gl.uniform1i(u.u_hasTex, 0);
+      gl.drawElements(gl.TRIANGLES, g.count, gl.UNSIGNED_INT, g.start * 4);
+      return;
+    }
     gl.uniform4fv(u.u_base, m.base);
     gl.uniform1f(u.u_metal, m.metal);
     gl.uniform1f(u.u_rough, m.rough);
@@ -3174,7 +3214,7 @@ export class Viewer {
   _gizmoLayout() {
     const s = this.session;
     const op = s ? s.op : this.tool;
-    if (op === 'select' || !this.cssW) return null;
+    if (op === 'select' || !this.cssW || this._rigOn()) return null;   // (the rig tools use the mouse instead)
     const rec = s ? this.byName.get(s.name) : this._activeRec();
     if (!rec || (op === 'scale' && !this._canScale(rec))) return null;
     // (idle: where a session will turn about, the selected parent the active object follows, so it never jumps)
@@ -3301,6 +3341,7 @@ export class Viewer {
       }
     }
     if (s) this._drawSessionGuides(s);
+    this._rigOverlay();
     if (!this.uiN) return;
     const gl = this.gl, P = this.P.ui;
     gl.enable(gl.BLEND);
@@ -3744,7 +3785,7 @@ export class Viewer {
     this._on(c, 'pointermove', (e) => this._onMove(e));
     this._on(c, 'pointerup', (e) => this._onUp(e));
     this._on(c, 'pointercancel', (e) => this._onCancel(e));
-    this._on(c, 'pointerleave', () => { this.mouse.inside = false; clearTimeout(this.hoverTimer); this._setHover(null); if (this.gzHover) { this.gzHover = null; this.requestRender(); } });
+    this._on(c, 'pointerleave', () => { this.mouse.inside = false; clearTimeout(this.hoverTimer); this._setHover(null); if (this.gzHover) { this.gzHover = null; this.requestRender(); } if (this.rigCursor && !this.rigDrag) { this.rigCursor = null; this.requestRender(); } });
     this._on(c, 'pointerenter', () => { this.mouse.inside = true; });
     this._on(c, 'wheel', (e) => this._onWheel(e), { passive: false });
     this._on(c, 'contextmenu', (e) => e.preventDefault());
@@ -3860,6 +3901,7 @@ export class Viewer {
       this.drag = null;
     }
     if (this.drag || this.session) return;
+    if (e.pointerType !== 'touch' || this.touches.size === 1) { if (this._rigPointerDown(e, p)) return; }
     if (e.button === 0 && !e.altKey && !e.shiftKey) {
       const h = this._gizmoHit(p.x, p.y);
       if (h) {
@@ -3889,6 +3931,7 @@ export class Viewer {
       this._sessionUpdate(p.x, p.y);
       return;
     }
+    if (this.rigDrag) { this._rigMove(p.x, p.y); return; }
     if (e.pointerType === 'touch' && this.touches.has(e.pointerId)) {
       this.touches.set(e.pointerId, p);
       if (this.pinch && this.touches.size === 2) {
@@ -3916,6 +3959,10 @@ export class Viewer {
       return;
     }
     if (e.buttons) return;
+    if (this.rig.mode === 'weights' && this._rigOn()) {      // the brush follows the mouse over the mesh
+      this.rigCursor = this.rig.bone >= 0 ? this._rigSurface(p.x, p.y) : null;
+      this.requestRender();
+    }
     // hover: gizmo handles at once, objects when the mouse rests
     this.mouse.inside = true;
     const h = this._gizmoHit(p.x, p.y);
@@ -3933,6 +3980,7 @@ export class Viewer {
       this.touches.delete(e.pointerId);
       if (this.touches.size < 2) this.pinch = null;
     }
+    if (this.rigDrag && !this.rigDrag.modal && this.rigDrag.id === e.pointerId) { this._rigFinish(true); return; }
     const d = this.drag;
     if (!d || d.id !== e.pointerId) return;
     this.drag = null;
@@ -3959,6 +4007,7 @@ export class Viewer {
   }
 
   _onCancel(e) {
+    if (this.rigDrag && this.rigDrag.id === e.pointerId) this._rigFinish(false);
     this.touches.delete(e.pointerId);
     this.pinch = null;
     if (this.drag && this.drag.id === e.pointerId) {
@@ -3998,6 +4047,7 @@ export class Viewer {
     const s = this.session;
     const k = e.key, lower = k.length === 1 ? k.toLowerCase() : k;
     const consume = () => { e.preventDefault(); e.stopPropagation(); };
+    if (!s && this._rigKey(e, lower)) { consume(); return; }
     if (s) {
       if (k === 'Escape') { consume(); this._endSession(false); return; }
       if (!s.modal) {
@@ -4059,6 +4109,449 @@ export class Viewer {
     this._mods(e);
     const s = this.session;
     if (s && (e.key === 'Shift' || e.key === 'Control' || e.key === 'Meta')) this._sessionUpdate(s.lastX, s.lastY);
+  }
+
+  // ========================================================================================== rigs
+  // The rig tools (chimera3d/rig.py on the server; rigview.js here). this.rig: what the page asked for (setRig):
+  // the rigged object, the mode (off; pose: the rest pose or a clip at a time, skinned here; fit: the mesh as it was
+  // bound and the bones in it, to turn or move; weights: the mesh as bound coloured by the chosen bone's weights,
+  // to paint), the chosen bone, mirror, the clip and time, and the brush. Edits are reported (onRigEdit, onRigPaint)
+  // and the page turns them into bone/weights commands; their result comes back as a new geometry blob.
+
+  /** {name, mode: off|pose|fit|weights, bone, mirror, clip, t, playing, speed, tool: turn|move, brush: {mode,
+   *  radius, strength, value}}: fields left out keep their value. */
+  setRig(o) {
+    if (!o || typeof o !== 'object') return;
+    const r = this.rig, before = `${r.name}|${r.mode}`;
+    if ('name' in o) r.name = typeof o.name === 'string' ? o.name : null;
+    if ('mode' in o) r.mode = ['off', 'pose', 'fit', 'weights'].includes(o.mode) ? o.mode : 'off';
+    if ('bone' in o) r.bone = Number.isInteger(o.bone) ? o.bone : -1;
+    if ('mirror' in o) r.mirror = !!o.mirror;
+    if ('clip' in o) r.clip = Number.isInteger(o.clip) ? o.clip : -1;
+    if ('t' in o) r.t = num(o.t, 0);
+    if ('playing' in o) r.playing = !!o.playing;
+    if ('speed' in o) r.speed = clamp(num(o.speed, 1), 0.05, 4);
+    if ('tool' in o) r.tool = o.tool === 'move' ? 'move' : 'turn';
+    if ('showBones' in o) r.showBones = o.showBones !== false;
+    if (o.brush && typeof o.brush === 'object') {
+      const b = r.brush;
+      if (['add', 'subtract', 'set', 'smooth'].includes(o.brush.mode)) b.mode = o.brush.mode;
+      if (num(o.brush.radius, 0) > 0) b.radius = o.brush.radius;
+      if ('strength' in o.brush) b.strength = clamp(num(o.brush.strength, b.strength), 0, 1);
+      if ('value' in o.brush) b.value = clamp(num(o.brush.value, b.value), 0, 1);
+    }
+    if (before !== `${r.name}|${r.mode}`) { this._rigCancel(); this.rigCursor = null; }
+    if (r.mode === 'off' || !r.playing) this.rigLast = 0;
+    this.rigDirty = true;
+    if (this.session && this._rigOn()) this._endSession(false);
+    this.requestRender();
+  }
+
+  /** What the rig tools show now: {mode, t, playing, clips, bones} (null without a rigged object). */
+  rigState() {
+    const rd = this._rigData();
+    if (!rd) return null;
+    return { mode: this.rig.mode, t: this.rig.t, playing: this.rig.playing, bone: this.rig.bone,
+      clips: rd.clips.map((c) => ({ name: c.name, start: c.start, end: c.end })), bones: rd.names.slice() };
+  }
+
+  _rigRec() { const n = this.rig.name; const rec = n ? this.byName.get(n) : null; return rec && rec.kind === 'mesh' && rec.visible ? rec : null; }
+
+  _rigData() {
+    const rec = this._rigRec();
+    const e = rec && rec.key ? this.geo.get(rec.key) : null;
+    return e && e.rig ? e.rig : null;
+  }
+
+  _rigOn() { return this.rig.mode !== 'off' && !!this._rigData(); }
+
+  // every frame: the clip moves on, the GPU buffers hold the pose or the mesh as bound, and the heat colours
+  _rigUpdate(now) {
+    const r = this.rig, rec = this._rigRec();
+    const e = rec && rec.key ? this.geo.get(rec.key) : null;
+    const rd = e && e.rig && e.gl ? e.rig : null;
+    if (this.rigShown && this.rigShown !== e) { this._rigRestore(this.rigShown); this.rigShown = null; }
+    if (!rd || r.mode === 'off') {
+      if (e && e.rig) this._rigRestore(e);
+      this.rigShown = null;
+      return false;
+    }
+    this.rigShown = e;
+    let animating = false;
+    if (r.mode === 'pose' && r.playing && r.clip >= 0 && rd.clips[r.clip]) {
+      const c = rd.clips[r.clip], s = Math.min(c.start, 0), len = Math.max(c.end - s, 1e-3);
+      const dt = this.rigLast ? (now - this.rigLast) / 1000 : 0;
+      this.rigLast = now;
+      r.t = s + ((((r.t - s) + dt * r.speed) % len) + len) % len;
+      this.rigDirty = true;
+      animating = true;
+      if (now - (this.rigTold || 0) > 90) { this.rigTold = now; this._emit('onRigTime', r.t); }
+    }
+    const A = e.parsed.arrays;
+    // pose: the mesh as bound, skinned here; bones and weights: the mesh as bound (its own vertices when that is its
+    // rest pose: 'stored', as uploaded)
+    const sig = r.mode === 'pose' ? `pose|${r.clip}|${r.t}` : e.bindP ? 'bind' : 'stored';
+    if (this.rigDirty || e.rigSig !== sig) {
+      if (r.mode === 'pose') {
+        const worlds = rd.worlds(rd.poseTRS(r.clip, r.t));
+        if (!e.skinP) { e.skinP = new Float32Array(A.positions.length); e.skinN = new Float32Array(A.positions.length); }
+        rd.skin(this._rigBindP(e), e.hasNormals ? this._rigBindN(e) : null, rd.skinMats(worlds), e.skinP, e.hasNormals ? e.skinN : null);
+        this._rigBuffers(e, e.skinP, e.hasNormals ? e.skinN : null);
+        e.rigWorlds = worlds;
+      } else {
+        if (e.rigSig !== sig) this._rigBuffers(e, this._rigBindP(e), e.hasNormals ? this._rigBindN(e) : null);
+        e.rigWorlds = null;
+      }
+      e.rigSig = sig;
+    }
+    if (r.mode === 'weights' && r.bone >= 0 && r.bone < rd.nJoints) {
+      if (!e.rigHeat || e.rigHeat.bone !== r.bone || this.rigDirty) {
+        const w = this.rigDrag && this.rigDrag.kind === 'paint' ? this.rigDrag.w : rd.boneWeights(r.bone);
+        this._rigHeat(e, r.bone, w);
+      }
+    } else if (e.rigHeat) this._rigHeatOff(e);
+    this.rigDirty = false;
+    return animating;
+  }
+
+  // the mesh as bound (positions, normals): sent apart when its bind pose is not its rest pose, else its own
+  _rigBindP(e) { return e.bindP || e.parsed.arrays.positions; }
+
+  _rigBindN(e) { return e.bindP ? (e.bindN || e.parsed.arrays.normals) : e.parsed.arrays.normals; }
+
+  _rigBuffers(e, P, N) {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, e.gl.posBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, P);
+    if (N && e.gl.nrmBuf) { gl.bindBuffer(gl.ARRAY_BUFFER, e.gl.nrmBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, N); }
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  }
+
+  _rigHeat(e, bone, w) {
+    const gl = this.gl;
+    e.rigHeatBytes = heatColors(w, e.rigHeatBytes);
+    if (!e.gl.heatBuf) { e.gl.heatBuf = gl.createBuffer(); e.gl.bufs.push(e.gl.heatBuf); }
+    gl.bindVertexArray(e.gl.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, e.gl.heatBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, e.rigHeatBytes, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 0, 0);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    e.rigHeat = { bone };
+  }
+
+  _rigHeatOff(e) {
+    const gl = this.gl;
+    if (!e.gl || !e.gl.vao) { e.rigHeat = null; return; }
+    gl.bindVertexArray(e.gl.vao);
+    if (e.hasColors && e.gl.colBuf) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, e.gl.colBuf);
+      gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 0, 0);
+    } else gl.disableVertexAttribArray(2);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    e.rigHeat = null;
+  }
+
+  _rigRestore(e) {
+    if (!e || !e.gl || !this.gl || this.gl.isContextLost()) return;
+    if (e.rigSig && e.rigSig !== 'stored') this._rigBuffers(e, e.parsed.arrays.positions, e.hasNormals ? e.parsed.arrays.normals : null);
+    e.rigSig = 'stored';
+    e.rigWorlds = null;
+    if (e.rigHeat) this._rigHeatOff(e);
+  }
+
+  // where each joint is drawn (object space): posed, or as bound (with a running edit's preview)
+  _rigHeads(e, rd) {
+    if (this.rig.mode === 'pose' && e.rigWorlds) return rd.heads(e.rigWorlds);
+    const over = this.rigDrag && this.rigDrag.bind ? this.rigDrag.bind : this.rigPending ? this.rigPending.bind : null;
+    return rd.heads(null, over);
+  }
+
+  // the skeleton over the view: bones from each joint to the ones under it, the chosen bone (and its other side)
+  // lit, and the brush's circle where it would paint
+  _rigOverlay() {
+    if (!this._rigOn() || (this.rig.showBones === false && this.rig.mode === 'pose')) { this.rigScreen = null; return; }
+    const rec = this._rigRec(), e = this.geo.get(rec.key), rd = e.rig, k = this.px;
+    const W = this._drawWorld(rec), heads = this._rigHeads(e, rd), J = rd.nJoints;
+    const scr = new Float64Array(J * 3);
+    for (let j = 0; j < J; j++) {
+      const p = xformPoint(W, [heads[3 * j], heads[3 * j + 1], heads[3 * j + 2]]);
+      const s = this._project(p);
+      scr[3 * j] = s[0]; scr[3 * j + 1] = s[1]; scr[3 * j + 2] = s[2];
+    }
+    this.rigScreen = scr;
+    const sel = this.rig.bone, mir = this.rig.mirror && sel >= 0 ? rd.mirror[sel] : -1;
+    const hot = new Set(sel >= 0 ? [sel] : []);
+    if (mir >= 0 && mir !== sel) hot.add(mir);
+    const lit = [1.0, 0.62, 0.26], dim = [0.86, 0.88, 0.92];
+    for (let pass = 0; pass < 2; pass++) {                 // (lit bones drawn last, over the others)
+      for (let j = 0; j < J; j++) {
+        const p = rd.parentJoint[j];
+        if (p < 0 || !(scr[3 * j + 2] > 0) || !(scr[3 * p + 2] > 0)) continue;
+        const on = hot.has(p);
+        if ((pass === 1) !== on) continue;
+        this._uiLine(scr[3 * p] * k, scr[3 * p + 1] * k, scr[3 * j] * k, scr[3 * j + 1] * k, (on ? 3 : rd.leaf[j] ? 1.2 : 2) * k,
+          on ? lit : dim, on ? 1 : rd.leaf[j] ? 0.45 : 0.75);
+      }
+    }
+    for (let j = 0; j < J; j++) {
+      if (!(scr[3 * j + 2] > 0)) continue;
+      const on = hot.has(j), x = scr[3 * j] * k, y = scr[3 * j + 1] * k;
+      const rad = (on ? 5 : rd.leaf[j] ? 2 : 3.2) * k;
+      this._uiCircle(x, y, rad, (on ? 3 : 1.6) * k, on ? lit : dim, on ? 1 : rd.leaf[j] ? 0.45 : 0.85);
+    }
+    const c = this.rigCursor;
+    if (c && this.rig.mode === 'weights' && c.r > 0) {
+      this._uiCircle(c.x * k, c.y * k, c.r * k, 1.4 * k, [1, 1, 1], 0.9);
+      this._uiCircle(c.x * k, c.y * k, Math.max(c.r * (1 - this.rig.brush.strength * 0.6), 2) * k, 1 * k, [1, 1, 1], 0.4);
+    }
+  }
+
+  // the joint (or the bone between a joint and one under it: that bone's joint) under a point (CSS px), or -1
+  _rigHitJoint(x, y) {
+    const scr = this.rigScreen, rd = this._rigData();
+    if (!scr || !rd) return -1;
+    let best = -1, bd = 9;
+    for (let j = 0; j < rd.nJoints; j++) {
+      if (!(scr[3 * j + 2] > 0)) continue;
+      const d = Math.hypot(x - scr[3 * j], y - scr[3 * j + 1]) - (rd.leaf[j] ? 2 : 0);
+      if (d < bd) { bd = d; best = j; }
+    }
+    if (best >= 0) return best;
+    bd = 5;
+    for (let j = 0; j < rd.nJoints; j++) {
+      const p = rd.parentJoint[j];
+      if (p < 0 || !(scr[3 * j + 2] > 0) || !(scr[3 * p + 2] > 0)) continue;
+      const d = distSeg(x, y, [scr[3 * p], scr[3 * p + 1]], [scr[3 * j], scr[3 * j + 1]]);
+      if (d < bd) { bd = d; best = p; }
+    }
+    return best;
+  }
+
+  // object space for the rigged object: its world matrix's inverse, and a ray through a point (CSS px)
+  _rigObjectRay(x, y) {
+    const rec = this._rigRec(), ray = this._ray(x, y);
+    if (!rec || !ray) return null;
+    const inv = M4.invert(this._drawWorld(rec));
+    if (!inv) return null;
+    const o = xformPoint(inv, ray.origin);
+    const d = [inv[0] * ray.dir[0] + inv[4] * ray.dir[1] + inv[8] * ray.dir[2],
+      inv[1] * ray.dir[0] + inv[5] * ray.dir[1] + inv[9] * ray.dir[2], inv[2] * ray.dir[0] + inv[6] * ray.dir[1] + inv[10] * ray.dir[2]];
+    return { o, d, inv };
+  }
+
+  // the point of the mesh (as bound: where weights live) under a point (CSS px), and how many px the brush is
+  _rigSurface(x, y) {
+    const rec = this._rigRec(), e = rec && this.geo.get(rec.key);
+    const rd = e && e.rig;
+    const or = this._rigObjectRay(x, y);
+    if (!rd || !or) return null;
+    const A = e.parsed.arrays, shown = this.rig.mode === 'pose' && e.skinP ? e.skinP : this._rigBindP(e);
+    const hit = raycast(or.o, or.d, shown, A.indices, e.indexCount);
+    if (!hit) return null;
+    const I = A.indices, a = I[3 * hit.tri] * 3, b = I[3 * hit.tri + 1] * 3, c = I[3 * hit.tri + 2] * 3, P = this._rigBindP(e);
+    const w0 = 1 - hit.u - hit.v;
+    const p = [w0 * P[a] + hit.u * P[b] + hit.v * P[c], w0 * P[a + 1] + hit.u * P[b + 1] + hit.v * P[c + 1],
+      w0 * P[a + 2] + hit.u * P[b + 2] + hit.v * P[c + 2]];
+    const wp = xformPoint(this._drawWorld(rec), [or.o[0] + or.d[0] * hit.t, or.o[1] + or.d[1] * hit.t, or.o[2] + or.d[2] * hit.t]);
+    const sc = this._project(wp);
+    const W = this._drawWorld(rec), scale = Math.cbrt(Math.abs(rec.det)) || 1;
+    const rpx = (this.rig.brush.radius * scale) / Math.max(this._worldPerPx(wp), 1e-9);
+    void W;
+    return { p, x: sc[0], y: sc[1], r: rpx };
+  }
+
+  _rigPointerDown(e, p) {
+    const r = this.rig;
+    if (!this._rigOn() || e.button !== 0 || e.altKey) return false;
+    if (this.rigDrag && this.rigDrag.modal) {                // a click ends R/G on a bone
+      e.preventDefault();
+      this._rigFinish(true);
+      return true;
+    }
+    const rd = this._rigData();
+    // (painting: a plain drag paints, even over a bone's line or joint; Shift-click picks a bone there)
+    const j = r.mode !== 'weights' || e.shiftKey ? this._rigHitJoint(p.x, p.y) : -1;
+    if (j >= 0) {
+      e.preventDefault();
+      if (r.mode === 'fit') {
+        const turn = r.tool === 'turn' && rd.parentJoint[j] >= 0;
+        const bone = turn ? rd.parentJoint[j] : j;
+        r.bone = bone;
+        this._emit('onRigBone', bone);
+        this._rigStart(turn ? 'turn' : 'move', bone, p.x, p.y, false, j);
+        this.rigDrag.id = e.pointerId;
+        try { this.canvas.setPointerCapture(e.pointerId); } catch (_) { /* gone */ }
+      } else {
+        r.bone = j;
+        this.rigDirty = true;
+        this._emit('onRigBone', j);
+      }
+      this.requestRender();
+      return true;
+    }
+    if (r.mode === 'weights' && r.bone >= 0 && !e.shiftKey) {
+      const hit = this._rigSurface(p.x, p.y);
+      if (!hit) return false;
+      e.preventDefault();
+      const ent = this.geo.get(this._rigRec().key);
+      const w = rd.boneWeights(r.bone);
+      this.rigDrag = { kind: 'paint', id: e.pointerId, path: [hit.p], w, bone: r.bone, last: hit.p };
+      brushPreview(w, this._rigBindP(ent), hit.p, r.brush.radius, r.brush.strength, r.brush.mode, r.brush.value);
+      this._rigHeat(ent, r.bone, w);
+      this.rigCursor = hit;
+      try { this.canvas.setPointerCapture(e.pointerId); } catch (_) { /* gone */ }
+      this.requestRender();
+      return true;
+    }
+    return false;
+  }
+
+  // a turn (about the bone's joint, in the view plane or about x/y/z) or a move (of its joint) of a bone
+  _rigStart(kind, bone, x, y, modal, grabbed = -1) {
+    const rec = this._rigRec(), e = this.geo.get(rec.key), rd = e.rig;
+    const W = this._drawWorld(rec);
+    const head = [rd.bind[bone][12], rd.bind[bone][13], rd.bind[bone][14]];
+    const pw = xformPoint(W, head);
+    const c = this._project(pw);
+    this.rigDrag = { kind, bone, modal, x0: x, y0: y, x, y, pivotW: pw, c, axis: -1, grabbed, bind: rd.bind.slice(),
+      value: 0, d: [0, 0, 0], inv: M4.invert(W) || M4.identity() };
+    if (kind === 'move') {
+      const n = this.basis.back;                            // (the view's plane through the joint)
+      this.rigDrag.plane = n;
+      const ray = this._ray(x, y);
+      this.rigDrag.start = (ray && rayPlane(ray, pw, n)) || pw;
+    }
+    this._hud(kind === 'turn' ? `Turn ${rd.names[bone]}: move the mouse; X, Y or Z keeps to that axis; click to keep, Esc to cancel`
+      : `Move ${rd.names[bone]}'s joint (the pivot): click to keep, Esc to cancel`, modal ? 0 : 1200);
+  }
+
+  _rigMove(x, y) {
+    const g = this.rigDrag, rec = this._rigRec(), rd = this._rigData();
+    if (!g || !rec || !rd) return;
+    g.x = x; g.y = y;
+    if (g.kind === 'paint') {
+      const hit = this._rigSurface(x, y);
+      this.rigCursor = hit;
+      if (hit && v3.dist(hit.p, g.last) >= this.rig.brush.radius * 0.25) {
+        const e = this.geo.get(rec.key), P = this._rigBindP(e);
+        const steps = Math.max(1, Math.ceil(v3.dist(hit.p, g.last) / (this.rig.brush.radius * 0.25)));
+        for (let s = 1; s <= steps; s++) {
+          const q = v3.lerp(g.last, hit.p, s / steps);
+          brushPreview(g.w, P, q, this.rig.brush.radius, this.rig.brush.strength, this.rig.brush.mode, this.rig.brush.value);
+        }
+        g.path.push(hit.p);
+        g.last = hit.p;
+        this._rigHeat(e, g.bone, g.w);
+      }
+      this.requestRender();
+      return;
+    }
+    const lin = (v) => [g.inv[0] * v[0] + g.inv[4] * v[1] + g.inv[8] * v[2], g.inv[1] * v[0] + g.inv[5] * v[1] + g.inv[9] * v[2],
+      g.inv[2] * v[0] + g.inv[6] * v[1] + g.inv[10] * v[2]];
+    const subtreeOf = (b) => rd.subtree(b);
+    const bind = rd.bind.slice();
+    const mir = this.rig.mirror ? rd.mirror[g.bone] : g.bone;
+    if (g.kind === 'turn') {
+      const a0 = Math.atan2(g.y0 - g.c[1], g.x0 - g.c[0]), a1 = Math.atan2(y - g.c[1], x - g.c[0]);
+      let deg = ((a1 - a0) * 180) / Math.PI;
+      deg = ((deg + 540) % 360) - 180;
+      if (this.mouse.ctrl) deg = Math.round(deg / 5) * 5;
+      let axis;
+      if (g.axis >= 0) {
+        axis = AXES[g.axis].slice();
+        const toCam = this.cam.ortho ? this.basis.back : v3.norm(v3.sub(this.eye, g.pivotW));
+        const wa = v3.norm([this._drawWorld(rec)[0] * axis[0] + this._drawWorld(rec)[4] * axis[1] + this._drawWorld(rec)[8] * axis[2],
+          this._drawWorld(rec)[1] * axis[0] + this._drawWorld(rec)[5] * axis[1] + this._drawWorld(rec)[9] * axis[2],
+          this._drawWorld(rec)[2] * axis[0] + this._drawWorld(rec)[6] * axis[1] + this._drawWorld(rec)[10] * axis[2]]);
+        if (v3.dot(wa, toCam) > 0) deg = -deg;
+      } else {                                            // (the view's own axis: from the front view, exactly y)
+        axis = v3.norm(lin(v3.scale(this.basis.back, -1)));
+      }
+      g.value = deg;
+      g.axisVec = axis;
+      const apply = (b, ax) => {
+        const h = [rd.bind[b][12], rd.bind[b][13], rd.bind[b][14]];
+        const m = rotationAbout(ax, deg, h);
+        for (const k of subtreeOf(b)) bind[k] = mul4(new Float64Array(16), m, rd.bind[k]);
+      };
+      apply(g.bone, axis);
+      if (mir !== g.bone) apply(mir, [axis[0], -axis[1], -axis[2]]);
+      this._hud(`Turn ${rd.names[g.bone]}${mir !== g.bone ? ` and ${rd.names[mir]}` : ''} ${fmt(deg, 1)}°${g.axis >= 0 ? ` about ${'xyz'[g.axis]}` : ''}`, 0);
+    } else {
+      const ray = this._ray(x, y);
+      let pw = ray ? rayPlane(ray, g.pivotW, g.plane) : null;
+      if (!pw) return;
+      let dw = v3.sub(pw, g.start);
+      let d = lin(dw);
+      if (g.axis >= 0) { const a = d[g.axis]; d = [0, 0, 0]; d[g.axis] = a; }
+      g.d = d;
+      const shift = (b, dd) => { for (const k of subtreeOf(b)) { const m = rd.bind[k].slice(); m[12] += dd[0]; m[13] += dd[1]; m[14] += dd[2]; bind[k] = m; } };
+      shift(g.bone, d);
+      if (mir !== g.bone) shift(mir, [-d[0], d[1], d[2]]);
+      this._hud(`Move ${rd.names[g.bone]}'s joint ${d.map((v) => fmt(v * 100, 1)).join(', ')} cm`, 0);
+    }
+    g.bind = bind;
+    this.requestRender();
+  }
+
+  _rigFinish(keep) {
+    const g = this.rigDrag, rd = this._rigData();
+    this.rigDrag = null;
+    this._hud('');
+    if (g && g.id != null) { try { this.canvas.releasePointerCapture(g.id); } catch (_) { /* gone */ } }
+    if (!g || !rd) { this.requestRender(); return; }
+    if (g.kind === 'paint') {
+      this.rigDirty = true;
+      if (keep && g.path.length) {
+        const b = this.rig.brush;
+        this._emit('onRigPaint', { bone: g.bone, name: rd.names[g.bone], path: g.path, mode: b.mode, radius: b.radius,
+          strength: b.strength, value: b.value, mirror: this.rig.mirror });
+      }
+    } else if (keep) {
+      if (g.kind === 'turn' && Math.abs(g.value) >= 0.05 && g.axisVec) {
+        this._emit('onRigEdit', { how: 'turn', bone: g.bone, name: rd.names[g.bone], axis: g.axisVec, degrees: g.value,
+          mirror: this.rig.mirror });
+      } else if (g.kind === 'move' && Math.hypot(...g.d) > 1e-5) {
+        this._emit('onRigEdit', { how: 'move', bone: g.bone, name: rd.names[g.bone], d: g.d, mirror: this.rig.mirror });
+      }
+      // (the bones stay where the preview put them until the new blob comes)
+      if (this.rigPending) clearTimeout(this.rigPending.timer);
+      this.rigPending = { bind: g.bind, timer: setTimeout(() => { this.rigPending = null; this.requestRender(); }, PENDING_MS) };
+    }
+    this.requestRender();
+  }
+
+  _rigCancel() {
+    if (this.rigDrag) { const id = this.rigDrag.id; this.rigDrag = null; this._hud(''); if (id != null) { try { this.canvas.releasePointerCapture(id); } catch (_) { /* gone */ } } }
+    if (this.rigPending) { clearTimeout(this.rigPending.timer); this.rigPending = null; }
+    this.rigDirty = true;
+  }
+
+  _rigKey(e, lower) {
+    if (!this._rigOn() || e.ctrlKey || e.metaKey || e.altKey) return false;
+    const g = this.rigDrag;
+    if (g && g.kind !== 'paint') {
+      if (e.key === 'Escape') { this._rigFinish(false); this.rigDirty = true; return true; }
+      if (e.key === 'Enter') { this._rigFinish(true); return true; }
+      if (lower === 'x' || lower === 'y' || lower === 'z') {
+        const a = 'xyz'.indexOf(lower);
+        g.axis = g.axis === a ? -1 : a;
+        this._rigMove(g.x, g.y);
+        return true;
+      }
+      return true;                                           // (nothing else happens while a bone moves)
+    }
+    if (g && g.kind === 'paint') { if (e.key === 'Escape') { this._rigFinish(false); return true; } return true; }
+    if (this.rig.mode === 'fit' && (lower === 'r' || lower === 'g') && this.rig.bone >= 0 && !e.repeat) {
+      const x = this.mouse.x >= 0 ? this.mouse.x : (this.cssW || 0) / 2, y = this.mouse.y >= 0 ? this.mouse.y : (this.cssH || 0) / 2;
+      this._rigStart(lower === 'r' ? 'turn' : 'move', this.rig.bone, x, y, true);
+      this._rigMove(x, y);
+      return true;
+    }
+    return false;
   }
 
   // ========================================================================================= helpers

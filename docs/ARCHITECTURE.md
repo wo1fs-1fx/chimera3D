@@ -46,9 +46,13 @@ Chimera3D/
       recipes.py           recipe recipes   (recipes themselves live in chimera3d/recipes/)
       ask.py               ask <words> [--dry]: plain words -> c3d lines (words.py), then runs them
       agent_ops.py         agent <request> [--model hydra:1.0]
+      rig_ops.py           bones bone weights straighten (a kept skeleton's bones and skin weights, by hand: the
+                           Studio's Rig section; never offered to the agent's models, agent.HAND_GROUPS)
     geom.py, text.py, mesh_utils.py, simplify.py   helpers owned by the modules above
     rig.py                 kept skeletons (Rigs, below): the blob, inverse skinning, export plan, the check around
                            every command (before/after), unrig/join/duplicate rules
+    rig_edit.py            a kept skeleton edited by hand (Rigs, below): the Rig tools' view of it, bone turns and
+                           moves, straighten, skin weights (paint, smooth, give, mirror, bone heat)
     render/                raster.py (mesh), points.py, splats.py (EWA), views.py, shading.py (materials,
                            lights, shadows, tone mapping)
     cameras/               presets.py (the motion math), timing.py, blender_apply.py, and beatloop.py,
@@ -813,6 +817,25 @@ and exported with its skins, joints and animations:
   that apply the joint matrices to normals as they are agree only while R scales evenly; after an uneven resize
   of a rigged character (`scale x 2,1,1`, `size` with other ratios: R holds that scale) they shade it up to
   ~35 degrees off. The other rule would fix those and put the error into Blender, the default target, instead.
+* **Edited by hand** (chimera3d/rig_edit.py; `bones`, `bone`, `weights`, `straighten` in ops/rig_ops.py; the
+  Studio's Rig section): `rig_edit.skeleton(scene, o)` is the kept skeleton as the Rig tools see it, in the mesh's
+  own space (nodes parents first with their rest TRS, the mesh's skin's joints, each joint's bind frame
+  `root @ inverse(IBM)`, the clips), and `bind_pose(scene, o)` the mesh as bound (its rest pose's skin undone; the
+  vertices themselves where the bind pose is the rest pose, within float32's 6e-7). The edits keep this section's
+  form: a bone turn (`bone <obj> <bone> turn <axis> <deg>`, fitting the skeleton into the mesh) changes only the
+  skins' inverse bind matrices of that joint and every joint under it, in every skin of the copy; a joint move
+  (`bone ... move x,y,z`) changes its node's translation and its clips' translation keys (in its parent's bind frame)
+  and its bind frames, so the mesh as bound stays (`--alone`: the joints under it stay put); `straighten` sets every
+  inverse bind matrix to its joint's rest pose's. The fragment is written again, compact, under the same key, or
+  under a new one for this copy when a duplicate shares it (`rig_edit._install`), and every mesh of the copy (key,
+  inst) is skinned again from its bind pose (`_reskin`: a vertex whose blended matrix did not change keeps its
+  bytes), so a mesh's vertices stay its rest pose's skin, what is shown, exported and saved. Weights (paint, smooth,
+  give, mirror, clean, and `auto`: bone heat, after Baran and Popovic 2007, a voxel solid for what a bone can see,
+  conjugate gradients, only for the bones near the chosen one) work on the mesh as bound and change only that mesh's
+  rows (`rig_edit.set_weights`; with fitted bones its rest pose follows them). Turns and moves take `--mirror`
+  (hand_l and hand_r: names, then the skeleton's middle in x). The Studio gets the skeleton in each rigged mesh's
+  geometry blob (`studio/geometry.rig_part`: joints, weights, the clips, and the mesh as bound when that is not its
+  rest pose) and the summary's `rig` entry (bones, parents, mirror partners, clips, fitted bones, end markers).
 * **Not kept (yet):** morph targets (shape keys) and the clips' weights channels; a mesh, camera or light hung on a
   bone (it comes in as its own static object, posed at rest, and stays there: the import says `sword hangs on
   its bones: it comes in on its own, at rest`); JOINTS_1/WEIGHTS_1 (only the first 4 influences are read); a
@@ -824,7 +847,9 @@ and exported with its skins, joints and animations:
 
 ## Command surface
 
-78 commands (`c3d help` prints the live list, about 5,400 characters). Models do not get all of it:
+82 commands (`c3d help` prints the live list, about 5,800 characters). Models do not get all of it: the four
+rig commands (bones, bone, weights, straighten) are for people in the Studio and are left out of everything the
+agent shows a model (agent.HAND_GROUPS: its sheet, its c3d tool's list, reroutes) and of docs/AGENTS.md;
 docs/AGENTS.md (about 1,800 tokens) gives the 38 everyday commands with usage and lists the rest by
 name, and `c3d agent` sends at most 16 tools per run (agent.py `tool_specs`): the 14 core verbs; `add` and `move`
 for a build (`move` alone for stacking or a part put on another's side) and up to 3 commands the request points at

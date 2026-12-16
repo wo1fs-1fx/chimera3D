@@ -248,7 +248,7 @@ class Command:
 
 COMMANDS: Dict[str, Command] = {}
 ALIASES: Dict[str, str] = {}
-GROUP_ORDER = ["file", "shape", "text", "edit", "mesh", "color", "light", "camera",
+GROUP_ORDER = ["file", "shape", "text", "edit", "mesh", "rig", "color", "light", "camera",
                "points", "render", "photo", "recipe", "help"]
 
 
@@ -2377,13 +2377,16 @@ def sheet_line(c: Command, max_width: int = 100) -> str:
     return build(n, " ".join(words).rstrip(",:;"))
 
 
-def cheat_sheet(max_width: int = 100) -> str:
+def cheat_sheet(max_width: int = 100, leave_out: Sequence[str] = ()) -> str:
     """The whole command surface in about 5,000 characters: one line per command (the [help] group, which is
-    about the setup rather than the scene, folded into one wrapped line)."""
+    about the setup rather than the scene, folded into one wrapped line). leave_out: groups not listed (the agent
+    leaves out the commands people drive by hand: agent.HAND_GROUPS)."""
     lines = ["c3d <command> ... | Z-up, metres | 'all' = every object"]
     group = None
     setup = []
     for c in ordered_commands():
+        if c.group in leave_out:
+            continue
         if c.group == "help":
             setup.append(" ".join([c.name] + [a.usage() for a in c.args if not a.flag])
                          + (" .." if any(a.flag and not a.hidden for a in c.args) else ""))
